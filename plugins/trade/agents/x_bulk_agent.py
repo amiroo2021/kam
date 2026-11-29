@@ -3713,7 +3713,8 @@ def _protection_plan(
         if other_size != abs_size:
             discrepancy = abs(other_size - abs_size)
         # Which collar level does each leg occupy?
-        tp_level, sl_level = _range_levels_for(position_side, requested_price, other_price)
+        tp_level, sl_level = _range_levels_for(
+            position_side, requested_price, other_price, requested_is_tp=is_tp)
         return {"action": "convert", "target_bucket": target_bucket,
                 "other_bucket": other_bucket, "other_row": other,
                 "other_price": other_price, "other_above": other_above,
@@ -3735,7 +3736,8 @@ def _protection_plan(
             other_above = _conditional_is_above(other_leg)
             if other_price is not None and other_above is not None:
                 tp_level, sl_level = _range_levels_for(
-                    position_side, requested_price, other_price)
+                    position_side, requested_price, other_price,
+                    requested_is_tp=is_tp)
                 covered = _protection_size_of(target)
                 discrepancy = None
                 if covered != abs_size:
@@ -3773,18 +3775,47 @@ def _range_levels_for(
     position_side: str,
     requested_price: Decimal,
     other_price: Decimal,
+    requested_is_tp: bool = True,
 ) -> tuple[Decimal, Decimal]:
     """The two collar levels of a range order, and which leg is which.
 
-    For a LONG the upper level is the take profit and the lower one is the
-    stop loss; for a SHORT it is the mirror. The two levels are returned
-    as ``(tp_level, sl_level)`` and are always ordered lower/upper on the
-    wire.
+    The two levels are returned as ``(tp_level, sl_level)`` and are always
+    ordered lower/upper on the wire.
+
+    ``requested_is_tp`` says which leg the REQUESTED price belongs to. That
+    matters because the leg a price represents depends on the position
+    direction, and the request may be for either leg:
+
+        long  -> the upper level is the take profit, the lower the stop
+        short -> the lower level is the take profit, the upper the stop
+
+    So for a LONG with the stop loss requested, the REQUESTED price is the
+    LOWER level and the OTHER price (the existing take profit) is the
+    upper one - the opposite of the case where the take profit is
+    requested.
     """
-    tp_price = requested_price
-    sl_price = other_price
-    if position_side == "short":
+    # First: which LEG does each price belong to?
+    if requested_is_tp:
+        tp_price, sl_price = requested_price, other_price
+    else:
         tp_price, sl_price = other_price, requested_price
+    # Second: for a SHORT the take profit is the LOWER level and the stop
+    # loss the UPPER one - the mirror of the long case. The prices do not
+    # move; the LEVELS they occupy do.
+    #
+    # For a LONG the take profit is above the stop loss, so a take profit
+    # BELOW the stop loss is impossible: the two levels are crossed and
+    # must be swapped.
+    if position_side == "short":
+        if tp_price < sl_price:
+            tp_price, sl_price = tp_price, sl_price
+        else:
+            tp_price, sl_price = sl_price, tp_price
+    else:
+        if tp_price > sl_price:
+            tp_price, sl_price = tp_price, sl_price
+        else:
+            tp_price, sl_price = sl_price, tp_price
     return tp_price, sl_price
 
 
