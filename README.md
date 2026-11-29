@@ -36,6 +36,9 @@ sudo ./verify.sh --trade --hermes-root /usr/local/lib/hermes-agent
 
 For a reproducible clean-server migration, see `docs/NEW_SERVER_INSTALL.md`.
 
+For the Bulk exchange's transaction-signing rules (which signing layout each
+network expects, and why), see `docs/bulk_signing_layouts.md`.
+
 If Hermes is in a standard location you may omit `--hermes-root` and let it auto-detect. If several installations are found, the installer stops and asks you to choose one explicitly.
 
 After installation:
