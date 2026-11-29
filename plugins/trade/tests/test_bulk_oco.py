@@ -44,10 +44,29 @@ OC_OID = "OCORANGEORDER0000000000000000000001"
 # --------------------------------------------------------------------------
 # Fixtures
 # --------------------------------------------------------------------------
+def _live_oco_row(is_long: bool = True, tp_level: float = 60000.0,
+                  sl_level: float = 50000.0, size: float = 0.93834033,
+                  oid: str = OC_OID, iso: bool = False) -> Dict[str, Any]:
+    """A native RANGE / OCO order in the shape the exchange ACTUALLY reports.
+
+    Measured on Bulk testnet on 2026-11-29: the live row carries the two
+    levels as ``trigger.px`` (the lower one) and ``trigger.pxHi`` (the upper
+    one), with ``trigger.oco`` naming the linked order. There is NO ``d``
+    field, so the position side comes from the size sign.
+    """
+    lower, upper = min(tp_level, sl_level), max(tp_level, sl_level)
+    return {
+        "symbol": SYMBOL, "orderId": oid, "orderType": "range",
+        "size": size if is_long else -size, "originalSize": size if is_long else -size,
+        "reduceOnly": True, "iso": iso, "price": lower, "status": "resting",
+        "trigger": {"px": lower, "pxHi": upper, "oco": oid},
+    }
+
+
 def _oco_row(is_long: bool = True, tp_level: float = 60000.0,
              sl_level: float = 50000.0, size: float = 0.93834033,
              oid: str = OC_OID, iso: bool = False) -> Dict[str, Any]:
-    """A native RANGE / OCO order as the exchange reports it."""
+    """A native RANGE / OCO order in the shape the exchange reports."""
     lower, upper = min(tp_level, sl_level), max(tp_level, sl_level)
     return {
         "symbol": SYMBOL, "orderId": oid, "orderType": "range",
@@ -149,6 +168,26 @@ class TestPhase1Discovery:
         row = _oco_row()
         row["trigger"] = {"isAbove": True, "px": 60000.0}   # no pmin/pmax
         assert bulk._range_order_legs(row, "long") == []
+
+    def test_the_live_range_row_shape_is_understood(self) -> None:
+        """The exchange reports the levels as trigger.px / trigger.pxHi.
+
+        Measured live on Bulk testnet on 2026-11-29. There is no ``d``
+        field on the live row, so the position side comes from the size
+        sign - and for a range order the size sign DOES follow the
+        position.
+        """
+        row = _live_oco_row(is_long=False, tp_level=55000.0, sl_level=64000.0)
+        assert row["trigger"]["px"] == 55000.0
+        assert row["trigger"]["pxHi"] == 64000.0
+        assert "d" not in row
+        assert bulk._range_order_position_side(row) == "short"
+        legs = bulk._range_order_legs(row, "short")
+        by_bucket = {leg["leg_bucket"]: leg for leg in legs}
+        # for a SHORT the LOWER level is the take profit
+        assert by_bucket["tp"]["leg_price"] == 55000.0
+        assert by_bucket["sl"]["leg_price"] == 64000.0
+        assert by_bucket["tp"]["oid"] == by_bucket["sl"]["oid"]
 
     def test_the_position_side_falls_back_to_the_size_sign(self) -> None:
         """A range order's size sign DOES follow the position."""

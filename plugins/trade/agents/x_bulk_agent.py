@@ -2904,8 +2904,12 @@ def _range_order_legs(
                     return value
         return None
 
-    lower = _level("pmin", "lowerPrice", "stopPrice", "pxMin")
-    upper = _level("pmax", "upperPrice", "takeProfitPrice", "pxMax")
+    # The live range order reports its two levels as ``trigger.px`` (the
+    # lower one) and ``trigger.pxHi`` (the upper one), with ``trigger.oco``
+    # naming the linked order. The order's own price fields are the
+    # fallback for a different shape.
+    lower = _level("pmin", "px", "lowerPrice", "stopPrice", "pxMin")
+    upper = _level("pmax", "pxHi", "upperPrice", "takeProfitPrice", "pxMax")
     if lower is None or upper is None:
         return []
     if lower > upper:
