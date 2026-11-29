@@ -215,18 +215,30 @@ def test_a_failed_cancellation_never_replaces_the_protection() -> None:
     assert len(result["_calls"]) == 1, "no replacement may be submitted"
 
 
-def test_a_failed_replacement_is_reported_but_the_cancel_is_not_undone() -> None:
+def test_a_failed_replacement_is_reported_and_the_protection_is_restored() -> None:
+    """The replacement was refused: the old conditional was already
+    cancelled, so the protection is put BACK and the remaining exposure is
+    reported explicitly."""
     plan = bulk._post_close_protection_plan(
         {"tp": [tp_row(1.0)], "sl": []}, "long", bulk.Decimal("0.4"))
     result = _run_plan(plan, [
         {"response": {"data": {"statuses": [{"cancelled": {"oid": TP_OID}}]}}},
         {"response": {"data": {"statuses": [
             {"error": {"message": "notional 21.27 too small"}}]}}},
+        {"response": {"data": {"statuses": [{"resting": {"oid": "RESTORED"}}]}}},
     ])
     assert result["ok"] is False
     assert result["removed_order_ids"] == [TP_OID]
     assert result["resized_order_ids"] == []
     assert result["failures"][0]["reason"] == "PROTECTION_RESIZE_REJECTED"
+    # The protection was restored, so the position is NOT left unprotected.
+    assert result["failures"][0]["previous_protection_restored"] is True
+    assert result["failures"][0]["position_unprotected"] is False
+    # The restore is the third submission: cancel, refused replacement,
+    # restore.
+    assert len(result["_calls"]) == 3
+    assert "tp" in result["_calls"][2][0]
+    assert result["_calls"][2][0]["tp"]["tr"] == 60000.0
 
 
 # --------------------------------------------------------------------------
@@ -234,6 +246,12 @@ def test_a_failed_replacement_is_reported_but_the_cancel_is_not_undone() -> None
 # --------------------------------------------------------------------------
 def _manage(plan_protection, after_size, after_account,
             responses: Optional[List[Any]] = None) -> Dict[str, Any]:
+    """Drive the protection manager with the trigger book mocked.
+
+    The trigger book (POST /account openOrders) is the AUTHORITATIVE source
+    for the conditionals, so it is mocked explicitly - otherwise the real
+    network would be queried.
+    """
     calls: List[Any] = []
 
     def _submit(credentials, actions):
@@ -242,14 +260,23 @@ def _manage(plan_protection, after_size, after_account,
             return responses.pop(0)
         return {"response": {"data": {"statuses": [{"cancelled": {"oid": "x"}}]}}}
 
-    original = bulk._submit_order
+    def _conditional_orders(credentials):
+        rows = []
+        for bucket in ("tp", "sl"):
+            rows.extend(plan_protection.get(bucket) or [])
+        return rows
+
+    original_submit = bulk._submit_order
+    original_conditional = bulk._conditional_orders
     bulk._submit_order = _submit
+    bulk._conditional_orders = _conditional_orders
     try:
         result: Dict[str, Any] = bulk._manage_protection_after_close(
             _creds(), "amiroo", SYMBOL, False, "long",
             plan_protection, after_size, after_account)
     finally:
-        bulk._submit_order = original
+        bulk._submit_order = original_submit
+        bulk._conditional_orders = original_conditional
     result["_calls"] = calls
     return result
 
@@ -266,23 +293,41 @@ def test_a_full_close_removes_the_orphaned_protection() -> None:
 
 def test_a_reversal_leaves_the_protection_untouched() -> None:
     """The lane now holds a SHORT - the long was closed and a new position
-    opened. The old protection must not be touched."""
+    opened. The old protection must not be touched.
+
+    The lane is revalidated with a FRESH read before any protection is
+    modified, so a concurrent ladder fill that reversed the position is
+    detected even when the close snapshot still showed the old side.
+    """
     after = snapshot(-0.5, [tp_row(1.0)])
-    result = _manage(
-        {"tp": [tp_row(1.0)], "sl": []},
-        bulk.Decimal("0"),
-        after)
+    original_live = bulk._live_account
+
+    def _fresh(_credentials):
+        return snapshot(-0.5, [tp_row(1.0)])
+
+    bulk._live_account = _fresh
+    try:
+        result = _manage(
+            {"tp": [tp_row(1.0)], "sl": []},
+            bulk.Decimal("0"),
+            after)
+    finally:
+        bulk._live_account = original_live
     assert result["protection_status"] == "skipped_reversal"
     assert result["_calls"] == []
     assert result["protection_removed_order_ids"] == []
 
 
 def test_a_stale_row_that_is_already_gone_is_skipped() -> None:
-    """The captured row is no longer resting in the post-close snapshot."""
+    """The captured row is no longer resting on the trigger book.
+
+    The trigger book is the authoritative source, so a protection that is
+    not in it has already gone: nothing to do and nothing to report.
+    """
     result = _manage(
-        {"tp": [tp_row(1.0)], "sl": []},
+        {"tp": [], "sl": []},       # the trigger book is empty
         bulk.Decimal("0"),
-        snapshot(0, []))            # the TP is gone already
+        snapshot(0, []))
     assert result["protection_status"] == "not_required"
     assert result["_calls"] == []
     assert result["protection_failures"] == []

@@ -749,6 +749,276 @@ def _is_ambiguous_submission_error(exc: BaseException) -> bool:
     )
 
 
+# ---------------------------------------------------------------------------
+# Execution evidence
+# ---------------------------------------------------------------------------
+#
+# Bulk reports the outcome of a submitted order as TAGGED status objects:
+#
+#   {"filled":          {"oid": "...", "totalSz": -0.1, "avgPx": 100025.5}}
+#   {"working":         {"oid": "...", "filledSz": -0.05, "remainingSz": -0.05}}
+#   {"partiallyFilled": {"oid": "...", "totalSz": -0.1, "avgPx": 100025.5}}
+#   {"cancelledIoc":    {"oid": "...", "filledSz": -0.05}}
+#
+# Size fields are SIGNED: negative means the sell side. A single transaction
+# can carry SEVERAL tags for the same order - a filled market IOC is reported
+# as BOTH "working" and "filled" - so the tags must be read as a SET and
+# ranked, never as a single exclusive value.
+#
+# The size fields are the EXECUTION EVIDENCE: they say how much actually
+# traded, which is what distinguishes "filled and then cancelled" from
+# "cancelled without ever filling".
+
+# How terminal each tag is. Higher wins. A tag that is not listed ranks 0.
+_STATUS_RANK: Mapping[str, int] = {
+    # rejected / error - the order never traded
+    "error": 100,
+    "rejectedInvalid": 100,
+    "rejectedRiskLimit": 100,
+    "rejectedCrossing": 100,
+    "rejectedDuplicate": 100,
+    "cancelOneRejected": 100,
+    "cancelAllRejected": 100,
+    # terminal without any execution
+    "cancelledReduceOnly": 90,
+    "cancelledSelfCrossing": 90,
+    "cancelledRiskLimit": 90,
+    "triggerFailed": 90,
+    # execution happened
+    "filled": 80,
+    "partiallyFilled": 70,
+    # the order was cancelled - possibly AFTER a partial fill
+    "cancelledIoc": 60,
+    "cancelled": 55,
+    "siblingCancelled": 55,
+    # non terminal
+    "working": 40,
+    "resting": 30,
+    "triggered": 30,
+}
+
+# The tags that mean "this order traded something".
+_FILL_TAGS = ("filled", "partiallyFilled")
+# The tags that mean "this order was cancelled" (possibly after a fill).
+_CANCEL_TAGS = ("cancelledIoc", "cancelled", "cancelledRiskLimit",
+                "cancelledSelfCrossing", "cancelledReduceOnly",
+                "siblingCancelled", "triggerFailed")
+# The tags that mean "this order was refused and never traded".
+_REJECT_TAGS = ("rejectedInvalid", "rejectedRiskLimit", "rejectedCrossing",
+                "rejectedDuplicate", "error", "cancelOneRejected",
+                "cancelAllRejected")
+
+
+def _execution_evidence(payload: Any) -> Dict[str, Any]:
+    """Extract the execution evidence from a Bulk order response.
+
+    Returns a dict with:
+
+    ``statuses``       the distinct status tags, in the order they appeared
+    ``filled_sz``      the absolute quantity that actually traded (0.0 when
+                       nothing traded)
+    ``signed_filled``  the signed quantity as Bulk reported it
+    ``total_sz``       the signed total order size, when reported
+    ``remaining_sz``   the signed quantity still open, when reported
+    ``order_ids``      the order ids seen in the response
+    ``avg_px``         the average fill price, when reported
+    """
+    tags: list[str] = []
+    sizes: dict[str, Decimal] = {}
+    totals: dict[str, Decimal] = {}
+    remainings: dict[str, Decimal] = {}
+    filled_from_total: dict[str, Decimal] = {}
+    fill_from_sz: dict[str, Decimal] = {}
+    ids: list[str] = []
+    avg_px: Optional[Decimal] = None
+
+    def _num(value: Any) -> Optional[Decimal]:
+        if value is None:
+            return None
+        try:
+            parsed = Decimal(str(value))
+        except Exception:  # noqa: BLE001 - a non-numeric field is ignored
+            return None
+        return parsed if parsed.is_finite() else None
+
+    def visit(value: Any, tag: Optional[str] = None) -> None:
+        """Walk the response.
+
+        ``tag`` is the STATUS TAG whose body is being read. That matters
+        because the size fields mean different things under different tags:
+        under ``filled`` the ``totalSz`` IS the filled quantity, while under
+        ``working`` it is the order size and the fill is ``filledSz``.
+        """
+        nonlocal avg_px
+        if isinstance(value, Mapping):
+            for key, inner in value.items():
+                this_tag = key if key in _STATUS_RANK else tag
+                if key in _STATUS_RANK and key not in tags:
+                    tags.append(key)
+                if key in ("oid", "orderId", "order_id") and isinstance(inner, str) and inner:
+                    if inner not in ids:
+                        ids.append(inner)
+                if key in ("filledSz", "fillSz", "filledSize") and isinstance(inner, (int, float, str)):
+                    parsed = _num(inner)
+                    if parsed is not None:
+                        sizes[key] = parsed
+                        # An explicit filledSz is always the filled
+                        # quantity, even when it is zero: "working" with
+                        # filledSz 0 means nothing has traded yet.
+                        fill_from_sz[key] = parsed
+                if key in ("totalSz", "origSz", "sz", "originalSize") and isinstance(inner, (int, float, str)):
+                    parsed = _num(inner)
+                    if parsed is not None:
+                        totals[key] = parsed
+                        # Under a FILL tag the total size IS the filled
+                        # quantity (the order was filled in full); the
+                        # sibling "working" tag may still report filledSz 0.
+                        if key == "totalSz" and this_tag in _FILL_TAGS:
+                            filled_from_total[key] = parsed
+                if key in ("remainingSz",) and isinstance(inner, (int, float, str)):
+                    parsed = _num(inner)
+                    if parsed is not None:
+                        remainings[key] = parsed
+                if key in ("avgPx", "vwap", "price") and isinstance(inner, (int, float, str)):
+                    parsed = _num(inner)
+                    if parsed is not None:
+                        # The fill tag's average price wins; a "working" tag
+                        # may carry a vwap of 0 before anything traded.
+                        if this_tag in _FILL_TAGS:
+                            avg_px = parsed
+                        elif avg_px is None or avg_px == 0:
+                            avg_px = parsed
+                if isinstance(inner, (Mapping, list)):
+                    visit(inner, this_tag)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child, tag)
+
+    visit(payload)
+
+    filled_sz = Decimal("0")
+    if fill_from_sz:
+        # An explicit filledSz is authoritative when it is non-zero.
+        best_sz = max(fill_from_sz.values(), key=abs)
+        if best_sz != 0:
+            filled_sz = best_sz
+    if filled_sz == 0 and filled_from_total:
+        # A "filled" tag with no non-zero filledSz: totalSz IS the filled
+        # quantity (the order was filled in full). The "working" sibling tag
+        # may still report filledSz 0.
+        filled_sz = max(filled_from_total.values(), key=abs)
+    total_sz = None
+    if totals:
+        total_sz = next(iter(totals.values()))
+    remaining_sz = None
+    if remainings:
+        remaining_sz = next(iter(remainings.values()))
+
+    return {
+        "statuses": tags,
+        "filled_sz": abs(filled_sz),
+        "signed_filled": filled_sz,
+        "total_sz": abs(total_sz) if total_sz is not None else None,
+        "signed_total": total_sz,
+        "remaining_sz": abs(remaining_sz) if remaining_sz is not None else None,
+        "signed_remaining": remaining_sz,
+        "order_ids": ids,
+        "avg_px": avg_px,
+    }
+
+
+def _classify_execution(payload: Any) -> Dict[str, Any]:
+    """Classify a Bulk order response using EXECUTION EVIDENCE.
+
+    The previous rule was "exactly one status tag, otherwise unknown", which
+    turned a FILLED market IOC - reported as BOTH "working" and "filled" -
+    into "unknown" and made the agent report a successful close as
+    CLOSE_OUTCOME_UNKNOWN (production, 2026-11-29).
+
+    The rules now:
+
+    * a rejection wins over everything: the order never traded;
+    * a FILL tag wins over a cancellation: a partially filled IOC that was
+      then cancelled has still CONFIRMED EXECUTION, and the cancellation of
+      the remainder must not erase it;
+    * a cancellation with no fill means "cancelled without fill";
+    * a fill with the full size means "filled", with less means "partial";
+    * a non-terminal tag means "pending";
+    * anything else is genuinely unknown.
+
+    ``execution`` carries the extracted evidence so the caller can compare it
+    with the live position state.
+    """
+    evidence = _execution_evidence(payload)
+    tags = list(evidence["statuses"])
+    filled_sz = evidence["filled_sz"]
+    total_sz = evidence["total_sz"]
+
+    rejected = [t for t in tags if t in _REJECT_TAGS]
+    cancelled = [t for t in tags if t in _CANCEL_TAGS]
+    filled = [t for t in tags if t in _FILL_TAGS]
+    pending = [t for t in tags if t in ("working", "resting", "triggered")]
+
+    # CONFIRMED EXECUTION is the pivot.
+    #
+    # A fill tag with a non-zero quantity is proof that something traded.
+    # Once that is established, a cancellation or a rejection of the
+    # REMAINDER must NOT erase it - that is the partially filled IOC that
+    # was then cancelled. This is exactly the case the old all-or-nothing
+    # rule destroyed: it turned "working" + "filled" into "unknown" and
+    # made the agent report a successful close as CLOSE_OUTCOME_UNKNOWN
+    # (production, 2026-11-29).
+    #
+    # A fill tag with NO quantity is weaker: the fill is asserted but not
+    # measured. If a rejection tag is present as well, the two may belong
+    # to DIFFERENT orders in one batch, and nothing in the response says
+    # which - so the outcome is genuinely unknown.
+    confirmed_execution = filled_sz > 0
+    asserted_fill = bool(filled)
+
+    if confirmed_execution:
+        if "partiallyFilled" in filled:
+            # The exchange says PARTIALLY filled; that is the answer,
+            # whatever the measured quantity happens to be.
+            outcome = "partially_filled"
+        elif "filled" in filled:
+            outcome = "filled" if (total_sz is None or
+                                   filled_sz + Decimal("1e-12") >= total_sz) else "partially_filled"
+        else:
+            outcome = "partially_filled"
+        if cancelled:
+            # The remainder was cancelled - the execution stands.
+            outcome = "filled_cancelled" if outcome == "filled" else "partially_filled_cancelled"
+    elif asserted_fill and rejected:
+        # An asserted fill and a rejection with no measurement: ambiguous.
+        outcome = "unknown"
+    elif asserted_fill:
+        # An ASSERTED fill with no measurement. A "partiallyFilled" tag is a
+        # partial fill by definition; a plain "filled" tag with no size is
+        # treated as a full fill (that is what the exchange asserts).
+        outcome = "partially_filled" if "partiallyFilled" in filled else "filled"
+    elif rejected:
+        outcome = "rejected"
+    elif cancelled:
+        outcome = "cancelled"
+    elif pending:
+        outcome = "pending"
+    else:
+        outcome = "unknown"
+
+    return {
+        "outcome": outcome,
+        "statuses": tags,
+        "order_ids": evidence["order_ids"],
+        "reasons": [],
+        "filled_sz": filled_sz,
+        "total_sz": total_sz,
+        "avg_px": evidence["avg_px"],
+        "confirmed_execution": confirmed_execution,
+        "execution": evidence,
+    }
+
+
 def _bulk_order_ids_from_payload(payload: Any) -> list[Any]:
     """Best-effort order-id extraction from Bulk POST /order responses."""
     out: list[Any] = []
@@ -2384,12 +2654,37 @@ def _position_action_status(payload: Any) -> Dict[str, Any]:
     collect_reasons(payload)
 
     unique = list(dict.fromkeys(statuses))
-    classification = status_classes[unique[0]] if len(unique) == 1 else "unknown"
+    # The legacy rule ("exactly one tag, otherwise unknown") turned a FILLED
+    # market IOC - reported as BOTH "working" and "filled" - into "unknown",
+    # which made the agent report a successful close as
+    # CLOSE_OUTCOME_UNKNOWN (production, 2026-11-29).
+    #
+    # The classification is now RANK-BASED and evidence-aware: the tags are
+    # ranked by how terminal they are, and the execution evidence decides
+    # whether a cancellation erased a confirmed fill.
+    execution = _classify_execution(payload)
+    outcome = execution["outcome"]
+    legacy = {
+        "filled": "filled",
+        "partially_filled": "partially_filled",
+        "partially_filled_cancelled": "partially_filled",
+        "filled_cancelled": "filled",
+        "pending": "pending",
+        "cancelled": "cancelled",
+        "rejected": "rejected",
+        "unknown": "unknown",
+    }
+    classification = legacy.get(outcome, "unknown")
     return {
         "classification": classification,
+        "outcome": outcome,
         "statuses": unique,
         "order_ids": ids,
         "reasons": list(dict.fromkeys(reasons)),
+        "filled_sz": execution["filled_sz"],
+        "total_sz": execution["total_sz"],
+        "avg_px": execution["avg_px"],
+        "execution": execution["execution"],
     }
 
 
@@ -2422,22 +2717,28 @@ def _conditional_rows(full_account: Mapping[str, Any], symbol: str) -> list[Dict
 
 
 def _protection_rows(
-    credentials: Mapping[str, str], symbol: str
+    credentials: Mapping[str, str], symbol: str,
+    fallback_snapshot: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, list[Dict[str, Any]]]:
     """Bucket the account's live TP and SL conditionals for one symbol.
 
-    Reads the dedicated ``openOrders`` query, which is the authoritative view
-    of the conditional trigger book, and falls back to the account snapshot's
-    own ``openOrders`` when the query is unavailable.
+    The dedicated ``openOrders`` query is the AUTHORITATIVE view of the
+    conditional trigger book - the account snapshot does not always carry the
+    conditionals (the take-profit was missing from ``fullAccount`` while the
+    trigger book had it, on 2026-11-29), so it is read first.
+
+    When the trigger book is unavailable the caller's own snapshot is used.
+    A FRESH read is never issued here: an extra read would race the close
+    and would consume a read the close path needs.
     """
     rows: list[Dict[str, Any]] = []
     try:
         rows = _conditional_orders(credentials)
     except Exception:  # noqa: BLE001 - fall back to the snapshot below
         rows = []
-    if not rows:
+    if not rows and isinstance(fallback_snapshot, Mapping):
         try:
-            rows = _conditional_rows(_live_account(credentials), symbol)
+            rows = _conditional_rows(fallback_snapshot, symbol)
         except Exception:  # noqa: BLE001
             rows = []
     return _bucket_protection_rows(rows, symbol)
@@ -2589,7 +2890,8 @@ def _protection_rows_for_position(
         source = _conditional_rows(full_account, symbol)
     else:
         source = []
-        for bucket, rows in _protection_rows(credentials, symbol).items():
+        for bucket, rows in _protection_rows(
+                credentials, symbol, fallback_snapshot=full_account).items():
             source.extend(rows)
     for row_item in source:
         size = _decimal(row_item.get("size") if row_item.get("size") is not None else row_item.get("originalSize"))
@@ -3277,9 +3579,20 @@ def _execute_post_close_protection(
             continue
         place_parsed = _position_action_status(place_response)
         if place_parsed["classification"] == "rejected":
+            # The replacement was refused: the old conditional has already
+            # been cancelled, so the position is now UNPROTECTED. Put the
+            # original protection back - at its ORIGINAL size, which is the
+            # best available approximation of what was lost - and report the
+            # remaining exposure explicitly.
+            restored = _restore_protection(
+                credentials, kind, symbol,
+                _decimal(instruction.get("covered_size") or 0),
+                threshold, is_above, isolated)
             failures.append({"oid": oid, "action": action,
                              "reason": "PROTECTION_RESIZE_REJECTED",
-                             "bulk_reasons": place_parsed["reasons"]})
+                             "bulk_reasons": place_parsed["reasons"],
+                             "previous_protection_restored": restored,
+                             "position_unprotected": restored is False})
             continue
         resized.append(oid)
 
@@ -3344,31 +3657,44 @@ def _manage_protection_after_close(
         return base
 
     # ---- guard 1: reversal / a new position in the same lane ------------
+    # The lane is REVALIDATED against a FRESH read before any protection is
+    # touched: the snapshot that came with the close can be stale, and a
+    # concurrent ladder fill could have opened a new position in the same
+    # lane. If the lane now holds a position of the opposite side, the old
+    # protection belongs to the closed position and must NOT be resized or
+    # removed against the new one.
+    live_side: Optional[str] = None
     try:
+        fresh = _live_account(credentials)
+        lane_rows = [r for r in (fresh.get("positions") or [])
+                     if isinstance(r, dict)
+                     and str(r.get("symbol") or "").strip().upper() == symbol.upper()
+                     and bool(r.get("iso")) == isolated]
+    except Exception:  # noqa: BLE001 - fall back to the close snapshot
         lane_rows = [r for r in (after_account.get("positions") or [])
                      if isinstance(r, dict)
                      and str(r.get("symbol") or "").strip().upper() == symbol.upper()
                      and bool(r.get("iso")) == isolated]
-    except Exception:  # noqa: BLE001
-        lane_rows = []
     live_rows = [r for r in lane_rows if _decimal(r.get("size")) != 0]
     if live_rows:
         live_side = "long" if _decimal(live_rows[0].get("size")) > 0 else "short"
-        if live_side != position_side:
-            base["protection_status"] = "skipped_reversal"
-            base["protection_note"] = (
-                f"The {symbol} lane now holds a {live_side} position, so the "
-                f"protection of the closed {position_side} position was left "
-                f"untouched."
-            )
-            return base
+    if live_side is not None and live_side != position_side:
+        base["protection_status"] = "skipped_reversal"
+        base["protection_note"] = (
+            f"The {symbol} lane now holds a {live_side} position, so the "
+            f"protection of the closed {position_side} position was left "
+            f"untouched."
+        )
+        return base
 
     # ---- guard 2: only rows that are STILL resting ---------------------
+    # The trigger book is the authoritative view; when it cannot be read the
+    # post-close snapshot is used instead. Either way the answer is which of
+    # the captured orders are STILL resting.
     still_resting = set()
     try:
         current = _protection_rows_for_position(
-            credentials, after_account, symbol, isolated, position_side,
-            snapshot_only=True)
+            credentials, after_account, symbol, isolated, position_side)
         for bucket in ("tp", "sl"):
             for row in current.get(bucket) or []:
                 oid = str(row.get("orderId") or row.get("oid") or "").strip()
@@ -3376,6 +3702,17 @@ def _manage_protection_after_close(
                     still_resting.add(oid)
     except Exception:  # noqa: BLE001 - fall back to the captured rows
         still_resting = {str(i.get("oid") or "") for i in plan if i.get("oid")}
+    if not still_resting:
+        # The trigger book yielded nothing usable - fall back to the
+        # snapshot the close already read, so a protection that IS resting
+        # is never mistaken for one that is gone.
+        try:
+            for row in _conditional_rows(after_account, symbol):
+                oid = str(row.get("orderId") or row.get("oid") or "").strip()
+                if oid:
+                    still_resting.add(oid)
+        except Exception:  # noqa: BLE001
+            still_resting = {str(i.get("oid") or "") for i in plan if i.get("oid")}
 
     live_plan = []
     for instruction in plan:
@@ -3402,6 +3739,196 @@ def _manage_protection_after_close(
             "cleanup did not complete. The failures are listed separately."
         )
     return base
+
+
+# The bounded read-only verification window after a close submission.
+# Roughly three seconds, in short steps, so a position state that is still
+# settling gets a chance to settle without the agent ever waiting long
+# enough to matter to the operator.
+_CLOSE_VERIFY_DEADLINE_SECONDS = 3.0
+_CLOSE_VERIFY_POLL_SECONDS = 0.4
+# The maximum number of reads inside the window.
+_CLOSE_VERIFY_MAX_READS = 12
+
+
+def _expected_remaining_size(
+    requested: Decimal,
+    filled: Decimal,
+    position_sign: int,
+) -> Decimal:
+    """The position size the close should leave behind.
+
+    ``requested`` is the size the close asked for, ``filled`` is the
+    quantity the exchange confirmed as executed, and ``position_sign`` is
+    the sign of the position that was closed (+1 long, -1 short).
+
+    The expected remainder is the position size MINUS what actually traded,
+    with the sign of the original position. A full fill of the whole
+    position therefore leaves zero, and a partial fill leaves the rest.
+    """
+    traded = min(abs(filled), abs(requested))
+    if traded <= 0:
+        return Decimal("0")
+    remainder = abs(requested) - traded
+    if remainder <= 0:
+        return Decimal("0")
+    return remainder * (1 if position_sign >= 0 else -1)
+
+
+def _verify_close_position(
+    credentials: Mapping[str, str],
+    account: str,
+    symbol: str,
+    isolated: bool,
+    requested: Decimal,
+    filled: Decimal,
+    position_sign: int,
+    expected_change: bool,
+) -> Dict[str, Any]:
+    """Verify the outcome of a close with BOUNDED READ-ONLY polling.
+
+    The window is at most ``_CLOSE_VERIFY_DEADLINE_SECONDS`` (about three
+    seconds) and only ever READS the account state. No order is ever
+    resubmitted - not here, not anywhere.
+
+    The polling is guided by the EXECUTION EVIDENCE, not by snapshot
+    stability alone:
+
+    * when the exchange confirmed a fill, the position MUST have changed;
+      two consecutive unchanged snapshots do NOT end the polling while that
+      is still true, because a stale snapshot is exactly the failure mode
+      this window exists to absorb;
+    * the polling ends when the live size matches the size the execution
+      evidence predicts, or when the window expires.
+
+    Returns the settled size, the number of reads and whether the window
+    expired with the position still not matching the expectation.
+    """
+    expected = _expected_remaining_size(requested, filled, position_sign)
+    deadline = time.monotonic() + _CLOSE_VERIFY_DEADLINE_SECONDS
+    reads = 0
+    last: Optional[Decimal] = None
+    settled: Optional[Decimal] = None
+    expired = True
+    last_snapshot: Optional[Mapping[str, Any]] = None
+
+    while True:
+        reads += 1
+        try:
+            snapshot = _validate_close_snapshot(
+                credentials, account, _live_account(credentials))
+            rows = _position_rows(snapshot, symbol)
+            live = _lane_position_size(rows, isolated)
+            last_snapshot = snapshot
+        except Exception:  # noqa: BLE001 - a failed read is not fatal
+            # A read that fails is NOT evidence of anything. The last good
+            # snapshot stays in play; the window simply ends on it.
+            live = last
+            if live is None:
+                # Nothing was ever read successfully - there is nothing to
+                # verify against, so stop immediately rather than spin.
+                break
+            # The last good snapshot is retained in ``last_snapshot`` and is
+            # what the caller verifies against.
+        if live is not None:
+            if not expected_change:
+                # Nothing is expected to change (the exchange reported no
+                # execution), so the FIRST read settles it. Polling further
+                # would only add latency without new information.
+                settled = live
+                expired = False
+                break
+            if last is not None and live == last:
+                # The position SHOULD have changed and did not. A stale
+                # snapshot is the likely cause, so keep reading until the
+                # window expires rather than believing it.
+                settled = live
+                if time.monotonic() >= deadline:
+                    expired = True
+                    break
+            else:
+                settled = live
+            last = live
+            if expected_change and settled is not None:
+                if abs(settled - expected) <= Decimal("1e-9"):
+                    # The live size matches what the execution evidence
+                    # predicts - the answer is known, stop reading.
+                    expired = False
+                    break
+            elif expected_change and settled is not None and expected == 0 and settled == 0:
+                # A full close: the position is gone, which is exactly what
+                # the execution evidence predicted.
+                expired = False
+                break
+        if time.monotonic() >= deadline or reads >= _CLOSE_VERIFY_MAX_READS:
+            expired = True
+            break
+        time.sleep(_CLOSE_VERIFY_POLL_SECONDS)
+
+    return {
+        "size": settled if settled is not None else Decimal("0"),
+        "expected": expected,
+        "reads": reads,
+        "expired": expired,
+        "snapshot": last_snapshot,
+        "matches_expectation": (
+            settled is not None and abs(settled - expected) <= Decimal("1e-9")
+        ),
+    }
+
+
+def _close_history_evidence(
+    credentials: Mapping[str, str],
+    symbol: str,
+    order_ids: List[Any],
+) -> Dict[str, Any]:
+    """Read the authoritative order history for one close.
+
+    The order history is the exchange's own record of what executed. It is
+    the tie-breaker when the submission response and the position state
+    disagree: a history row with ``status: "filled"`` and a non-zero
+    ``executedSize`` proves the close happened, whatever an instantaneous
+    position snapshot says.
+
+    READ-ONLY. The rows are matched on the order ids from the submission
+    response, on the symbol, and on the reduce-only flag. A ladder or entry
+    limit is NOT reduce-only and a conditional is never a close, so neither
+    can be mistaken for the close this agent submitted.
+    """
+    if not order_ids:
+        return {"filled_sz": None, "row": None}
+    wanted = {str(x) for x in order_ids if x}
+    try:
+        payload = _account_query(credentials, "orderHistory")
+    except Exception:  # noqa: BLE001 - the history is optional evidence
+        return {"filled_sz": None, "row": None}
+    rows = payload.get("data") if isinstance(payload, Mapping) else payload
+    if not isinstance(rows, list):
+        return {"filled_sz": None, "row": None}
+    best: Optional[Mapping[str, Any]] = None
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get("orderId") or "") not in wanted:
+            continue
+        if str(row.get("symbol") or "").strip().upper() != symbol.strip().upper():
+            continue
+        if not bool(row.get("reduceOnly")):
+            # A ladder or entry limit is NOT reduce-only, so this already
+            # excludes them: only a reduce-only close order can be the
+            # close this agent submitted.
+            continue
+        if str(row.get("orderType") or "").strip().lower() in ("takeprofit", "stop"):
+            # A conditional protection order, never a close.
+            continue
+        executed = _decimal(row.get("executedSize"))
+        if executed <= 0:
+            continue
+        if best is None or executed > _decimal(best.get("executedSize")):
+            best = row
+    if best is None:
+        return {"filled_sz": None, "row": None}
+    return {"filled_sz": abs(_decimal(best.get("executedSize"))), "row": best}
 
 
 def _bulk_position_action(credentials: Mapping[str, str], account: str, operation: str, request: Mapping[str, Any]) -> CanonicalResponse:
@@ -3480,8 +4007,7 @@ def _bulk_position_action(credentials: Mapping[str, str], account: str, operatio
     # every existing protection untouched.
     try:
         before_protection = _protection_rows_for_position(
-            credentials, before_account, symbol, isolated, position_side,
-            snapshot_only=True)
+            credentials, before_account, symbol, isolated, position_side)
     except Exception:  # noqa: BLE001 - protection state is optional
         before_protection = {"tp": [], "sl": []}
 
@@ -3502,18 +4028,67 @@ def _bulk_position_action(credentials: Mapping[str, str], account: str, operatio
 
     parsed = _position_action_status(response)
     classification = parsed["classification"]
-    try:
-        after_account = _validate_close_snapshot(credentials, account, _live_account(credentials))
-        after_rows = _position_rows(after_account, symbol)
-        after_size = _lane_position_size(after_rows, isolated)
-    except Exception as exc:  # noqa: BLE001
-        return make_failure(operation, name, account, "CLOSE_VERIFICATION_UNAVAILABLE", "Bulk returned a response but a valid, account-bound positions snapshot could not verify the result; no retry was made.", data={"close_status": "unknown", "verified": False, "retry_safe": False, "order_ids": parsed["order_ids"], "bulk_status": classification, "verification_error": sanitize_error_message(str(exc))})
+    outcome = parsed.get("outcome") or classification
+    filled_sz = _decimal(parsed.get("filled_sz") or 0)
 
-    common = {"verified": True, "requested_size": _plain_decimal(abs_size), "remaining_size": _plain_decimal(abs(after_size)), "remaining_signed_size": _plain_decimal(after_size), "order_ids": parsed["order_ids"], "bulk_status": classification, "native_statuses": parsed["statuses"], "retry_safe": False}
     if classification == "rejected":
+        # The exchange refused the order: nothing traded, so there is
+        # nothing to verify and no reason to spend the verification window.
         with _close_guard_lock:
             _close_guard.discard(guard_key)
-        return make_failure(operation, name, account, "CLOSE_REJECTED", "Bulk rejected the reduce-only close order.", data={**common, "close_status": "rejected"})
+        return make_failure(operation, name, account, "CLOSE_REJECTED", "Bulk rejected the reduce-only close order.", data={
+            "verified": True, "close_status": "rejected", "retry_safe": False,
+            "requested_size": _plain_decimal(abs_size),
+            "order_ids": parsed["order_ids"], "bulk_status": classification,
+            "bulk_outcome": outcome, "native_statuses": parsed["statuses"],
+            "executed_size": _plain_decimal(filled_sz),
+            "remaining_size": _plain_decimal(size),
+            "remaining_signed_size": _plain_decimal(size),
+        })
+
+    # ------------------------------------------------------------------
+    # Verify the outcome with BOUNDED READ-ONLY POLLING.
+    # ------------------------------------------------------------------
+    # The window is driven by the EXECUTION EVIDENCE: when the exchange
+    # confirmed a fill the position MUST have changed, so two consecutive
+    # unchanged snapshots do not end the polling - a stale snapshot is
+    # exactly what this window exists to absorb. Only READS happen here;
+    # the close order is NEVER resubmitted.
+    position_sign = 1 if size > 0 else -1
+    confirmed_fill = filled_sz > 0
+    verification = _verify_close_position(
+        credentials, account, symbol, isolated,
+        requested=abs_size, filled=filled_sz,
+        position_sign=position_sign, expected_change=confirmed_fill,
+    )
+    after_size = verification["size"]
+    # The snapshot the verifier already read is reused: one more read would
+    # race the settle and would only add latency.
+    after_account = verification.get("snapshot")
+    if not isinstance(after_account, Mapping):
+        try:
+            after_account = _validate_close_snapshot(
+                credentials, account, _live_account(credentials))
+            after_size = _lane_position_size(
+                _position_rows(after_account, symbol), isolated)
+        except Exception as exc:  # noqa: BLE001
+            return make_failure(operation, name, account, "CLOSE_VERIFICATION_UNAVAILABLE", "Bulk returned a response but a valid, account-bound positions snapshot could not verify the result; no retry was made.", data={"close_status": "unknown", "verified": False, "retry_safe": False, "order_ids": parsed["order_ids"], "bulk_status": classification, "verification_error": sanitize_error_message(str(exc))})
+
+    common = {
+        "verified": True,
+        "requested_size": _plain_decimal(abs_size),
+        "remaining_size": _plain_decimal(abs(after_size)),
+        "remaining_signed_size": _plain_decimal(after_size),
+        "order_ids": parsed["order_ids"],
+        "bulk_status": classification,
+        "bulk_outcome": outcome,
+        "native_statuses": parsed["statuses"],
+        "executed_size": _plain_decimal(filled_sz),
+        "expected_remaining_size": _plain_decimal(verification["expected"]),
+        "verification_reads": verification["reads"],
+        "verification_expired": verification["expired"],
+        "retry_safe": False,
+    }
     reduced = after_size * size > 0 and abs(after_size) < abs(size)
     if reduced:
         # The position is smaller than it was. The protection may still cover
@@ -3539,6 +4114,32 @@ def _bulk_position_action(credentials: Mapping[str, str], account: str, operatio
         after_account, symbol, close_side, isolated)
     if (classification == "pending" or (classification == "unknown" and _payload_ok(response))) and after_close_orders:
         return make_failure(operation, name, account, "CLOSE_ACCEPTED", "Bulk accepted a pending reduce-only close order; the position is not confirmed closed.", data={**common, "close_status": "pending", "open_order_ids": [str(o.get("orderId") or o.get("oid") or "") for o in after_close_orders]})
+
+    # ------------------------------------------------------------------
+    # The response and the position state DISAGREE.
+    # ------------------------------------------------------------------
+    # The authoritative order history settles it. If the history shows the
+    # close order FILLED, the close DID happen, whatever the position
+    # snapshot says at this instant. This is the case that produced the
+    # production CLOSE_OUTCOME_UNKNOWN on 2026-11-29: the response carried
+    # "working" + "filled" (which the old parser collapsed to "unknown")
+    # while the position had already gone.
+    history = _close_history_evidence(credentials, symbol, parsed.get("order_ids") or [])
+    if history.get("filled_sz") is not None and history["filled_sz"] > 0:
+        history_filled = _decimal(history["filled_sz"])
+        expected = _expected_remaining_size(abs_size, history_filled, position_sign)
+        if abs(after_size - expected) <= Decimal("1e-9"):
+            with _close_guard_lock:
+                _close_guard.discard(guard_key)
+            protection = _manage_protection_after_close(
+                credentials, account, symbol, isolated, position_side,
+                before_protection, after_size, after_account)
+            if after_size == 0:
+                return make_success(operation, name, account, data={**common, "close_status": "fully_closed", "confirmed_by": "order_history", "history_executed_size": _plain_decimal(history_filled), **protection})
+            protection = _manage_protection_after_close(
+                credentials, account, symbol, isolated, position_side,
+                before_protection, after_size, after_account)
+            return make_failure(operation, name, account, "CLOSE_PARTIALLY_FILLED", "Bulk close reduced but did not flatten the position; no automatic retry was made.", data={**common, "close_status": "partially_filled", "confirmed_by": "order_history", "history_executed_size": _plain_decimal(history_filled), **protection})
     return make_failure(operation, name, account, "CLOSE_OUTCOME_UNKNOWN", "Bulk response and verified position state do not establish a completed close; no automatic retry was made.", data={**common, "close_status": "unknown"})
 
 
