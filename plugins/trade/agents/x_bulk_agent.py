@@ -1207,7 +1207,12 @@ def _classification(order_type: str, reduce_only: bool) -> str:
         return "take_profit"
     if normalized in {"stop", "stoploss", "stop_loss"}:
         return "stop_loss"
-    if normalized in {"range", "trigger", "trailing"}:
+    if normalized in {"range", "rng", "oco", "rangeoco"}:
+        # A native RANGE / OCO order: ONE order carrying BOTH protection
+        # legs (a stop and a take-profit, linked so that firing one cancels
+        # the other). It is not a trigger basket and not a single leg.
+        return "range"
+    if normalized in {"trigger", "trailing"}:
         return "trigger"
     if reduce_only and normalized != "limit":
         return "other"
@@ -1822,7 +1827,7 @@ def _is_conditional_protection_order(row: Mapping[str, Any]) -> bool:
     """
     classification = _classification(
         str(row.get("orderType") or ""), bool(row.get("reduceOnly")))
-    return classification in {"take_profit", "stop_loss", "trigger"}
+    return classification in {"take_profit", "stop_loss", "trigger", "range"}
 
 
 def _pending_close_orders(
@@ -2710,7 +2715,7 @@ def _conditional_rows(full_account: Mapping[str, Any], symbol: str) -> list[Dict
             continue
         if str(row.get("symbol") or "").strip().upper() != symbol.upper():
             continue
-        if _classification(str(row.get("orderType") or ""), bool(row.get("reduceOnly"))) not in {"take_profit", "stop_loss"}:
+        if _classification(str(row.get("orderType") or ""), bool(row.get("reduceOnly"))) not in {"take_profit", "stop_loss", "range"}:
             continue
         out.append(row)
     return out
@@ -2770,6 +2775,13 @@ def _bucket_protection_rows(
         classification = _classification(
             str(row.get("orderType") or ""), bool(row.get("reduceOnly"))
         )
+        if classification == "range":
+            # A native range order carries BOTH legs in ONE order. It is
+            # expanded into its two legs so the caller sees a take profit
+            # and a stop loss; both legs keep the range order's own id.
+            for leg in _range_order_legs(row):
+                buckets[str(leg.get("leg_bucket") or "sl")].append(leg)
+            continue
         if classification not in {"take_profit", "stop_loss"}:
             continue
         buckets["tp" if classification == "take_profit" else "sl"].append(row)
@@ -2821,6 +2833,116 @@ def _protection_closing_side(position_side: str) -> str:
     questions, and conflating them is what produced inverted take-profits.
     """
     return "sell" if position_side == "long" else "buy"
+
+
+def _range_order_legs(
+    row: Mapping[str, Any],
+    position_side: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Split a native RANGE / OCO order into its two protection legs.
+
+    A Bulk range order is ONE native order that carries BOTH protection
+    legs: a stop loss at the lower trigger and a take profit at the upper
+    trigger, linked so that firing one cancels the other. The two legs SHARE
+    the range order's own order id - there is no separate id per leg - so
+    every leg keeps ``oid`` pointing at the range order and also records the
+    range order's id in ``range_oid``.
+
+    The leg a trigger represents depends on the POSITION direction:
+
+        long  -> the UPPER trigger is the take profit, the LOWER the stop
+        short -> the LOWER trigger is the take profit, the UPPER the stop
+
+    That is the mirror of the standalone ``tp`` / ``st`` rule, and it is the
+    opposite of the standalone conditional convention (where a take profit
+    above the mark protects a long). The range order is a COLLAR around the
+    position, so both legs sit on the far side of the entry, and it is the
+    position direction that says which leg is which.
+
+    The trigger levels are read from the order's ``trigger`` block when it
+    carries both ends, and otherwise from the order's own price fields. A
+    range order whose levels cannot both be read yields NO legs: guessing
+    would let the agent cancel the wrong protection.
+    """
+    if _classification(str(row.get("orderType") or ""),
+                       bool(row.get("reduceOnly"))) != "range":
+        return []
+    trigger = row.get("trigger")
+    if not isinstance(trigger, Mapping):
+        trigger = {}
+
+    def _level(*names: str) -> Optional[Decimal]:
+        for name in names:
+            for source in (trigger, row):
+                if not isinstance(source, Mapping):
+                    continue
+                raw = source.get(name)
+                if raw is None:
+                    continue
+                value = _decimal(raw)
+                if value > 0:
+                    return value
+        return None
+
+    lower = _level("pmin", "lowerPrice", "stopPrice", "pxMin")
+    upper = _level("pmax", "upperPrice", "takeProfitPrice", "pxMax")
+    if lower is None or upper is None:
+        return []
+    if lower > upper:
+        lower, upper = upper, lower
+    if lower == upper:
+        return []
+
+    # The position direction decides which leg is which. Without it the
+    # order cannot be mapped onto a take profit and a stop loss at all.
+    side = position_side
+    if side is None:
+        side = _range_order_position_side(row)
+    if side not in ("long", "short"):
+        return []
+
+    lower_is_tp = side == "short"
+    legs: List[Dict[str, Any]] = []
+    for price, is_tp in ((lower, lower_is_tp), (upper, not lower_is_tp)):
+        leg = dict(row)
+        leg["orderType"] = "takeProfit" if is_tp else "stop"
+        leg["trigger"] = {"isAbove": price == upper, "px": float(price)}
+        leg["leg_price"] = float(price)
+        leg["leg_bucket"] = "tp" if is_tp else "sl"
+        # Both legs SHARE the range order's own order id: there is no
+        # separate id per leg, so cancelling either leg cancels the range
+        # order and therefore BOTH legs.
+        range_oid = str(row.get("orderId") or row.get("oid") or "").strip()
+        leg["orderId"] = range_oid
+        leg["oid"] = range_oid
+        leg["range_oid"] = range_oid
+        leg["is_range_leg"] = True
+        legs.append(leg)
+    return legs
+
+
+def _range_order_position_side(row: Mapping[str, Any]) -> Optional[str]:
+    """Which position side a native range order collars.
+
+    A range order is a collar AROUND a position, so the position direction
+    is what tells the two legs apart. The exchange reports it through the
+    order's own direction field; when that is absent the size sign is used,
+    because a range order's size sign DOES follow the position (unlike a
+    standalone conditional, whose size sign follows the trigger leg).
+    """
+    for name in ("d", "isBuy", "is_buy", "positionIsBuy"):
+        raw = row.get(name)
+        if isinstance(raw, bool):
+            return "long" if raw else "short"
+    side = row.get("positionSide") or row.get("side")
+    if isinstance(side, str) and side.strip().lower() in ("long", "short"):
+        return side.strip().lower()
+    raw_size = row.get("size")
+    if raw_size is not None:
+        value = _decimal(raw_size)
+        if value != 0:
+            return "long" if value > 0 else "short"
+    return None
 
 
 def _conditional_protected_side(row: Mapping[str, Any]) -> Optional[str]:
@@ -2893,7 +3015,20 @@ def _protection_rows_for_position(
         for bucket, rows in _protection_rows(
                 credentials, symbol, fallback_snapshot=full_account).items():
             source.extend(rows)
+
+    # A native range order is ONE order with BOTH legs. It is expanded here
+    # so the rest of the agent sees a take profit and a stop loss that
+    # happen to share one order id - and so a range order placed by the
+    # Bulk web client is recognised exactly like one this agent placed.
+    expanded: list[Dict[str, Any]] = []
     for row_item in source:
+        if _classification(str(row_item.get("orderType") or ""),
+                           bool(row_item.get("reduceOnly"))) == "range":
+            expanded.extend(_range_order_legs(row_item, position_side))
+        else:
+            expanded.append(row_item)
+
+    for row_item in expanded:
         size = _decimal(row_item.get("size") if row_item.get("size") is not None else row_item.get("originalSize"))
         if size == 0:
             continue
