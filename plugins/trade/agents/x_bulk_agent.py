@@ -1616,6 +1616,24 @@ def _encode_action(action: Mapping[str, Any],
         return _write_conditional_action(6, action["tp"], arity)
     if "rng" in action:
         return _write_range_action(7, action["rng"], arity)
+    # NOTE: there is deliberately NO `mod` (modify order) encoder here.
+    #
+    # The `mod` action exists in the protocol and in the official SDK (action
+    # discriminant 2, ``TxModifyOrder { order_id, symbol, amount }``, with
+    # ``amount`` a RAW IEEE754 f64 - not the fixed-point integer the other
+    # size fields use). Its signed bytes were proved byte-identical to the
+    # official WASM signer's.
+    #
+    # AND YET THE NODE REJECTS IT. Measured on Bulk testnet on 2026-11-29:
+    # a `mod` against a real resting order was answered "bad signature" under
+    # BOTH the v12 framing and the legacy (versionless) framing - and the
+    # OFFICIAL SDK's own envelope, signed by the official WASM signer and
+    # posted unchanged, was rejected the same way. The node does not accept
+    # the `mod` action at all, so it cannot be used to resize a resting
+    # order or a conditional.
+    #
+    # The consequence for this agent: resizing a protection is done with a
+    # VERIFIED cancel-and-replace, never with `mod`.
     if "cx" in action:
         row = action["cx"]
         return b"".join([struct.pack("<I", 3), _write_string(row["c"]), _b58decode(str(row["oid"]))])
@@ -3117,6 +3135,659 @@ def _write_range_action(discriminant: int, row: Mapping[str, Any],
     return b"".join(body)
 
 
+def _bulk_range_action(
+    *,
+    symbol: str,
+    size: Decimal,
+    pmin: Decimal,
+    pmax: Decimal,
+    is_long: bool,
+    isolated: bool,
+    lmin: Optional[Decimal] = None,
+    lmax: Optional[Decimal] = None,
+) -> Dict[str, Any]:
+    """Build a native Bulk RANGE / OCO action (``rng``).
+
+    A range order is ONE order carrying BOTH protection legs: a stop loss
+    at the lower collar level and a take profit at the upper one, linked so
+    that firing either cancels the other.
+
+    ``d`` is the POSITION DIRECTION (``true`` = long collar), NOT the
+    trigger direction: for a range order the order is a collar AROUND the
+    position, so ``d`` says whether the position is long or short. This is
+    the one place where ``rng`` differs from ``tp``/``st``, where ``d``
+    selects the trigger direction. Proven byte-exact against the official
+    WASM signer for both directions.
+
+    ``pmin`` is the LOWER level and ``pmax`` the UPPER one, always in that
+    order on the wire regardless of which leg they represent: for a long
+    the lower level is the stop loss and the upper is the take profit; for
+    a short it is the mirror.
+
+    ``lmin`` / ``lmax`` are the OPTIONAL limit prices for the two legs. When
+    they are absent the leg fills as a market order on trigger.
+
+    The size is sent as an absolute quantity: the wire field is an
+    unsigned fixed-point number, so the direction is expressed by ``d`` and
+    by the reduce-only routing, never by a sign.
+    """
+    lower = min(pmin, pmax)
+    upper = max(pmin, pmax)
+    row = {
+        "c": symbol,
+        "d": bool(is_long),
+        "sz": float(abs(size)),
+        "pmin": float(lower),
+        "pmax": float(upper),
+        "lmin": None if lmin is None else float(lmin),
+        "lmax": None if lmax is None else float(lmax),
+        "i": bool(isolated),
+    }
+    return {"rng": row}
+
+
+def _reconcile_protection_order(
+    credentials: Mapping[str, str],
+    symbol: str,
+    oid: str,
+) -> Optional[bool]:
+    """Is the order still resting, according to the AUTHORITATIVE book?
+
+    Used after an ambiguous cancellation or an ambiguous replacement: the
+    trigger book is the authority, so the agent never acts on a stale
+    belief about whether an order exists. Returns ``True`` when the order
+    is still resting, ``False`` when it is gone, and ``None`` when the
+    book could not be read at all - and ``None`` must NOT be treated as
+    "absent".
+    """
+    if not oid:
+        return None
+    try:
+        rows = _conditional_orders(credentials)
+    except Exception:  # noqa: BLE001 - an unreadable book is not an absence
+        return None
+    for row in rows:
+        if str(row.get("orderId") or row.get("oid") or "") == oid:
+            return True
+    return False
+
+
+def _apply_range_protection(
+    credentials: Mapping[str, str],
+    account: str,
+    operation: str,
+    exchange: str,
+    symbol: str,
+    isolated: bool,
+    position_side: str,
+    abs_size: Decimal,
+    plan: Mapping[str, Any],
+    quantized_price: Decimal,
+    trigger_above: bool,
+    closing_side: str,
+    label: str,
+    other_label: str,
+    is_tp: bool,
+    current_side: str,
+    current_size_text: str,
+    tick: Decimal,
+    market: Mapping[str, Any],
+) -> CanonicalResponse:
+    """Place or replace a native RANGE / OCO protection.
+
+    This is the path for the two OCO cases:
+
+    ``convert``
+        the requested leg does not exist but the other leg does as a
+        STANDALONE conditional - cancel it and place a native range order
+        carrying both legs.
+
+    ``replace_range``
+        the requested leg is already part of a native range order - cancel
+        that range order and place a new one with the requested leg at the
+        new trigger price and the other leg at ITS existing price, type and
+        direction.
+
+    Both are a cancel followed by a create. They are kept in SEPARATE
+    transactions because a cancel-and-create batch is NOT atomic (measured
+    on Bulk testnet, 2026-11-29: a batch that cancelled a conditional and
+    then placed a rejected order DID cancel the conditional and DID fail
+    the second action). The replacement is submitted only after the
+    cancellation is CONFIRMED, so a failed cancellation never leaves the
+    position unprotected.
+
+    If the cancellation succeeds and the replacement fails, the ORIGINAL
+    protection is restored and the remaining exposure is reported.
+    """
+    tp_level = _decimal(plan.get("tp_level") or 0)
+    sl_level = _decimal(plan.get("sl_level") or 0)
+    if tp_level <= 0 or sl_level <= 0:
+        return make_failure(
+            operation, exchange, account, "PROTECTION_RANGE_LEVELS_UNKNOWN",
+            "The two collar levels of the range order could not be "
+            "established, so no range order was placed.",
+            data={"retry_safe": False},
+        )
+
+    # The protected quantity is the SMALLER of the two legs' quantities, so
+    # an intentionally partial protection is preserved and neither leg is
+    # silently increased.
+    covered = _decimal(plan.get("covered_size") or abs_size)
+    if covered <= 0:
+        covered = abs_size
+    discrepancy = plan.get("quantity_discrepancy")
+    discrepancy_note = ""
+    if discrepancy is not None and _decimal(discrepancy) > 0:
+        discrepancy_note = (
+            f" The existing protection covered {_plain_decimal(covered)} "
+            f"against a {_plain_decimal(abs_size)} position; that quantity "
+            f"was preserved exactly, so neither leg was silently increased "
+            f"or reduced."
+        )
+
+    # ---- cancel what has to go -----------------------------------------
+    cancel_oid = ""
+    cancel_rows: List[Dict[str, Any]] = []
+    if plan_action_is_replace_range(plan):
+        target = plan.get("row") or {}
+        cancel_oid = str(target.get("orderId") or target.get("oid") or "").strip()
+        cancel_rows = [target]
+    else:
+        other = plan.get("other_row") or {}
+        cancel_oid = str(other.get("orderId") or other.get("oid") or "").strip()
+        cancel_rows = [other]
+    if not cancel_oid:
+        return make_failure(
+            operation, exchange, account, "PROTECTION_ORDER_ID_MISSING",
+            f"The live {label} order has no order id to cancel.",
+        )
+    try:
+        cancel_response = _submit_order(
+            credentials, [{"cx": {"c": symbol, "oid": cancel_oid}}])
+    except Exception as exc:  # noqa: BLE001
+        # The cancellation is AMBIGUOUS: the request may or may not have
+        # reached Bulk. The authoritative trigger book is asked before
+        # anything else happens - if the order is still resting the
+        # replacement must NOT be placed (it would duplicate the
+        # protection), and if it is gone the replacement proceeds.
+        still_resting = _reconcile_protection_order(
+            credentials, symbol, cancel_oid)
+        if still_resting is True:
+            return make_failure(
+                operation, exchange, account, "PROTECTION_REPLACEMENT_UNCERTAIN",
+                "The cancellation of the previous protection was not "
+                "confirmed, and the order is still resting on the trigger "
+                "book, so no replacement was placed and the existing "
+                "protection was left in place. No automatic retry was made.",
+                data={"retry_safe": False, "order_id": cancel_oid,
+                      "error_type": type(exc).__name__,
+                      "reconciled": "still_resting"},
+            )
+        if still_resting is None:
+            return make_failure(
+                operation, exchange, account, "PROTECTION_REPLACEMENT_UNCERTAIN",
+                "The cancellation of the previous protection was not "
+                "confirmed and the trigger book could not be read, so it "
+                "could not be established whether the protection is still "
+                "in place. No replacement was placed and no automatic "
+                "retry was made.",
+                data={"retry_safe": False, "order_id": cancel_oid,
+                      "error_type": type(exc).__name__,
+                      "reconciled": "book_unreadable"},
+            )
+        # The order is confirmed GONE: proceed with the replacement.
+        cancel_parsed = {"classification": "cancelled", "order_ids": [],
+                         "reasons": []}
+    else:
+        cancel_parsed = _position_action_status(cancel_response)
+    if cancel_parsed["classification"] == "rejected":
+        return make_failure(
+            operation, exchange, account, "PROTECTION_REPLACEMENT_REJECTED",
+            f"Bulk rejected the replacement of the existing {label}."
+            + _reason_suffix(cancel_parsed),
+            data={"order_ids": cancel_parsed["order_ids"],
+                  "bulk_reasons": cancel_parsed["reasons"]},
+        )
+
+    # ---- place the new range order -------------------------------------
+    action = _bulk_range_action(
+        symbol=symbol, size=covered,
+        pmin=min(tp_level, sl_level), pmax=max(tp_level, sl_level),
+        is_long=(position_side == "long"), isolated=isolated,
+    )
+    try:
+        response = _submit_order(credentials, [action])
+    except Exception as exc:  # noqa: BLE001
+        # The placement is AMBIGUOUS. The authoritative trigger book is asked
+        # whether the range order actually exists BEFORE anything is
+        # restored: if it is resting, restoring the original protection
+        # would create a DUPLICATE.
+        try:
+            after_account = _validate_close_snapshot(
+                credentials, account, _live_account(credentials))
+            after_protection = _protection_rows_for_position(
+                credentials, after_account, symbol, isolated, position_side)
+            after_tp = list(after_protection.get("tp") or [])
+            after_sl = list(after_protection.get("sl") or [])
+            exists = bool(after_tp) and bool(after_sl)
+        except Exception:  # noqa: BLE001
+            after_tp, after_sl, exists = [], [], None
+        if exists:
+            return make_failure(
+                operation, exchange, account, "PROTECTION_SUBMISSION_UNCERTAIN",
+                "Bulk did not confirm the range order, but the trigger book "
+                "shows it IS in place, so nothing was restored and no "
+                "duplicate protection was created. No automatic retry was "
+                "made.",
+                data={"retry_safe": False, "error_type": type(exc).__name__,
+                      "reconciled": "range_exists",
+                      "position_unprotected": False},
+            )
+        if exists is None:
+            return make_failure(
+                operation, exchange, account, "PROTECTION_SUBMISSION_UNCERTAIN",
+                "Bulk did not confirm the range order and the trigger book "
+                "could not be read, so it could not be established whether "
+                "the protection exists. Nothing was restored and no "
+                "automatic retry was made.",
+                data={"retry_safe": False, "error_type": type(exc).__name__,
+                      "reconciled": "book_unreadable"},
+            )
+        # The range order is confirmed ABSENT: the original protection can
+        # be restored safely.
+        restored = _restore_range_protection(
+            credentials, cancel_rows, symbol, isolated, position_side)
+        return make_failure(
+            operation, exchange, account, "PROTECTION_SUBMISSION_UNCERTAIN",
+            "Bulk did not confirm the range order. No automatic retry was "
+            "made."
+            + _unprotected_note(restored, bool(cancel_rows), label),
+            data={"retry_safe": False, "error_type": type(exc).__name__,
+                  "reconciled": "range_absent",
+                  "previous_protection_restored": restored,
+                  "position_unprotected": bool(cancel_rows) and restored is False},
+        )
+    parsed = _position_action_status(response)
+    if parsed["classification"] == "rejected":
+        restored = _restore_range_protection(
+            credentials, cancel_rows, symbol, isolated, position_side)
+        return make_failure(
+            operation, exchange, account, "PROTECTION_REJECTED",
+            "Bulk rejected the range order."
+            + _reason_suffix(parsed)
+            + _unprotected_note(restored, bool(cancel_rows), label),
+            data={"order_ids": parsed["order_ids"], "retry_safe": False,
+                  "previous_protection_restored": restored,
+                  "position_unprotected": bool(cancel_rows) and restored is False,
+                  "bulk_reasons": parsed["reasons"],
+                  "native_statuses": parsed["statuses"]},
+        )
+
+    # ---- verify through the authoritative openOrders -------------------
+    try:
+        after_account = _validate_close_snapshot(
+            credentials, account, _live_account(credentials))
+        after_protection = _protection_rows_for_position(
+            credentials, after_account, symbol, isolated, position_side)
+    except Exception as exc:  # noqa: BLE001
+        return make_failure(
+            operation, exchange, account, "PROTECTION_VERIFICATION_UNAVAILABLE",
+            "Bulk returned a response but a valid, account-bound snapshot "
+            "could not verify the range order; no retry was made.",
+            data={"retry_safe": False, "order_ids": parsed["order_ids"],
+                  "verification_error": sanitize_error_message(str(exc))},
+        )
+    after_tp = list(after_protection.get("tp") or [])
+    after_sl = list(after_protection.get("sl") or [])
+    if len(after_tp) != 1 or len(after_sl) != 1:
+        return make_failure(
+            operation, exchange, account, "PROTECTION_NOT_VERIFIED",
+            f"Expected exactly one take profit and one stop loss after the "
+            f"range order but found {len(after_tp)} and {len(after_sl)}."
+            + (" The position is currently UNPROTECTED."
+               if not after_tp or not after_sl else ""),
+            data={"retry_safe": False, "order_ids": parsed["order_ids"],
+                  "found_tp": len(after_tp), "found_sl": len(after_sl),
+                  "position_unprotected": not after_tp or not after_sl},
+        )
+    placed_tp_price = _conditional_trigger_price(after_tp[0])
+    placed_sl_price = _conditional_trigger_price(after_sl[0])
+    if placed_tp_price != tp_level or placed_sl_price != sl_level:
+        return make_failure(
+            operation, exchange, account, "PROTECTION_NOT_VERIFIED",
+            "The live range order does not match the requested trigger prices.",
+            data={"retry_safe": False,
+                  "expected_tp_price": _plain_decimal(tp_level),
+                  "live_tp_price": _plain_decimal(placed_tp_price) if placed_tp_price is not None else None,
+                  "expected_sl_price": _plain_decimal(sl_level),
+                  "live_sl_price": _plain_decimal(placed_sl_price) if placed_sl_price is not None else None},
+        )
+    placed_oid = str(after_tp[0].get("orderId") or after_tp[0].get("oid") or "")
+    is_oco = bool(after_tp[0].get("is_range_leg"))
+
+    min_notional_note = _protection_min_notional_note(
+        market, covered, max(tp_level, sl_level), label)
+    kind_word = "native OCO range order" if is_oco else "pair of conditionals"
+    message = (
+        f"{label} set at {_plain_decimal(quantized_price)} as a "
+        f"{kind_word}. It triggers {'at or above' if trigger_above else 'at or below'} "
+        f"{_plain_decimal(quantized_price)} and closes the {position_side} "
+        f"position with a {closing_side} order (reduce-only). The "
+        f"{other_label} is at {_plain_decimal(sl_level if is_tp else tp_level)}."
+        + discrepancy_note
+        + (f" {min_notional_note}" if min_notional_note else "")
+    )
+    return make_success(
+        operation, exchange, account,
+        position_action=CanonicalPositionActionResult(
+            operation=operation,
+            symbol=_display_symbol(symbol),
+            verified=True,
+            price=_plain_decimal(quantized_price),
+            removed=False,
+            current_side=current_side,
+            current_size=current_size_text,
+            exchange_order_id=placed_oid or None,
+            message=message,
+        ),
+    )
+
+
+def plan_action_is_replace_range(plan: Mapping[str, Any]) -> bool:
+    """True when the plan replaces an existing native range order."""
+    return str(plan.get("action") or "") == "replace_range"
+
+
+def _range_order_rows_for_oid(
+    protection: Mapping[str, List[Dict[str, Any]]],
+    oid: str,
+) -> List[Dict[str, Any]]:
+    """Every leg of the range order with this order id."""
+    rows: List[Dict[str, Any]] = []
+    for bucket in ("tp", "sl"):
+        for row in protection.get(bucket) or []:
+            if str(row.get("orderId") or row.get("oid") or "") == oid:
+                rows.append(row)
+    return rows
+
+
+def _range_levels_from_rows(
+    rows: List[Dict[str, Any]],
+) -> Optional[Tuple[Decimal, Decimal]]:
+    """The ``(take profit level, stop loss level)`` of a range order."""
+    tp_level: Optional[Decimal] = None
+    sl_level: Optional[Decimal] = None
+    for row in rows:
+        price = _conditional_trigger_price(row)
+        if price is None or price <= 0:
+            continue
+        if row.get("leg_bucket") == "tp":
+            tp_level = price
+        elif row.get("leg_bucket") == "sl":
+            sl_level = price
+    if tp_level is None or sl_level is None:
+        return None
+    return tp_level, sl_level
+
+
+def _range_order_is_long(rows: List[Dict[str, Any]]) -> Optional[bool]:
+    """Whether the range order collars a LONG position."""
+    for row in rows:
+        side = _range_order_position_side(row)
+        if side is not None:
+            return side == "long"
+    return None
+
+
+def _range_limit_prices_from_rows(
+    rows: List[Dict[str, Any]],
+) -> Tuple[Optional[Decimal], Optional[Decimal]]:
+    """The optional limit prices of a range order's two legs.
+
+    The limit price belongs to the LEG, not to the level, so it is read
+    from the leg's own row: a take-profit leg keeps its own limit price and
+    a stop-loss leg keeps its own.
+    """
+    tp_limit: Optional[Decimal] = None
+    sl_limit: Optional[Decimal] = None
+    for row in rows:
+        trigger = row.get("trigger")
+        limit = None
+        if isinstance(trigger, Mapping):
+            limit = trigger.get("limit")
+        if limit is None:
+            limit = row.get("limitPrice")
+        if limit is None:
+            continue
+        value = _decimal(limit)
+        if value <= 0:
+            continue
+        if row.get("leg_bucket") == "tp":
+            tp_limit = value
+        elif row.get("leg_bucket") == "sl":
+            sl_limit = value
+    return tp_limit, sl_limit
+
+
+def _restore_range_protection(
+    credentials: Mapping[str, str],
+    cancelled_rows: List[Dict[str, Any]],
+    symbol: str,
+    isolated: bool,
+    position_side: str,
+) -> Optional[bool]:
+    """Put back the protection that was cancelled before a failed replace.
+
+    A native range order is restored as a pair of standalone conditionals,
+    because the range order itself was the thing that failed to be
+    re-placed. Returns ``True`` when everything was restored, ``False``
+    when something was lost and ``None`` when there was nothing to restore.
+    """
+    if not cancelled_rows:
+        return None
+    results: List[bool] = []
+    for row in cancelled_rows:
+        for leg in _range_order_legs(row, position_side) or [row]:
+            price = _conditional_trigger_price(leg)
+            above = _conditional_is_above(leg)
+            if price is None or price <= 0 or above is None:
+                continue
+            kind = "tp" if leg.get("leg_bucket") == "tp" else "st"
+            results.append(bool(_restore_protection(
+                credentials, kind, symbol, _protection_size_of(leg),
+                price, above, isolated) is True))
+    if not results:
+        return None
+    return all(results)
+
+
+def _protection_plan(
+    operation: str,
+    is_tp: bool,
+    requested_price: Decimal,
+    position_side: str,
+    abs_size: Decimal,
+    protection: Mapping[str, List[Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """Decide what a set-TP / set-SL request means for the live protection.
+
+    The rules, in the order the agent applies them:
+
+    ``remove``
+        the requested price is 0 - remove ONLY the requested protection and
+        leave the other one exactly as it is (standalone protection stays
+        standalone; an OCO loses one leg and the other leg must survive as
+        a standalone conditional).
+
+    ``noop``
+        the requested protection already exists at the requested trigger
+        price with the right direction and the right quantity - nothing to
+        do. This is the idempotent case.
+
+    ``create``
+        there is NO protection at all for the requested leg - place a
+        standalone conditional.
+
+    ``convert``
+        the requested leg does not exist but the OTHER leg does - replace
+        the other leg's standalone conditional with a native RANGE / OCO
+        that carries both legs. This is the standalone-to-OCO conversion.
+
+    ``replace``
+        the requested leg already exists and its trigger price (or its
+        direction) must change - replace it.
+
+    ``replace_range``
+        the requested leg is part of a native OCO and its trigger price
+        must change - cancel the OCO and place a new OCO with the
+        requested leg at the new price and the other leg at ITS existing
+        price, its type and its direction preserved.
+
+    The quantities matter: a conversion or a replacement never silently
+    changes how much is protected. The protected quantity is the MINIMUM
+    of the two legs' quantities, so an intentionally partial protection is
+    preserved, and a discrepancy is REPORTED rather than silently resolved.
+    """
+    target_bucket = "tp" if is_tp else "sl"
+    other_bucket = "sl" if is_tp else "tp"
+    target_rows = list(protection.get(target_bucket) or [])
+    other_rows = list(protection.get(other_bucket) or [])
+
+    if requested_price == 0:
+        return {"action": "remove", "target_bucket": target_bucket,
+                "other_bucket": other_bucket,
+                "target_rows": target_rows, "other_rows": other_rows}
+
+    # ---- is the requested protection ALREADY correct? ---------------
+    for row in target_rows:
+        price = _conditional_trigger_price(row)
+        above = _conditional_is_above(row)
+        if price is None or above is None:
+            continue
+        if price != requested_price:
+            continue
+        if above != _protection_trigger_direction("tp" if is_tp else "st", position_side):
+            continue
+        covered = _protection_size_of(row)
+        if covered == abs_size:
+            return {"action": "noop", "target_bucket": target_bucket,
+                    "other_bucket": other_bucket, "row": row,
+                    "target_rows": target_rows, "other_rows": other_rows}
+        # The trigger is right but the quantity is not: the protection is
+        # smaller than the position, which is an INTENTIONALLY PARTIAL
+        # protection. It is never silently increased.
+        return {"action": "noop_partial", "target_bucket": target_bucket,
+                "other_bucket": other_bucket, "row": row,
+                "covered_size": covered, "target_rows": target_rows,
+                "other_rows": other_rows,
+                "note": (
+                    f"The {target_bucket.upper()} already triggers at "
+                    f"{_plain_decimal(requested_price)} but only covers "
+                    f"{_plain_decimal(covered)} of the "
+                    f"{_plain_decimal(abs_size)} position. That partial "
+                    f"protection was left unchanged."
+                )}
+
+    # ---- the requested leg does NOT exist ----------------------------
+    if not target_rows:
+        if not other_rows:
+            return {"action": "create", "target_bucket": target_bucket,
+                    "other_bucket": other_bucket,
+                    "target_rows": target_rows, "other_rows": other_rows}
+        other = other_rows[0]
+        other_price = _conditional_trigger_price(other)
+        other_above = _conditional_is_above(other)
+        if other_price is None or other_above is None:
+            return {"action": "create", "target_bucket": target_bucket,
+                    "other_bucket": other_bucket,
+                    "target_rows": target_rows, "other_rows": other_rows,
+                    "note": ("The other protection's trigger could not be "
+                             "read, so a standalone conditional was used.")}
+        other_size = _protection_size_of(other)
+        # The conversion preserves the EXISTING leg's quantity exactly. It is
+        # never clamped to the position size and never increased: an
+        # intentionally partial protection survives the conversion as it
+        # was, and any difference from the position size is REPORTED.
+        covered = other_size
+        discrepancy: Optional[Decimal] = None
+        if other_size != abs_size:
+            discrepancy = abs(other_size - abs_size)
+        # Which collar level does each leg occupy?
+        tp_level, sl_level = _range_levels_for(position_side, requested_price, other_price)
+        return {"action": "convert", "target_bucket": target_bucket,
+                "other_bucket": other_bucket, "other_row": other,
+                "other_price": other_price, "other_above": other_above,
+                "covered_size": covered,
+                "quantity_discrepancy": discrepancy,
+                "target_rows": target_rows, "other_rows": other_rows,
+                "tp_level": tp_level, "sl_level": sl_level}
+
+    # ---- the requested leg EXISTS and must change ---------------------
+    target = target_rows[0]
+    if target.get("is_range_leg"):
+        # It is one leg of a native OCO: the range must be REPLACED, with
+        # the other leg's price, type and direction preserved.
+        other_leg = next(
+            (r for r in other_rows if str(r.get("orderId") or "") ==
+             str(target.get("orderId") or "")), None)
+        if other_leg is not None:
+            other_price = _conditional_trigger_price(other_leg)
+            other_above = _conditional_is_above(other_leg)
+            if other_price is not None and other_above is not None:
+                tp_level, sl_level = _range_levels_for(
+                    position_side, requested_price, other_price)
+                covered = _protection_size_of(target)
+                discrepancy = None
+                if covered != abs_size:
+                    discrepancy = abs(covered - abs_size)
+                return {"action": "replace_range", "target_bucket": target_bucket,
+                        "other_bucket": other_bucket, "row": target,
+                        "other_row": other_leg,
+                        "other_price": other_price, "other_above": other_above,
+                        "covered_size": covered,
+                        "quantity_discrepancy": discrepancy,
+                        "target_rows": target_rows, "other_rows": other_rows,
+                        "tp_level": tp_level, "sl_level": sl_level}
+        # The OCO's other leg could not be read: fall back to replacing the
+        # standalone conditional of the requested leg only.
+        return {"action": "replace", "target_bucket": target_bucket,
+                "other_bucket": other_bucket, "row": target,
+                "target_rows": target_rows, "other_rows": other_rows,
+                "note": ("The other leg of the range order could not be "
+                         "read, so only the requested protection was "
+                         "replaced.")}
+
+    # The replacement preserves the existing protection's quantity exactly:
+    # it is never silently increased and never silently reduced.
+    covered = _protection_size_of(target)
+    discrepancy = None
+    if covered != abs_size:
+        discrepancy = abs(covered - abs_size)
+    return {"action": "replace", "target_bucket": target_bucket,
+            "other_bucket": other_bucket, "row": target,
+            "covered_size": covered, "quantity_discrepancy": discrepancy,
+            "target_rows": target_rows, "other_rows": other_rows}
+
+
+def _range_levels_for(
+    position_side: str,
+    requested_price: Decimal,
+    other_price: Decimal,
+) -> tuple[Decimal, Decimal]:
+    """The two collar levels of a range order, and which leg is which.
+
+    For a LONG the upper level is the take profit and the lower one is the
+    stop loss; for a SHORT it is the mirror. The two levels are returned
+    as ``(tp_level, sl_level)`` and are always ordered lower/upper on the
+    wire.
+    """
+    tp_price = requested_price
+    sl_price = other_price
+    if position_side == "short":
+        tp_price, sl_price = other_price, requested_price
+    return tp_price, sl_price
+
+
 def _bulk_conditional_action(
     *,
     kind: str,
@@ -3376,13 +4047,22 @@ def _bulk_protection_action(
         credentials, before_account, symbol, isolated, position_side
     )
     target_bucket = "tp" if is_tp else "sl"
+    other_bucket = "sl" if is_tp else "tp"
     existing_rows = list(protection.get(target_bucket) or [])
-    other_rows = list(protection.get("sl" if is_tp else "tp") or [])
+    other_rows = list(protection.get(other_bucket) or [])
     if len(existing_rows) > 1:
         return make_failure(operation, name, account, "AMBIGUOUS_PROTECTION_STATE", f"Multiple matching {label} orders were found.")
 
     current_side = position_side
     current_size_text = _plain_decimal(abs_size)
+
+    # The plan says what the request MEANS for the live protection: create a
+    # standalone conditional, convert a standalone one into a native OCO,
+    # replace a leg, replace a whole range, remove one leg, or do nothing
+    # because the protection is already correct.
+    plan = _protection_plan(
+        operation, is_tp, requested_price, position_side, abs_size, protection)
+    plan_action = str(plan.get("action") or "create")
 
     def _action_result(**kwargs: Any) -> CanonicalPositionActionResult:
         return CanonicalPositionActionResult(
@@ -3409,6 +4089,17 @@ def _bulk_protection_action(
         oid = str(target.get("orderId") or target.get("oid") or "").strip()
         if not oid:
             return make_failure(operation, name, account, "PROTECTION_ORDER_ID_MISSING", f"The live {label} order has no order id to cancel.")
+
+        # A native OCO carries BOTH legs in ONE order: removing one leg means
+        # cancelling the range order, and the OTHER leg has to be put back
+        # as a standalone conditional so the position keeps its protection.
+        is_range_leg = bool(target.get("is_range_leg"))
+        surviving_leg = None
+        if is_range_leg:
+            surviving_leg = next(
+                (r for r in other_rows
+                 if str(r.get("orderId") or "") == oid), None)
+
         try:
             response = _submit_order(credentials, [{"cx": {"c": symbol, "oid": oid}}])
         except Exception as exc:  # noqa: BLE001 - outcome may be unknown
@@ -3425,6 +4116,19 @@ def _bulk_protection_action(
                 data={"order_ids": parsed["order_ids"], "bulk_reasons": parsed["reasons"]},
             )
 
+        # The other leg of a cancelled OCO has to be restored as a
+        # standalone conditional, otherwise the position loses it.
+        restored = None
+        if is_range_leg and surviving_leg is not None:
+            leg_price = _conditional_trigger_price(surviving_leg)
+            leg_above = _conditional_is_above(surviving_leg)
+            leg_kind = "tp" if surviving_leg.get("leg_bucket") == "tp" else "st"
+            if leg_price is not None and leg_price > 0 and leg_above is not None:
+                restored = _restore_protection(
+                    credentials, leg_kind, symbol,
+                    _protection_size_of(surviving_leg), leg_price,
+                    leg_above, isolated)
+
         try:
             after_account = _validate_close_snapshot(credentials, account, _live_account(credentials))
             after_protection = _protection_rows_for_position(
@@ -3438,12 +4142,24 @@ def _bulk_protection_action(
             )
         after_rows = list(after_protection.get(target_bucket) or [])
         still_present = any(str(r.get("orderId") or r.get("oid") or "") == oid for r in after_rows)
-        other_preserved = len(list(after_protection.get("sl" if is_tp else "tp") or [])) == len(other_rows)
+        after_other = list(after_protection.get(other_bucket) or [])
+        other_preserved = len(after_other) >= len(other_rows)
         if still_present:
             return make_failure(
                 operation, name, account, "PROTECTION_REMOVAL_NOT_VERIFIED",
                 f"The {label} order is still present after the cancellation.",
                 data={"retry_safe": False, "order_id": oid},
+            )
+        if is_range_leg and surviving_leg is not None and not after_other:
+            return make_failure(
+                operation, name, account, "PROTECTION_RESTORE_FAILED",
+                f"The {label} was removed from the range order, but the "
+                f"{other_label} could not be restored as a standalone "
+                f"protection."
+                + _unprotected_note(restored, True, other_label),
+                data={"retry_safe": False, "order_id": oid,
+                      "previous_protection_restored": restored,
+                      "position_unprotected": restored is False},
             )
         if not other_preserved:
             return make_failure(
@@ -3451,15 +4167,28 @@ def _bulk_protection_action(
                 f"The {other_label} was affected by the {label} removal.",
                 data={"retry_safe": False, "order_id": oid},
             )
+        message = (
+            f"{label} removed. The {other_label} was left untouched, so the "
+            f"{position_side} position is still protected by it."
+        )
+        if is_range_leg and surviving_leg is not None:
+            message = (
+                f"{label} removed from the range order. The {other_label} was "
+                f"re-placed as a standalone protection at its own trigger "
+                f"price, so the {position_side} position is still protected "
+                f"by it."
+            )
+            if restored is False:
+                message += (
+                    f" The {other_label} could NOT be restored, so the "
+                    f"position is currently UNPROTECTED."
+                )
         return make_success(
             operation, name, account,
             position_action=_action_result(
                 verified=True, removed=True, current_side=current_side,
                 current_size=current_size_text, exchange_order_id=oid,
-                message=(
-                    f"{label} removed. The {other_label} was left untouched, so the "
-                    f"{position_side} position is still protected by it."
-                ),
+                message=message,
             ),
         )
 
@@ -3503,6 +4232,38 @@ def _bulk_protection_action(
                 f"({_plain_decimal(reference_price)}); Bulk fires a satisfied trigger immediately.",
             )
 
+    # ---- the idempotent case ------------------------------------------
+    if plan_action in ("noop", "noop_partial"):
+        row = plan.get("row") or {}
+        oid = str(row.get("orderId") or row.get("oid") or "")
+        message = (
+            f"{label} is already set at {_plain_decimal(quantized_price)} "
+            f"and triggers {'at or above' if trigger_above else 'at or below'} "
+            f"it, so nothing was changed."
+        )
+        if plan_action == "noop_partial":
+            message = str(plan.get("note") or message)
+        return make_success(
+            operation, name, account,
+            position_action=_action_result(
+                verified=True, price=_plain_decimal(quantized_price), removed=False,
+                current_side=current_side, current_size=current_size_text,
+                exchange_order_id=oid or None, message=message,
+            ),
+        )
+
+    # ---- the OCO cases -------------------------------------------------
+    # A native range order carries BOTH legs in ONE order, so it is
+    # cancelled and re-placed as a whole. The OTHER leg keeps its trigger
+    # price, its type and its direction.
+    if plan_action in ("convert", "replace_range"):
+        return _apply_range_protection(
+            credentials, account, operation, name, symbol, isolated,
+            position_side, abs_size, plan, quantized_price,
+            trigger_above, closing_side, label, other_label, is_tp,
+            current_side, current_size_text, tick, market,
+        )
+
     actions: list[Mapping[str, Any]] = []
     # The previous protection, captured before it is cancelled, so a failed
     # replacement can restore it instead of leaving the position unprotected.
@@ -3511,6 +4272,14 @@ def _bulk_protection_action(
     if existing_rows:
         # Replace: cancel the previous conditional first so the update never
         # leaves a duplicate protection behind.
+        #
+        # A cancel-and-create in ONE batch is NOT atomic: measured on Bulk
+        # testnet on 2026-11-29, a batch that cancelled a conditional and
+        # then placed a rejected order DID cancel the conditional and DID
+        # fail the second action. So the two are kept in SEPARATE
+        # transactions, and the replacement is only submitted after the
+        # cancellation has been confirmed - which minimises the protection
+        # gap without pretending the batch is atomic.
         target = existing_rows[0]
         old_oid = str(target.get("orderId") or target.get("oid") or "").strip()
         if not old_oid:
@@ -3685,9 +4454,19 @@ def _post_close_protection_plan(
     """
     plan: List[Dict[str, Any]] = []
     remaining = abs(after_size)
+    # The two legs of ONE native range order share its order id: cancelling
+    # either leg cancels the whole order, and resizing it means re-placing
+    # the whole range. The plan therefore works on the RANGE as a unit and
+    # emits ONE instruction for it, so the order id is cancelled EXACTLY
+    # ONCE.
+    seen_ranges: set[str] = set()
     for bucket in ("tp", "sl"):
         for row in before_protection.get(bucket) or []:
             oid = str(row.get("orderId") or row.get("oid") or "").strip()
+            is_range_leg = bool(row.get("is_range_leg"))
+            if is_range_leg and oid in seen_ranges:
+                # The other leg of a range order already in the plan.
+                continue
             covered = _protection_size_of(row)
             instruction: Dict[str, Any] = {
                 "bucket": bucket,
@@ -3695,6 +4474,7 @@ def _post_close_protection_plan(
                 "row": row,
                 "covered_size": covered,
                 "remaining_size": remaining,
+                "is_range_leg": is_range_leg,
             }
             if remaining == 0:
                 instruction["action"] = "remove"
@@ -3704,6 +4484,8 @@ def _post_close_protection_plan(
             else:
                 instruction["action"] = "keep"
             plan.append(instruction)
+            if is_range_leg:
+                seen_ranges.add(oid)
     return plan
 
 
@@ -3713,6 +4495,7 @@ def _execute_post_close_protection(
     symbol: str,
     isolated: bool,
     plan: List[Dict[str, Any]],
+    before_protection: Optional[Mapping[str, List[Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """Carry out a post-close protection plan.
 
@@ -3769,10 +4552,39 @@ def _execute_post_close_protection(
             failures.append({"oid": oid, "action": action,
                              "reason": "PROTECTION_RESIZE_UNSUPPORTED"})
             continue
-        replacement = _bulk_conditional_action(
-            kind=kind, symbol=symbol, size=new_size,
-            threshold=threshold, trigger_above=is_above, isolated=isolated,
-        )
+
+        if instruction.get("is_range_leg"):
+            # The resized order is a native RANGE / OCO: the WHOLE range is
+            # re-placed, with BOTH trigger prices and the optional limit
+            # prices preserved and only the QUANTITY changed.
+            range_rows = _range_order_rows_for_oid(
+                before_protection, oid)
+            levels = _range_levels_from_rows(range_rows)
+            if levels is None:
+                failures.append({"oid": oid, "action": action,
+                                 "reason": "PROTECTION_RESIZE_UNSUPPORTED",
+                                 "detail": "the range order's two levels could "
+                                           "not be read"})
+                continue
+            tp_level, sl_level = levels
+            is_long = _range_order_is_long(range_rows)
+            if is_long is None:
+                failures.append({"oid": oid, "action": action,
+                                 "reason": "PROTECTION_RESIZE_UNSUPPORTED",
+                                 "detail": "the range order's position "
+                                           "direction could not be read"})
+                continue
+            lmin, lmax = _range_limit_prices_from_rows(range_rows)
+            replacement = _bulk_range_action(
+                symbol=symbol, size=new_size,
+                pmin=min(tp_level, sl_level), pmax=max(tp_level, sl_level),
+                is_long=is_long, isolated=isolated, lmin=lmin, lmax=lmax,
+            )
+        else:
+            replacement = _bulk_conditional_action(
+                kind=kind, symbol=symbol, size=new_size,
+                threshold=threshold, trigger_above=is_above, isolated=isolated,
+            )
         try:
             place_response = _submit_order(credentials, [replacement])
         except Exception as exc:  # noqa: BLE001
@@ -3787,10 +4599,14 @@ def _execute_post_close_protection(
             # original protection back - at its ORIGINAL size, which is the
             # best available approximation of what was lost - and report the
             # remaining exposure explicitly.
-            restored = _restore_protection(
-                credentials, kind, symbol,
-                _decimal(instruction.get("covered_size") or 0),
-                threshold, is_above, isolated)
+            if instruction.get("is_range_leg"):
+                restored = _restore_range_protection(
+                    credentials, [row], symbol, isolated, "long")
+            else:
+                restored = _restore_protection(
+                    credentials, kind, symbol,
+                    _decimal(instruction.get("covered_size") or 0),
+                    threshold, is_above, isolated)
             failures.append({"oid": oid, "action": action,
                              "reason": "PROTECTION_RESIZE_REJECTED",
                              "bulk_reasons": place_parsed["reasons"],
@@ -3930,7 +4746,8 @@ def _manage_protection_after_close(
         return base
 
     result = _execute_post_close_protection(
-        credentials, account, symbol, isolated, live_plan)
+        credentials, account, symbol, isolated, live_plan,
+        before_protection=before_protection)
     base["protection_removed_order_ids"] = result["removed_order_ids"]
     base["protection_resized_order_ids"] = result["resized_order_ids"]
     base["protection_kept_order_ids"] = result["kept_order_ids"]

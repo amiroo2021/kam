@@ -146,6 +146,33 @@ def exchange_accepts_conditional(
     return trigger_price < mark
 
 
+def _live_range_row(oid: str, tp_level: float, sl_level: float,
+                     size: float, is_long: bool,
+                     symbol: str = "BTC-USD", iso: bool = False) -> dict:
+    """The row a native RANGE / OCO order leaves on the trigger book.
+
+    ONE order, TWO legs: the row carries both collar levels, and the
+    position direction says which level is the take profit.
+    """
+    signed = size if is_long else -size
+    return {
+        "symbol": symbol,
+        "orderId": oid,
+        "price": tp_level,
+        "originalSize": signed,
+        "size": signed,
+        "filledSize": 0.0,
+        "reduceOnly": True,
+        "iso": iso,
+        "orderType": "range",
+        "d": is_long,
+        "trigger": {"isAbove": tp_level > sl_level, "px": tp_level,
+                    "pmin": min(tp_level, sl_level), "pmax": max(tp_level, sl_level)},
+        "tif": "gtc",
+        "status": "resting",
+    }
+
+
 def _live_row(kind: str, oid: str, price: float, is_above: bool, size: float,
               symbol: str = "BTC-USD", iso: bool = False) -> dict:
     """Build a live conditional row in the shape the node reports."""
@@ -265,6 +292,34 @@ class _BulkNode:
                 leg_sign = 1.0 if trigger_above else -1.0
                 new_rows.append(_live_row(kind, self._next_oid(), price,
                                           trigger_above, leg_sign * size))
+                continue
+            if "rng" in action:
+                # A native RANGE / OCO order: ONE order carrying BOTH legs.
+                # `d` is the POSITION direction for a range order (unlike
+                # tp/st, where it is the trigger direction), and the lower
+                # collar level is the stop leg for a long and the take
+                # profit leg for a short.
+                if self.reject_with is not None:
+                    self.rejects.append(("rng", self.reject_with))
+                    return _rejected_response(self.reject_with)
+                row = action["rng"]
+                is_long = bool(row.get("d"))
+                if is_long != (self.position_side == "long"):
+                    reason = "range direction does not collar the position"
+                    self.rejects.append(("rng", reason))
+                    return _rejected_response(reason)
+                lower = float(row.get("pmin"))
+                upper = float(row.get("pmax"))
+                size = float(row.get("sz"))
+                # The lower level is the stop leg for a long, the take
+                # profit leg for a short.
+                sl_level, tp_level = (lower, upper) if is_long else (upper, lower)
+                if not (min(tp_level, sl_level) < self.mark < max(tp_level, sl_level)):
+                    reason = "the collar does not straddle the mark price"
+                    self.rejects.append(("rng", reason))
+                    return _rejected_response(reason)
+                new_rows.append(_live_range_row(
+                    self._next_oid(), tp_level, sl_level, size, is_long))
                 continue
             return _rejected_response("unsupported action in this model")
 
@@ -439,14 +494,39 @@ class TestBtcShortTakeProfitAt50000(unittest.TestCase):
 # ----------------------------------------------------------------------
 
 class TestProtectionLifecycle(unittest.TestCase):
-    def test_creating_a_take_profit_leaves_the_stop_loss_alone(self) -> None:
+    def test_setting_the_take_profit_converts_the_stop_loss_into_a_native_oco(self) -> None:
+        """A standalone stop loss plus a take profit becomes ONE native OCO.
+
+        This is the approved behaviour change: setting the missing leg of a
+        protection pair converts the existing standalone conditional into a
+        native RANGE / OCO order carrying BOTH legs. The stop loss keeps its
+        trigger price and its quantity; the take profit gets the requested
+        one; the range order carries the position direction and the
+        isolation lane.
+        """
         node = _BulkNode(mark=100000.0, position_side="long", position_size=0.125)
         node.rows.append(_live_row("st", "sl-1", 90000.0, False, -0.125))
         harness = _Harness(node)
-        resp, _submit = harness.run("set_tp", "120000")
-        self.assertTrue(resp.success)
-        self.assertEqual(len(node.rows), 2)
-        self.assertIn("sl-1", [r["orderId"] for r in node.rows])
+        resp, submit = harness.run("set_tp", "120000")
+        self.assertTrue(resp.success, resp.error)
+
+        # ONE order now carries both legs: the standalone stop loss was
+        # cancelled and replaced by a native range order.
+        self.assertEqual(len(node.rows), 1)
+        self.assertNotIn("sl-1", [r["orderId"] for r in node.rows])
+        row = node.rows[0]
+        self.assertEqual(row["orderType"], "range")
+        # the range order collars the position: the direction is the
+        # POSITION direction for a range order
+        self.assertTrue(row["d"])
+        # both trigger prices are carried, the stop loss keeps its own
+        self.assertEqual(row["trigger"]["pmin"], 90000.0)
+        self.assertEqual(row["trigger"]["pmax"], 120000.0)
+        # the quantity is preserved exactly and the lane is carried
+        self.assertEqual(row["size"], 0.125)
+        self.assertFalse(row["iso"])
+        # the request was carried out as a cancel followed by a create
+        self.assertEqual(len(submit.call_args_list), 2)
 
     def test_removing_the_take_profit_with_zero_keeps_the_stop_loss(self) -> None:
         node = _BulkNode(mark=100000.0, position_side="long", position_size=0.125)
