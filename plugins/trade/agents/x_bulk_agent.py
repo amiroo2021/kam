@@ -1133,6 +1133,26 @@ def _protection_prices_from_orders(full_account: Mapping[str, Any]) -> Dict[tupl
         if size == 0:
             continue
         classification = _classification(str(row.get("orderType") or ""), bool(row.get("reduceOnly")))
+        if classification == "range":
+            # A native RANGE / OCO order carries BOTH legs in ONE order. It
+            # is expanded into its two legs so the position row can show
+            # the take profit AND the stop loss - the same expansion the
+            # protection management uses.
+            for leg in _range_order_legs(row):
+                leg_price = leg.get("leg_price")
+                if leg_price is None:
+                    continue
+                leg_side = _range_order_position_side(leg)
+                if leg_side is None:
+                    continue
+                key = (_display_symbol(leg.get("symbol")), leg_side)
+                bucket = buckets.setdefault(key, {"tp": [], "sl": []})
+                price = _plain_decimal(leg_price)
+                if leg.get("leg_bucket") == "tp":
+                    bucket["tp"].append(price)
+                else:
+                    bucket["sl"].append(price)
+            continue
         if classification not in {"take_profit", "stop_loss"}:
             continue
         # The resting book's size sign is the TRIGGER LEG, not the position
@@ -2524,7 +2544,7 @@ def _positions_orders(
             # Only conditional rows belong on the trigger book; anything else
             # is already represented in the account snapshot.
             if _classification(str(row.get("orderType") or ""), bool(row.get("reduceOnly"))) \
-                    not in {"take_profit", "stop_loss"}:
+                    not in {"take_profit", "stop_loss", "range"}:
                 continue
             existing.append(row)
         merged["openOrders"] = existing

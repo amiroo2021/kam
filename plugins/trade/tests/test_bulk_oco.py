@@ -189,6 +189,44 @@ class TestPhase1Discovery:
         assert by_bucket["sl"]["leg_price"] == 64000.0
         assert by_bucket["tp"]["oid"] == by_bucket["sl"]["oid"]
 
+    def test_the_position_rows_carry_the_oco_take_profit_and_stop_loss(self) -> None:
+        """The GUI-created OCO must be SHOWED in Telegram, not just managed.
+
+        This is the DISPLAY path: the position row the wizard renders
+        carries the take profit and the stop loss, so the Telegram Manage
+        Positions view shows both legs of a native OCO.
+        """
+        row = _live_oco_row(is_long=True, tp_level=65000.0, sl_level=59100.0,
+                            size=5.0152286)
+        account = {
+            "positions": [{"symbol": SYMBOL, "size": 5.0152286, "iso": False,
+                           "price": 59010.91600016, "fairPrice": 60055.785,
+                           "unrealizedPnl": 0.0}],
+            "openOrders": [row],
+        }
+        prices = bulk._protection_prices_from_orders(account)
+        entry = prices.get(("BTC", "long"))
+        assert entry is not None, "the OCO was not attached to the long lane"
+        assert entry["tp"] == "65000"
+        assert entry["sl"] == "59100"
+        assert entry["tp_count"] == 1
+        assert entry["sl_count"] == 1
+
+    def test_a_short_oco_is_attached_to_the_short_lane(self) -> None:
+        """For a short the lower level is the take profit."""
+        row = _live_oco_row(is_long=False, tp_level=55000.0, sl_level=64000.0)
+        account = {
+            "positions": [{"symbol": SYMBOL, "size": -1.0, "iso": False,
+                           "price": 60000.0, "fairPrice": 60000.0,
+                           "unrealizedPnl": 0.0}],
+            "openOrders": [row],
+        }
+        prices = bulk._protection_prices_from_orders(account)
+        entry = prices.get(("BTC", "short"))
+        assert entry is not None, "the OCO was not attached to the short lane"
+        assert entry["tp"] == "55000"
+        assert entry["sl"] == "64000"
+
     def test_the_position_side_falls_back_to_the_size_sign(self) -> None:
         """A range order's size sign DOES follow the position."""
         row = _oco_row(is_long=True)
