@@ -123,8 +123,98 @@ CANCEL_BATCH_RETRY_BASE_SECONDS = 5.0
 # A signature failure happens BEFORE order admission and therefore creates
 # NO order history row, so re-signing the same actions with the other framing
 # can never duplicate an order.
-_TRANSACTION_VERSION_MAINNET = None   # versionless framing on mainnet
-_TRANSACTION_VERSION_TESTNET = 12     # version-12 framing on testnet
+#
+# ---------------------------------------------------------------------------
+# SIGNING LAYOUTS (the real axis)
+# ---------------------------------------------------------------------------
+# Bulk does not have independent "framing" and "payload" knobs. It has a set
+# of SIGNING LAYOUTS, and each layout determines BOTH the batch prefix AND
+# the per-action field arities. The layouts are exactly those of the official
+# bulk-keychain SDK (v0.1.31 `SigningLayout`, v0.1.32 "always v12"):
+#
+#   layout   batch prefix                      market limit cond
+#   ------   --------------------------------   ----- ----- ----
+#   legacy   (none)                                5     7     6
+#   v2       ff*8 "bulk-actions" 02                7     8     7
+#   v3       ff*8 "bulk-actions" 03                7     8     7
+#   v4       ff*8 "bulk-actions" 04                7     8     8
+#   v6       ff*8 "bulk-actions" 06                7     8     8
+#   v12      0c 00 00 00                           7     8     8
+#
+# SDK v0.1.31 NEGOTIATES the layout for the whole batch, in this exact
+# precedence:
+#
+#   1. any action is a transfer            -> V6
+#   2. any action is a leaf conditional    -> V4   (stop / takeProfit /
+#                                                  range / trailing stop)
+#   3. any action carries a builder code   -> V3
+#   4. any action carries explicit slippage-> V2
+#   5. otherwise                           -> Legacy
+#
+# SDK v0.1.32 removed the negotiation and always emits v12.
+#
+# WHICH SDK GENERATION AN ENDPOINT USES:
+#   mainnet -> v0.1.31-style (negotiated layouts, NO "version" envelope field)
+#   testnet -> v0.1.32-style (always v12, "version": 12 in the envelope)
+#
+# The endpoint therefore only selects the SDK GENERATION; the LAYOUT is then
+# derived PER TRANSACTION from the actions in that transaction. One layout is
+# chosen for the whole batch and the prefix, the action arities and the JSON
+# envelope are all coupled to it - incompatible layouts are never mixed.
+#
+# The v0.1.31 Legacy market/limit serialization is the historically proven
+# mainnet encoder (commit f288175): market 30 B, limit 42 B, NO trailing
+# Option bytes. Its 2026-11-27 16:33 limit orders FILLED on mainnet.
+
+_SIGNING_LAYOUT_LEGACY = "legacy"
+_SIGNING_LAYOUT_V2 = "v2"
+_SIGNING_LAYOUT_V3 = "v3"
+_SIGNING_LAYOUT_V4 = "v4"
+_SIGNING_LAYOUT_V6 = "v6"
+_SIGNING_LAYOUT_V12 = "v12"
+
+_SIGNING_LAYOUT_PREFIX: Mapping[str, bytes] = {
+    _SIGNING_LAYOUT_LEGACY: b"",
+    _SIGNING_LAYOUT_V2: b"\xff" * 8 + b"bulk-actions\x02",
+    _SIGNING_LAYOUT_V3: b"\xff" * 8 + b"bulk-actions\x03",
+    _SIGNING_LAYOUT_V4: b"\xff" * 8 + b"bulk-actions\x04",
+    _SIGNING_LAYOUT_V6: b"\xff" * 8 + b"bulk-actions\x06",
+    _SIGNING_LAYOUT_V12: struct.pack("<I", 12),
+}
+
+# Per-layout action arities: market tuple arity, limit struct field count,
+# conditional tuple arity. These are the official SDK's own numbers.
+_SIGNING_LAYOUT_ARITY: Mapping[str, Mapping[str, int]] = {
+    _SIGNING_LAYOUT_LEGACY: {"market": 5, "limit": 7, "conditional": 6},
+    _SIGNING_LAYOUT_V2: {"market": 7, "limit": 8, "conditional": 7},
+    _SIGNING_LAYOUT_V3: {"market": 7, "limit": 8, "conditional": 7},
+    _SIGNING_LAYOUT_V4: {"market": 7, "limit": 8, "conditional": 8},
+    _SIGNING_LAYOUT_V6: {"market": 7, "limit": 8, "conditional": 8},
+    _SIGNING_LAYOUT_V12: {"market": 7, "limit": 8, "conditional": 8},
+}
+
+# The JSON envelope's "version" field per layout. Only the v12 layout carries
+# one; the V2/V3/V4/V6 prefixes are byte-level only and are NOT signalled by
+# any envelope field (exactly like SDK v0.1.31, which emits no "version").
+_SIGNING_LAYOUT_ENVELOPE_VERSION: Mapping[str, Optional[int]] = {
+    _SIGNING_LAYOUT_LEGACY: None,
+    _SIGNING_LAYOUT_V2: None,
+    _SIGNING_LAYOUT_V3: None,
+    _SIGNING_LAYOUT_V4: None,
+    _SIGNING_LAYOUT_V6: None,
+    _SIGNING_LAYOUT_V12: 12,
+}
+
+# The SDK generation an endpoint runs. "v0.1.31" negotiates a layout per
+# transaction; "v0.1.32" always signs v12.
+_SIGNING_GENERATION_MAINNET = "v0.1.31"
+_SIGNING_GENERATION_TESTNET = "v0.1.32"
+
+# Legacy framing constants kept for the per-account override
+# (BULK_<ALIAS>_TRANSACTION_VERSION): 11/none/versionless -> the Legacy
+# layout; 12 -> the v12 layout.
+_TRANSACTION_VERSION_MAINNET = None   # legacy layout on mainnet
+_TRANSACTION_VERSION_TESTNET = 12     # v12 layout on testnet
 
 # Transaction-level error messages that mean "the node refused the signed
 # bytes" rather than "the order was rejected by a business rule". These are
@@ -302,6 +392,118 @@ def _transaction_version_for(credentials: Mapping[str, str]) -> Optional[int]:
         except ValueError:
             pass
     return _default_transaction_version(credentials)
+
+
+# ---------------------------------------------------------------------------
+# Layout selection
+# ---------------------------------------------------------------------------
+
+# The action keys that Bulk's SDK treats as a "leaf conditional" - a stop, a
+# take-profit, a range/OCO or a trailing stop. A transaction containing any of
+# them is signed with the V4 layout.
+_LEAF_CONDITIONAL_KEYS = ("st", "tp", "rng", "trl")
+
+# The action key that Bulk's SDK treats as a transfer (V6 layout).
+_TRANSFER_KEYS = ("tra", "sfa")
+
+
+def _signing_generation_for(credentials: Mapping[str, str]) -> str:
+    """Which SDK generation this endpoint runs.
+
+    mainnet runs the v0.1.31-style negotiated layouts; testnet runs the
+    v0.1.32-style always-v12 signing.
+    """
+    base = str((credentials or {}).get("base_url") or DEFAULT_API_BASE)
+    if _is_testnet_endpoint(base):
+        return _SIGNING_GENERATION_TESTNET
+    return _SIGNING_GENERATION_MAINNET
+
+
+def _action_contains_transfer(action: Mapping[str, Any]) -> bool:
+    """True when the action is a transfer (SDK: ``Action::Transfer``)."""
+    return any(key in action for key in _TRANSFER_KEYS)
+
+
+def _action_contains_leaf_conditional(action: Mapping[str, Any]) -> bool:
+    """True for a stop / take-profit / range / trailing-stop action."""
+    return any(key in action for key in _LEAF_CONDITIONAL_KEYS)
+
+
+def _action_has_builder_code(action: Mapping[str, Any]) -> bool:
+    """True when the action carries a builder code (a.k.a. commission)."""
+    for key in ("m", "l", "st", "tp", "rng", "trl"):
+        row = action.get(key)
+        if isinstance(row, Mapping) and isinstance(row.get("builderCode"), Mapping):
+            return True
+    return False
+
+
+def _action_has_explicit_slippage(action: Mapping[str, Any]) -> bool:
+    """True when the action carries an explicit slippage value.
+
+    Bulk only accepts slippage on market orders, so this is a market-order
+    property - matching the SDK, where the slippage field lives on the order
+    itself and not on the conditional orders.
+    """
+    row = action.get("m")
+    if isinstance(row, Mapping) and row.get("slippage") is not None:
+        return True
+    return False
+
+
+def _select_signing_layout(
+    actions: list[Mapping[str, Any]],
+    generation: str = _SIGNING_GENERATION_MAINNET,
+) -> str:
+    """Choose the signing layout for ONE whole transaction batch.
+
+    This mirrors the official SDK v0.1.31 ``serialize_actions_for_sdk_signing``
+    precedence exactly:
+
+        transfer            -> V6
+        leaf conditional    -> V4
+        builder code        -> V3
+        explicit slippage   -> V2
+        otherwise           -> Legacy
+
+    The v0.1.32 generation dropped the negotiation and always signs v12.
+
+    The layout is chosen ONCE for the entire batch, and the caller couples the
+    batch prefix, the action arities and the JSON envelope to that single
+    layout - incompatible layouts are never mixed within a transaction.
+    """
+    if generation == _SIGNING_GENERATION_TESTNET:
+        return _SIGNING_LAYOUT_V12
+    if any(_action_contains_transfer(a) for a in actions):
+        return _SIGNING_LAYOUT_V6
+    if any(_action_contains_leaf_conditional(a) for a in actions):
+        return _SIGNING_LAYOUT_V4
+    if any(_action_has_builder_code(a) for a in actions):
+        return _SIGNING_LAYOUT_V3
+    if any(_action_has_explicit_slippage(a) for a in actions):
+        return _SIGNING_LAYOUT_V2
+    return _SIGNING_LAYOUT_LEGACY
+
+
+def _signing_layout_arity(layout: str) -> Mapping[str, int]:
+    try:
+        return _SIGNING_LAYOUT_ARITY[layout]
+    except KeyError:
+        raise ValueError(f"Unsupported Bulk signing layout: {layout!r}")
+
+
+def _signing_layout_prefix(layout: str) -> bytes:
+    try:
+        return _SIGNING_LAYOUT_PREFIX[layout]
+    except KeyError:
+        raise ValueError(f"Unsupported Bulk signing layout: {layout!r}")
+
+
+def _signing_layout_envelope_version(layout: str) -> Optional[int]:
+    try:
+        return _SIGNING_LAYOUT_ENVELOPE_VERSION[layout]
+    except KeyError:
+        raise ValueError(f"Unsupported Bulk signing layout: {layout!r}")
 
 
 def _lookup_credentials(account: str) -> Optional[Dict[str, str]]:
@@ -1037,13 +1239,17 @@ def _write_option_commission(row: Mapping[str, Any]) -> bytes:
     return b"\x01" + _b58decode(recipient) + struct.pack("<B", fee)
 
 
-def _write_conditional_action(discriminant: int, row: Mapping[str, Any]) -> bytes:
-    """Encode a conditional action (``st``=5 / ``tp``=6).
+def _write_conditional_action(discriminant: int, row: Mapping[str, Any],
+                              arity: Mapping[str, int]) -> bytes:
+    """Encode a conditional action (``st``=5 / ``tp``=6) for one layout.
 
-    Layout (canonical wincode, matching bulk-keychain v0.1.32):
+    Canonical wincode, with the trailing fields governed by the layout's
+    conditional arity (the official SDK's own numbers):
+
         disc u32 LE | symbol (u64 len + utf8) | d u8 | size u64 scaled
         | threshold u64 scaled | limit Option<scaled> | iso u8
-        | commission Option | slippage Option<scaled>
+        | [commission Option]        when arity >= 7
+        | [slippage Option<scaled>]  when arity == 8
 
     ``d`` is the TRIGGER DIRECTION (true = at/above the threshold, false =
     at/below). The official SDK calls this field ``is_buy``, which is
@@ -1063,10 +1269,7 @@ def _write_conditional_action(discriminant: int, row: Mapping[str, Any]) -> byte
     threshold = _write_scaled(row.get("tr"))
     limit = row.get("lim")
     limit_bytes = b"\x00" if limit is None else b"\x01" + _write_scaled(limit)
-    commission_bytes = _write_option_commission(row)
-    slippage = row.get("slippage")
-    slippage_bytes = b"\x00" if slippage is None else b"\x01" + _write_scaled(slippage)
-    return b"".join([
+    body = [
         struct.pack("<I", discriminant),
         _write_string(symbol),
         _write_bool(bool(row.get("d"))),
@@ -1074,36 +1277,68 @@ def _write_conditional_action(discriminant: int, row: Mapping[str, Any]) -> byte
         threshold,
         limit_bytes,
         _write_bool(bool(row.get("i", False))),
-        commission_bytes,
-        slippage_bytes,
-    ])
+    ]
+    cond_arity = int(arity.get("conditional", 6))
+    if cond_arity >= 7:
+        body.append(_write_option_commission(row))
+    if cond_arity == 8:
+        slippage = row.get("slippage")
+        body.append(b"\x00" if slippage is None else b"\x01" + _write_scaled(slippage))
+    return b"".join(body)
 
 
-def _encode_action(action: Mapping[str, Any]) -> bytes:
+def _encode_action(action: Mapping[str, Any],
+                   arity: Optional[Mapping[str, int]] = None) -> bytes:
+    """Encode one action for the given signing layout.
+
+    ``arity`` is the layout's arity table (``market`` / ``limit`` /
+    ``conditional`` field counts). When omitted the v12 arities are used,
+    which is what the legacy call sites expect.
+
+    The per-layout field counts follow the official bulk-keychain SDK:
+
+      market    tuple: symbol, is_buy, size, reduce_only, iso
+                       [+ commission Option]                when arity >= 6
+                       [+ slippage Option]                  when arity == 7
+      limit     struct: symbol, is_buy, price, size, tif, reduce_only, iso
+                       [+ commission Option]                when arity == 8
+      stop / tp tuple: symbol, d, size, threshold, limit Option, iso
+                       [+ commission Option]                when arity >= 7
+                       [+ slippage Option]                  when arity == 8
+    """
+    if arity is None:
+        arity = _SIGNING_LAYOUT_ARITY[_SIGNING_LAYOUT_V12]
     if "m" in action:
         row = action["m"]
-        return b"".join([
+        body = [
             struct.pack("<I", 0), _write_string(row["c"]), _write_bool(bool(row["b"])),
-            _write_scaled(row["sz"]), _write_bool(bool(row.get("r", False))), _write_bool(bool(row.get("i", False))),
-            _write_option_commission(row),
-            b"\x00" if row.get("slippage") is None else b"\x01" + _write_scaled(row.get("slippage")),
-        ])
+            _write_scaled(row["sz"]), _write_bool(bool(row.get("r", False))),
+            _write_bool(bool(row.get("i", False))),
+        ]
+        market_arity = int(arity.get("market", 7))
+        if market_arity >= 6:
+            body.append(_write_option_commission(row))
+        if market_arity == 7:
+            body.append(b"\x00" if row.get("slippage") is None else b"\x01" + _write_scaled(row.get("slippage")))
+        return b"".join(body)
     if "l" in action:
         row = action["l"]
         tif_map = {"GTC": 0, "IOC": 1, "ALO": 2, "ALO_SLIDE": 3, "ALO_JOIN": 4}
         tif = tif_map.get(str(row.get("tif") or "GTC").upper())
         if tif is None:
             raise ValueError("Unsupported Bulk time-in-force")
-        return b"".join([
+        body = [
             struct.pack("<I", 1), _write_string(row["c"]), _write_bool(bool(row["b"])),
             _write_scaled(row["px"]), _write_scaled(row["sz"]), struct.pack("<I", tif),
             _write_bool(bool(row.get("r", False))), _write_bool(bool(row.get("i", False))),
-            _write_option_commission(row),
-        ])
+        ]
+        if int(arity.get("limit", 8)) == 8:
+            body.append(_write_option_commission(row))
+        return b"".join(body)
     if "st" in action:
-        return _write_conditional_action(5, action["st"])
+        return _write_conditional_action(5, action["st"], arity)
     if "tp" in action:
-        return _write_conditional_action(6, action["tp"])
+        return _write_conditional_action(6, action["tp"], arity)
     if "cx" in action:
         row = action["cx"]
         return b"".join([struct.pack("<I", 3), _write_string(row["c"]), _b58decode(str(row["oid"]))])
@@ -1139,13 +1374,47 @@ def _sign_transaction(
     if configured_signer and configured_signer != derived_signer:
         raise ValueError("Configured Bulk agent public key does not match the private key")
     tx_nonce = int(nonce if nonce is not None else time.time_ns())
-    if version is _VERSION_UNSET:
-        version = _transaction_version_for(credentials)
-    prefix = b"" if version is None else struct.pack("<I", version)
+
+    # ------------------------------------------------------------------
+    # Pick ONE layout for the whole batch, then couple everything to it.
+    # ------------------------------------------------------------------
+    # The layout decides the batch prefix, the per-action field arities and
+    # the JSON envelope together. Mixing them (for example the v12 body with
+    # the versionless prefix) produces bytes that exist in no published
+    # layout and no SDK release - which is exactly what mainnet rejects with
+    # "bad signature".
+    generation = _signing_generation_for(credentials)
+    layout = _select_signing_layout(actions, generation)
+
+    # A per-account pin overrides the negotiated layout:
+    #   BULK_<ALIAS>_TRANSACTION_VERSION=11 / none / versionless -> Legacy
+    #   BULK_<ALIAS>_TRANSACTION_VERSION=12                     -> v12
+    # The pin applies to the WHOLE batch, exactly like the layout it replaces.
+    if version is not _VERSION_UNSET:
+        layout = (_SIGNING_LAYOUT_V12 if version is not None and int(version) == 12
+                  else _SIGNING_LAYOUT_LEGACY)
+    else:
+        override = str((credentials or {}).get("transaction_version") or "").strip().lower()
+        if override:
+            if override in {"none", "versionless", "legacy", "v11", "11"}:
+                layout = _SIGNING_LAYOUT_LEGACY
+            else:
+                try:
+                    if int(override) == 12:
+                        layout = _SIGNING_LAYOUT_V12
+                    else:
+                        layout = _SIGNING_LAYOUT_LEGACY
+                except ValueError:
+                    pass
+
+    arity = _signing_layout_arity(layout)
+    prefix = _signing_layout_prefix(layout)
+    envelope_version = _signing_layout_envelope_version(layout)
+
     message = b"".join([
         prefix,
         struct.pack("<Q", len(actions)),
-        *[_encode_action(a) for a in actions],
+        *[_encode_action(a, arity) for a in actions],
         struct.pack("<Q", tx_nonce),
         account_bytes,
         bytes([_domain_byte(credentials)]),
@@ -1153,13 +1422,13 @@ def _sign_transaction(
     signature = signing_key.sign(message).signature
     envelope: Dict[str, Any] = {}
     # The node selects its transaction parser from this field: absent (or 11)
-    # means the versionless framing, 12 means the prefixed framing. The two are
+    # means the legacy framing, 12 means the v12 framing. The two are
     # mutually exclusive, so the field and the signed bytes must agree.
     #
     # The field MUST come first in the JSON object: Bulk deserializes the
     # envelope as a struct and rejects "version must precede actions".
-    if version is not None:
-        envelope["version"] = version
+    if envelope_version is not None:
+        envelope["version"] = envelope_version
     envelope.update({
         "actions": [dict(a) for a in actions],
         "nonce": str(tx_nonce),
@@ -1210,25 +1479,29 @@ def _is_signature_error(message: Optional[str]) -> bool:
 def _submit_order(credentials: Mapping[str, str], actions: list[Mapping[str, Any]]) -> Dict[str, Any]:
     """Sign and submit one Bulk transaction.
 
-    The framing is chosen per endpoint: mainnet verifies the versionless
-    bytes, testnet verifies the version-12 bytes. When the node refuses the
-    signed bytes the node's own message is surfaced verbatim - the rejection
-    reason is never swallowed or replaced with a generic text.
+    The signing LAYOUT is negotiated per transaction from the actions in it
+    (the official SDK v0.1.31 rule), and the endpoint selects which SDK
+    generation is emulated: mainnet negotiates, testnet always signs v12.
+
+    When the node refuses the signed bytes the node's own message is surfaced
+    verbatim - the rejection reason is never swallowed or replaced with a
+    generic text, and the transaction is NEVER re-signed with another layout.
     """
     base = str(credentials.get("base_url") or DEFAULT_API_BASE)
-    version = _transaction_version_for(credentials)
-    signed = _sign_transaction(credentials, actions, version=version)
+    signed = _sign_transaction(credentials, actions)
+    layout = _select_signing_layout(
+        actions, _signing_generation_for(credentials))
     payload = _post_json(base, "/order", signed)
 
     message = _transaction_error_message(payload)
     if _is_signature_error(message):
         # The node refused the signed bytes. Surface the exact reason; the
-        # framing is a deliberate per-network decision, so it is never
+        # layout is a deliberate per-transaction decision, so it is never
         # silently switched behind the operator's back.
         logger.warning(
-            "Bulk transaction rejected by the node: %s (framing=%s, endpoint=%s)",
+            "Bulk transaction rejected by the node: %s (layout=%s, endpoint=%s)",
             message,
-            "versionless" if version is None else f"v{version}",
+            layout,
             base,
         )
         return {
