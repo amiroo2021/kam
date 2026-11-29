@@ -1537,6 +1537,57 @@ def _live_account(credentials: Mapping[str, str]) -> Dict[str, Any]:
     return _extract_full_account(_account_query(credentials, "fullAccount"))
 
 
+def _is_conditional_protection_order(row: Mapping[str, Any]) -> bool:
+    """True when the row is a resting CONDITIONAL protection order.
+
+    Bulk keeps TP/SL (and range/trigger) orders on a separate trigger book,
+    but reports them in ``openOrders`` with an ``orderType`` of ``takeProfit``,
+    ``stop``, ``range`` or ``trigger`` and a populated ``trigger`` block.
+
+    These are PROTECTION, not a close in flight. They must never be counted
+    as a pending position close: on the trigger book the stored size sign
+    reflects the TRIGGER LEG, not the close side, so a stop-loss resting
+    below a long position looks exactly like a "sell" order - which is the
+    close side for that long.
+    """
+    classification = _classification(
+        str(row.get("orderType") or ""), bool(row.get("reduceOnly")))
+    return classification in {"take_profit", "stop_loss", "trigger"}
+
+
+def _pending_close_orders(
+    full_account: Mapping[str, Any],
+    native: str,
+    close_side: str,
+    isolated: bool,
+) -> list[Dict[str, Any]]:
+    """Reduce-only orders that represent a close already in flight.
+
+    A genuine pending close is an ordinary reduce-only order on the main
+    book - in practice a reduce-only LIMIT that closes the position.
+
+    CONDITIONAL PROTECTION ORDERS ARE EXCLUDED. On Bulk's trigger book the
+    size sign reflects the trigger leg (above = positive, below = negative),
+    not the close side, so deriving the side from the sign makes a
+    stop-loss resting below a long position look like a "sell" order - the
+    close side for that long. Counting it as a pending close made the agent
+    refuse a legitimate manual close with ``CLOSE_IN_PROGRESS``.
+
+    The guard still keeps its job: a real reduce-only close order in the
+    same market and lane is still detected and still blocks a duplicate.
+    """
+    out: list[Dict[str, Any]] = []
+    for row in _orders_for(full_account, native, close_side):
+        if not bool(row.get("reduceOnly")):
+            continue
+        if bool(row.get("iso", False)) != isolated:
+            continue
+        if _is_conditional_protection_order(row):
+            continue
+        out.append(row)
+    return out
+
+
 def _orders_for(full_account: Mapping[str, Any], native: str, side: Optional[str] = None) -> list[Dict[str, Any]]:
     raw = full_account.get("openOrders")
     rows = raw if isinstance(raw, list) else []
@@ -3136,8 +3187,8 @@ def _bulk_position_action(credentials: Mapping[str, str], account: str, operatio
     with _close_guard_lock:
         if guard_key in _close_guard:
             return make_failure(operation, name, account, "CLOSE_OUTCOME_UNKNOWN", "A prior Bulk close for this account/market/lane is unresolved; reconcile state before another submission.", data={"close_status": "unknown", "retry_safe": False})
-        pending = [o for o in _orders_for(before_account, symbol, close_side)
-                   if bool(o.get("reduceOnly")) and bool(o.get("iso", False)) == isolated]
+        pending = _pending_close_orders(
+            before_account, symbol, close_side, isolated)
         if pending:
             return make_failure(operation, name, account, "CLOSE_IN_PROGRESS", "A matching Bulk reduce-only order is already open; refusing a duplicate close.", data={"close_status": "pending", "retry_safe": False})
         _close_guard.add(guard_key)
@@ -3182,8 +3233,8 @@ def _bulk_position_action(credentials: Mapping[str, str], account: str, operatio
         with _close_guard_lock:
             _close_guard.discard(guard_key)
         return make_failure(operation, name, account, "CLOSE_CANCELLED", "Bulk cancelled the close order; the position is not confirmed closed.", data={**common, "close_status": "cancelled"})
-    after_close_orders = [o for o in _orders_for(after_account, symbol, close_side)
-                          if bool(o.get("reduceOnly")) and bool(o.get("iso", False)) == isolated]
+    after_close_orders = _pending_close_orders(
+        after_account, symbol, close_side, isolated)
     if (classification == "pending" or (classification == "unknown" and _payload_ok(response))) and after_close_orders:
         return make_failure(operation, name, account, "CLOSE_ACCEPTED", "Bulk accepted a pending reduce-only close order; the position is not confirmed closed.", data={**common, "close_status": "pending", "open_order_ids": [str(o.get("orderId") or o.get("oid") or "") for o in after_close_orders]})
     return make_failure(operation, name, account, "CLOSE_OUTCOME_UNKNOWN", "Bulk response and verified position state do not establish a completed close; no automatic retry was made.", data={**common, "close_status": "unknown"})
