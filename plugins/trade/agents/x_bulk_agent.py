@@ -45,7 +45,7 @@ import urllib.parse
 import urllib.request
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ..canonical import (
     CanonicalBalance,
@@ -2561,6 +2561,7 @@ def _protection_rows_for_position(
     symbol: str,
     isolated: bool,
     position_side: Optional[str] = None,
+    snapshot_only: bool = False,
 ) -> dict[str, list[Dict[str, Any]]]:
     """Bucket the live TP/SL conditionals that protect one position lane.
 
@@ -2578,25 +2579,36 @@ def _protection_rows_for_position(
     trigger direction does not match the position is therefore NOT a
     protection for it and is excluded - otherwise the agent could report a
     take profit for a short position that is really a stop loss.
+
+    ``snapshot_only`` restricts the read to the account snapshot that was
+    already fetched. The post-close path uses it so that tidying up the
+    protection never issues an extra network query that could race the close.
     """
     buckets: dict[str, list[Dict[str, Any]]] = {"tp": [], "sl": []}
-    for bucket, rows in _protection_rows(credentials, symbol).items():
-        for row_item in rows:
-            size = _decimal(row_item.get("size") if row_item.get("size") is not None else row_item.get("originalSize"))
-            if size == 0:
-                continue
-            row_iso = row_item.get("iso")
-            if isinstance(row_iso, bool) and row_iso != isolated:
-                continue
-            protected_side = _conditional_protected_side(row_item)
-            if (
-                position_side
-                and protected_side is not None
-                and protected_side != position_side
-            ):
-                # Protects the opposite side of the market - not ours.
-                continue
-            buckets[bucket].append(row_item)
+    if snapshot_only:
+        source = _conditional_rows(full_account, symbol)
+    else:
+        source = []
+        for bucket, rows in _protection_rows(credentials, symbol).items():
+            source.extend(rows)
+    for row_item in source:
+        size = _decimal(row_item.get("size") if row_item.get("size") is not None else row_item.get("originalSize"))
+        if size == 0:
+            continue
+        row_iso = row_item.get("iso")
+        if isinstance(row_iso, bool) and row_iso != isolated:
+            continue
+        protected_side = _conditional_protected_side(row_item)
+        if (
+            position_side
+            and protected_side is not None
+            and protected_side != position_side
+        ):
+            # Protects the opposite side of the market - not ours.
+            continue
+        bucket = "tp" if _classification(
+            str(row_item.get("orderType") or ""), bool(row_item.get("reduceOnly"))) == "take_profit" else "sl"
+        buckets[bucket].append(row_item)
     return buckets
 
 
@@ -3132,6 +3144,266 @@ def _bulk_protection_action(
     )
 
 
+def _protection_size_of(row: Mapping[str, Any]) -> Decimal:
+    """The absolute quantity a resting conditional covers."""
+    raw = row.get("size") if row.get("size") is not None else row.get("originalSize")
+    return abs(_decimal(raw))
+
+
+def _post_close_protection_plan(
+    before_protection: Mapping[str, List[Dict[str, Any]]],
+    before_side: str,
+    after_size: Decimal,
+) -> List[Dict[str, Any]]:
+    """Decide what to do with the protection after a close.
+
+    Returns one instruction per live protection row:
+
+    ``{"action": "remove", ...}``
+        the position is GONE - the conditional is an orphan. Bulk does NOT
+        auto-remove a reduce-only conditional when the position it protects
+        is closed (measured on testnet, 2026-11-29), so it has to be
+        cancelled explicitly.
+
+    ``{"action": "resize", ...}``
+        the position is SMALLER than the protection covers - the conditional
+        would close more than is left, so it must be re-placed at the
+        remaining size.
+
+    ``{"action": "keep", ...}``
+        the protection already matches the remaining position - leave it
+        alone. This is the case for an INTENTIONALLY PARTIAL protection: it
+        is never silently increased.
+
+    The protection's trigger price, its type (take profit / stop loss) and
+    its trigger direction are all preserved: only the QUANTITY changes.
+    """
+    plan: List[Dict[str, Any]] = []
+    remaining = abs(after_size)
+    for bucket in ("tp", "sl"):
+        for row in before_protection.get(bucket) or []:
+            oid = str(row.get("orderId") or row.get("oid") or "").strip()
+            covered = _protection_size_of(row)
+            instruction: Dict[str, Any] = {
+                "bucket": bucket,
+                "oid": oid,
+                "row": row,
+                "covered_size": covered,
+                "remaining_size": remaining,
+            }
+            if remaining == 0:
+                instruction["action"] = "remove"
+            elif covered > remaining:
+                instruction["action"] = "resize"
+                instruction["new_size"] = remaining
+            else:
+                instruction["action"] = "keep"
+            plan.append(instruction)
+    return plan
+
+
+def _execute_post_close_protection(
+    credentials: Mapping[str, str],
+    account: str,
+    symbol: str,
+    isolated: bool,
+    plan: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Carry out a post-close protection plan.
+
+    Every step is best effort and NEVER masks the close outcome: the caller
+    reports the position-close result and the protection-management result
+    separately.
+
+    A removal is a cancel of the exact order id. A resize is a cancel of the
+    old conditional followed by a re-place at the remaining size with the
+    SAME trigger price, the SAME type and the SAME trigger direction - and
+    the replacement is submitted only after the cancellation is confirmed, so
+    a failed cancellation never leaves the position unprotected.
+    """
+    removed: List[str] = []
+    resized: List[str] = []
+    kept: List[str] = []
+    failures: List[Dict[str, Any]] = []
+
+    for instruction in plan:
+        action = str(instruction.get("action") or "")
+        oid = str(instruction.get("oid") or "")
+        row = instruction.get("row") or {}
+        if action == "keep":
+            kept.append(oid)
+            continue
+        if not oid:
+            failures.append({"oid": "", "action": action,
+                             "reason": "PROTECTION_ORDER_ID_MISSING"})
+            continue
+        try:
+            cancel_response = _submit_order(credentials, [{"cx": {"c": symbol, "oid": oid}}])
+        except Exception as exc:  # noqa: BLE001 - outcome may be unknown
+            failures.append({"oid": oid, "action": action,
+                             "reason": "PROTECTION_CANCEL_UNCERTAIN",
+                             "error_type": type(exc).__name__})
+            continue
+        parsed = _position_action_status(cancel_response)
+        if parsed["classification"] == "rejected":
+            failures.append({"oid": oid, "action": action,
+                             "reason": "PROTECTION_CANCEL_REJECTED",
+                             "bulk_reasons": parsed["reasons"]})
+            continue
+        removed.append(oid)
+        if action != "resize":
+            continue
+
+        # ---- resize: re-place at the remaining size -------------------
+        bucket = str(instruction.get("bucket") or "")
+        kind = "tp" if bucket == "tp" else "st"
+        new_size = _decimal(instruction.get("new_size") or 0)
+        threshold = _conditional_trigger_price(row)
+        is_above = _conditional_is_above(row)
+        if threshold is None or threshold <= 0 or new_size <= 0 or is_above is None:
+            failures.append({"oid": oid, "action": action,
+                             "reason": "PROTECTION_RESIZE_UNSUPPORTED"})
+            continue
+        replacement = _bulk_conditional_action(
+            kind=kind, symbol=symbol, size=new_size,
+            threshold=threshold, trigger_above=is_above, isolated=isolated,
+        )
+        try:
+            place_response = _submit_order(credentials, [replacement])
+        except Exception as exc:  # noqa: BLE001
+            failures.append({"oid": oid, "action": action,
+                             "reason": "PROTECTION_RESIZE_UNCERTAIN",
+                             "error_type": type(exc).__name__})
+            continue
+        place_parsed = _position_action_status(place_response)
+        if place_parsed["classification"] == "rejected":
+            failures.append({"oid": oid, "action": action,
+                             "reason": "PROTECTION_RESIZE_REJECTED",
+                             "bulk_reasons": place_parsed["reasons"]})
+            continue
+        resized.append(oid)
+
+    return {
+        "removed_order_ids": removed,
+        "resized_order_ids": resized,
+        "kept_order_ids": kept,
+        "failures": failures,
+        "ok": not failures,
+    }
+
+
+def _manage_protection_after_close(
+    credentials: Mapping[str, str],
+    account: str,
+    symbol: str,
+    isolated: bool,
+    position_side: str,
+    before_protection: Mapping[str, List[Dict[str, Any]]],
+    after_size: Decimal,
+    after_account: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Tidy up the protection after a CONFIRMED close.
+
+    Called ONLY after the position state is verified: a full close
+    (``after_size == 0``) or a partial close (the position is smaller).
+
+    Guards, in order:
+
+    1. **Reversal / new position.** If the lane now holds a position of the
+       OPPOSITE side, the old position was closed AND a new one opened in
+       the same lane (a reversal, or a concurrent ladder fill). The old
+       protection belongs to the old position and must not be resized or
+       removed against the new one - so nothing is touched.
+    2. **Stale snapshot.** The protection rows are re-read from the post-close
+       snapshot and only the orders that are STILL resting are considered;
+       an order that is already gone is skipped.
+    3. **Orphan removal.** A full close leaves the conditional orphaned:
+       Bulk does NOT auto-remove a reduce-only conditional when the position
+       it protects is closed (measured on testnet, 2026-11-29). Those are
+       cancelled explicitly.
+    4. **Partial resize.** After a partial close the protection may cover
+       more than is left. It is re-placed at the remaining size with the
+       SAME trigger price, the SAME type and the SAME trigger direction.
+       A protection that already covers LESS than the remaining size is
+       left alone - an intentionally partial protection is never silently
+       increased.
+
+    The result is reported SEPARATELY from the close outcome: a failure
+    here never changes whether the position was closed.
+    """
+    base: Dict[str, Any] = {
+        "protection_removed_order_ids": [],
+        "protection_resized_order_ids": [],
+        "protection_kept_order_ids": [],
+        "protection_failures": [],
+        "protection_status": "not_required",
+    }
+
+    plan = _post_close_protection_plan(before_protection, position_side, after_size)
+    if not plan:
+        return base
+
+    # ---- guard 1: reversal / a new position in the same lane ------------
+    try:
+        lane_rows = [r for r in (after_account.get("positions") or [])
+                     if isinstance(r, dict)
+                     and str(r.get("symbol") or "").strip().upper() == symbol.upper()
+                     and bool(r.get("iso")) == isolated]
+    except Exception:  # noqa: BLE001
+        lane_rows = []
+    live_rows = [r for r in lane_rows if _decimal(r.get("size")) != 0]
+    if live_rows:
+        live_side = "long" if _decimal(live_rows[0].get("size")) > 0 else "short"
+        if live_side != position_side:
+            base["protection_status"] = "skipped_reversal"
+            base["protection_note"] = (
+                f"The {symbol} lane now holds a {live_side} position, so the "
+                f"protection of the closed {position_side} position was left "
+                f"untouched."
+            )
+            return base
+
+    # ---- guard 2: only rows that are STILL resting ---------------------
+    still_resting = set()
+    try:
+        current = _protection_rows_for_position(
+            credentials, after_account, symbol, isolated, position_side,
+            snapshot_only=True)
+        for bucket in ("tp", "sl"):
+            for row in current.get(bucket) or []:
+                oid = str(row.get("orderId") or row.get("oid") or "").strip()
+                if oid:
+                    still_resting.add(oid)
+    except Exception:  # noqa: BLE001 - fall back to the captured rows
+        still_resting = {str(i.get("oid") or "") for i in plan if i.get("oid")}
+
+    live_plan = []
+    for instruction in plan:
+        oid = str(instruction.get("oid") or "")
+        if oid and oid not in still_resting:
+            # Already gone (Bulk removed it, or someone else did) - nothing
+            # to do and nothing to report as a failure.
+            continue
+        live_plan.append(instruction)
+    if not live_plan:
+        base["protection_status"] = "not_required"
+        return base
+
+    result = _execute_post_close_protection(
+        credentials, account, symbol, isolated, live_plan)
+    base["protection_removed_order_ids"] = result["removed_order_ids"]
+    base["protection_resized_order_ids"] = result["resized_order_ids"]
+    base["protection_kept_order_ids"] = result["kept_order_ids"]
+    base["protection_failures"] = result["failures"]
+    base["protection_status"] = "ok" if result["ok"] else "failed"
+    if not result["ok"]:
+        base["protection_note"] = (
+            "The position close itself was confirmed, but the protection "
+            "cleanup did not complete. The failures are listed separately."
+        )
+    return base
+
+
 def _bulk_position_action(credentials: Mapping[str, str], account: str, operation: str, request: Mapping[str, Any]) -> CanonicalResponse:
     """Close a Bulk position natively; TP/SL are handled by
     :func:`_bulk_protection_action`."""
@@ -3183,6 +3455,7 @@ def _bulk_position_action(credentials: Mapping[str, str], account: str, operatio
         return make_failure(operation, name, account, "POSITION_SIZE_INVALID", "Live Bulk position size does not conform to market increment/precision.")
 
     close_side = "buy" if size < 0 else "sell"
+    position_side = "long" if size > 0 else "short"
     guard_key = (str(credentials.get("account_pubkey") or ""), symbol.upper(), isolated)
     with _close_guard_lock:
         if guard_key in _close_guard:
@@ -3192,6 +3465,25 @@ def _bulk_position_action(credentials: Mapping[str, str], account: str, operatio
         if pending:
             return make_failure(operation, name, account, "CLOSE_IN_PROGRESS", "A matching Bulk reduce-only order is already open; refusing a duplicate close.", data={"close_status": "pending", "retry_safe": False})
         _close_guard.add(guard_key)
+
+    # The protection that exists BEFORE the close. It is captured now so the
+    # post-close step knows which orders belonged to THIS position, in THIS
+    # symbol and THIS isolation lane - and so a concurrent ladder fill or a
+    # position reversal cannot make it touch a new position's protection.
+    #
+    # The rows are read from the snapshot that was ALREADY fetched, never
+    # from a fresh network query: an extra query here would race the close
+    # and would make the close depend on a second read succeeding.
+    #
+    # Nothing is cancelled here: the protection stays in place until the
+    # close is CONFIRMED. A rejected, pending or ambiguous close must leave
+    # every existing protection untouched.
+    try:
+        before_protection = _protection_rows_for_position(
+            credentials, before_account, symbol, isolated, position_side,
+            snapshot_only=True)
+    except Exception:  # noqa: BLE001 - protection state is optional
+        before_protection = {"tp": [], "sl": []}
 
     # Bulk requires r=true for reduce-only and i routes base vs isolated margin.
     action = {"m": {"c": symbol, "b": close_side == "buy", "sz": float(abs_size), "r": True, "i": isolated}}
@@ -3224,11 +3516,21 @@ def _bulk_position_action(credentials: Mapping[str, str], account: str, operatio
         return make_failure(operation, name, account, "CLOSE_REJECTED", "Bulk rejected the reduce-only close order.", data={**common, "close_status": "rejected"})
     reduced = after_size * size > 0 and abs(after_size) < abs(size)
     if reduced:
-        return make_failure(operation, name, account, "CLOSE_PARTIALLY_FILLED", "Bulk close reduced but did not flatten the position; no automatic retry was made.", data={**common, "close_status": "partially_filled"})
+        # The position is smaller than it was. The protection may still cover
+        # the OLD size, which would close more than is left, so it is resized
+        # to the remaining size. A protection that already covers less is left
+        # alone - an intentionally partial protection is never increased.
+        protection = _manage_protection_after_close(
+            credentials, account, symbol, isolated, position_side,
+            before_protection, after_size, after_account)
+        return make_failure(operation, name, account, "CLOSE_PARTIALLY_FILLED", "Bulk close reduced but did not flatten the position; no automatic retry was made.", data={**common, "close_status": "partially_filled", **protection})
     if classification == "filled" and after_size == 0:
         with _close_guard_lock:
             _close_guard.discard(guard_key)
-        return make_success(operation, name, account, data={**common, "close_status": "fully_closed"})
+        protection = _manage_protection_after_close(
+            credentials, account, symbol, isolated, position_side,
+            before_protection, after_size, after_account)
+        return make_success(operation, name, account, data={**common, "close_status": "fully_closed", **protection})
     if classification == "cancelled":
         with _close_guard_lock:
             _close_guard.discard(guard_key)
