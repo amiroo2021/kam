@@ -185,12 +185,12 @@ _SIGNING_LAYOUT_PREFIX: Mapping[str, bytes] = {
 # Per-layout action arities: market tuple arity, limit struct field count,
 # conditional tuple arity. These are the official SDK's own numbers.
 _SIGNING_LAYOUT_ARITY: Mapping[str, Mapping[str, int]] = {
-    _SIGNING_LAYOUT_LEGACY: {"market": 5, "limit": 7, "conditional": 6},
-    _SIGNING_LAYOUT_V2: {"market": 7, "limit": 8, "conditional": 7},
-    _SIGNING_LAYOUT_V3: {"market": 7, "limit": 8, "conditional": 7},
-    _SIGNING_LAYOUT_V4: {"market": 7, "limit": 8, "conditional": 8},
-    _SIGNING_LAYOUT_V6: {"market": 7, "limit": 8, "conditional": 8},
-    _SIGNING_LAYOUT_V12: {"market": 7, "limit": 8, "conditional": 8},
+    _SIGNING_LAYOUT_LEGACY: {"market": 5, "limit": 7, "conditional": 6, "range": 8},
+    _SIGNING_LAYOUT_V2: {"market": 7, "limit": 8, "conditional": 7, "range": 9},
+    _SIGNING_LAYOUT_V3: {"market": 7, "limit": 8, "conditional": 7, "range": 9},
+    _SIGNING_LAYOUT_V4: {"market": 7, "limit": 8, "conditional": 8, "range": 11},
+    _SIGNING_LAYOUT_V6: {"market": 7, "limit": 8, "conditional": 8, "range": 11},
+    _SIGNING_LAYOUT_V12: {"market": 7, "limit": 8, "conditional": 8, "range": 11},
 }
 
 # The JSON envelope's "version" field per layout. Only the v12 layout carries
@@ -1614,6 +1614,8 @@ def _encode_action(action: Mapping[str, Any],
         return _write_conditional_action(5, action["st"], arity)
     if "tp" in action:
         return _write_conditional_action(6, action["tp"], arity)
+    if "rng" in action:
+        return _write_range_action(7, action["rng"], arity)
     if "cx" in action:
         row = action["cx"]
         return b"".join([struct.pack("<I", 3), _write_string(row["c"]), _b58decode(str(row["oid"]))])
@@ -3047,6 +3049,72 @@ def _protection_rows_for_position(
             str(row_item.get("orderType") or ""), bool(row_item.get("reduceOnly"))) == "take_profit" else "sl"
         buckets[bucket].append(row_item)
     return buckets
+
+
+def _write_range_action(discriminant: int, row: Mapping[str, Any],
+                        arity: Mapping[str, int]) -> bytes:
+    """Encode a native RANGE / OCO action (``rng``=7) for one layout.
+
+    Canonical wincode, matching the official bulk-keychain SDK's
+    ``TxRangeOco`` serialisation exactly (byte-equivalence proven against
+    the official WASM signer for long, short, optional limit prices, the
+    isolated lane and a mixed batch):
+
+        disc u32 LE | symbol (u64 len + utf8) | d u8 | size u64 scaled
+        | pmin u64 scaled | pmax u64 scaled
+        | lmin Option<scaled> | lmax Option<scaled> | iso u8
+        | [commission Option]        when arity >= 9
+        | [sl_slippage Option]      when arity == 11
+        | [tp_slippage Option]      when arity == 11
+
+    ``d`` is the POSITION DIRECTION, NOT the trigger direction. That is the
+    one place where ``rng`` differs from ``tp``/``st``: for those, ``d``
+    selects WHICH SIDE of the mark the trigger waits on; for a range order
+    the order is a COLLAR around the position, so ``d`` says whether the
+    position is long or short. Proven by the official WASM oracle: the long
+    collar matches with ``d = true`` and the short collar with ``d =
+    false``, and the cross-combinations match nothing.
+
+    ``pmin`` is the LOWER collar level (the stop leg for a long, the take
+    profit leg for a short) and ``pmax`` is the UPPER one. ``lmin`` and
+    ``lmax`` are the OPTIONAL limit prices for the two legs: when they are
+    absent the leg fills as a market order.
+
+    The size is sent as an absolute quantity: the wire field is an
+    unsigned fixed-point number, so the direction is expressed by ``d`` and
+    by the reduce-only routing, not by a sign on the size.
+    """
+    symbol = str(row.get("c") or "").strip()
+    if not symbol:
+        raise ValueError("Bulk range action requires a symbol")
+    pmin = _decimal(row.get("pmin"))
+    pmax = _decimal(row.get("pmax"))
+    if pmin <= 0 or pmax <= 0:
+        raise ValueError("Bulk range action requires positive pmin and pmax")
+    if pmin > pmax:
+        pmin, pmax = pmax, pmin
+    lmin = row.get("lmin")
+    lmax = row.get("lmax")
+    body = [
+        struct.pack("<I", discriminant),
+        _write_string(symbol),
+        _write_bool(bool(row.get("d"))),
+        _write_scaled(row.get("sz")),
+        _write_scaled(pmin),
+        _write_scaled(pmax),
+        b"\x00" if lmin is None else b"\x01" + _write_scaled(lmin),
+        b"\x00" if lmax is None else b"\x01" + _write_scaled(lmax),
+        _write_bool(bool(row.get("i", False))),
+    ]
+    range_arity = int(arity.get("range", 11))
+    if range_arity >= 9:
+        body.append(_write_option_commission(row))
+    if range_arity == 11:
+        sl_slippage = row.get("slSlippage")
+        tp_slippage = row.get("tpSlippage")
+        body.append(b"\x00" if sl_slippage is None else b"\x01" + _write_scaled(sl_slippage))
+        body.append(b"\x00" if tp_slippage is None else b"\x01" + _write_scaled(tp_slippage))
+    return b"".join(body)
 
 
 def _bulk_conditional_action(

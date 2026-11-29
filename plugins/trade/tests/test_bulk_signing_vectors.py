@@ -254,6 +254,18 @@ def _st(symbol: str, is_buy: bool, size: float, trigger: float,
                    "lim": limit, "i": False}}
 
 
+def _rng(symbol: str, is_buy: bool, size: float, pmin: float, pmax: float,
+         lmin: Optional[float] = None, lmax: Optional[float] = None,
+         iso: bool = False) -> Dict[str, Any]:
+    """A native range / OCO action.
+
+    ``d`` is the POSITION direction for a range order (unlike tp/st, where it
+    is the trigger direction).
+    """
+    return {"rng": {"c": symbol, "d": is_buy, "sz": size, "pmin": pmin,
+                    "pmax": pmax, "lmin": lmin, "lmax": lmax, "i": iso}}
+
+
 def _cx(symbol: str, oid: str = "11111111111111111111111111111111") -> Dict[str, Any]:
     return {"cx": {"c": symbol, "oid": oid}}
 
@@ -286,6 +298,117 @@ CASE_ACTIONS: Mapping[str, List[Dict[str, Any]]] = {
     "group_market_stop":    [_m(SYM, False, 0.00041626), _st(SYM, True, 0.0001, 40000.0)],
     "group_market_tp_stop": [_m(SYM, False, 0.00041626), _tp(SYM, False, 0.0001, 50000.0),
                              _st(SYM, True, 0.0001, 40000.0)],
+    # --- native range / OCO -------------------------------------------
+    "range_long":            [_rng(SYM, True, 0.00041626, 59000.0, 65000.0)],
+    "range_short":           [_rng(SYM, False, 0.00041626, 55000.0, 64000.0)],
+    "range_long_limits":     [_rng(SYM, True, 0.00041626, 59000.0, 65000.0,
+                                   lmin=58950.0, lmax=64950.0)],
+    "range_long_isolated":   [_rng(SYM, True, 0.00041626, 59000.0, 65000.0, iso=True)],
+    "range_short_limits":    [_rng(SYM, False, 0.00041626, 55000.0, 64000.0,
+                                   lmin=54950.0, lmax=63950.0)],
+    "group_market_range":    [_m(SYM, False, 0.00041626), _rng(SYM, True, 0.00041626, 59000.0, 65000.0)],
+    "group_market_range_tp": [_m(SYM, False, 0.00041626), _rng(SYM, True, 0.00041626, 59000.0, 65000.0),
+                              _tp(SYM, False, 0.0001, 50000.0)],
+}
+
+RANGE_CASES = sorted(
+    name for name in CASE_ACTIONS
+    if any("rng" in action for action in CASE_ACTIONS[name])
+)
+
+RANGE_VECTORS = {
+    'v0.1.31|mainnet': {
+        'range_long': {'signature': '4KYR285Rx8AwZL3zND7fZLnnEFo99QifEA5N8xuP9H64PELv4r64r5C6xi4oSMN8Hny4ErS1heteUtwDaRgv8J6w',
+                       'version': None,
+                       'grouped': False},
+        'range_short': {'signature': 'tYM3my34SKwBEEAVHvbJGkz9LQmw5sWyKRhqxb9XiTBvcPbXLix9Jk9Bg9rJi5hENkRk9QYFuf38cWipebaNWad',
+                       'version': None,
+                       'grouped': False},
+        'range_long_limits': {'signature': '3GLsmvoPDkC9sHrVzeCJmW1yvGd29V2mMYrmH66styD7anJoLf2yWJxKMrNXYd4G9XdM3N4KUXMz15NCiuzS4tpE',
+                       'version': None,
+                       'grouped': False},
+        'range_long_isolated': {'signature': '5RXo9JBm2AocbJHzxCp87M6j86oGupHm9NKLF7WGSkMBGj7fTyJVEhqEKGg2hQjGTRicsdqHk8wFWmcxYoMiEMhQ',
+                       'version': None,
+                       'grouped': False},
+        'range_short_limits': {'signature': '4fh7tMFgoyewjwWG9rtS7ovBMqdXbaifSsUS21Dw4fkCHzcnFr9Dymu5n6fewKnQkQ2hJiFyc8vCSvY911FESXFh',
+                       'version': None,
+                       'grouped': False},
+        'group_market_range': {'signature': '4An5JE1qripzzREBWUC5iu1GYeBFWxDuEvntYWFKxQwDCECSHadtijqXiGtqP3CdupnDrYgdRNYv6yJeV4MCiJL5',
+                       'version': None,
+                       'grouped': True},
+        'group_market_range_tp': {'signature': '4HAYu4hPPzRJgfiPa4ospJV7k1ZijtRrtKock8iHzYNfb7f7kZGrh5qZRWAG9Atf4AWULCKXgaPdn8MAtfLSLXQj',
+                       'version': None,
+                       'grouped': True},
+    },
+    'v0.1.31|testnet': {
+        'range_long': {'signature': '3359LFevS9oRHWBrhzEKb9PvzSA5hRtdY5TmVChc7FcBY91PtR9uNYmuNcaD2fXti35feNiPMJxrPWJ1w18YX71t',
+                       'version': None,
+                       'grouped': False},
+        'range_short': {'signature': '3YD1U24szCV38hGgJhoat2F85GscFjDKuh5w7K8uScpWtoScywyN5o6vGNf5nHoZZgjjm9QM4skQbchuxK8NN1qv',
+                       'version': None,
+                       'grouped': False},
+        'range_long_limits': {'signature': '4aGhfom4E4AuswGrhxwXsqmNeDzi44YEHktDk9Styyk88SCNPEgDE3LGkE43eL2KWydrus8cEZrjrc7q6yVLbagB',
+                       'version': None,
+                       'grouped': False},
+        'range_long_isolated': {'signature': '5KQsRGpBhD9KHMxRWpHC3gqrW1kxQk4TLrNTohBLGhA6wqtovyvLx84fXd97xpXL93YSXVJUiHbmWaPsKhCMGg1S',
+                       'version': None,
+                       'grouped': False},
+        'range_short_limits': {'signature': 'WaGB2pBxMCbEVBzUzX1yxL3nZzn5kz9jcdzkW7iT5AFMSm4u8e3oDc232BvjnmzVFuLoD3pL3CJ8Rtwdua9AtBF',
+                       'version': None,
+                       'grouped': False},
+        'group_market_range': {'signature': '4V2HHyHm4K2WqVtacgJEC4nfp6mMT3LMatcChqKpxK7xwUHFebu98j33zt5yDWcFscfDzGhUvnbbmJ7gbCf5Mt5H',
+                       'version': None,
+                       'grouped': True},
+        'group_market_range_tp': {'signature': 'xHRmmMk58os5uQ9gNd1PzEyTz1w73xcTbsg2unguXNJxPHuYPZ9F7BXawkARmNik8fCrQ2u6YYXBAo9k4LADUtR',
+                       'version': None,
+                       'grouped': True},
+    },
+    'v0.1.32|mainnet': {
+        'range_long': {'signature': '4VVHYjESwDY8dx1Y3Ay7CUwsFtNnv8VdonHrbZdWUUFTuspwv2b3UoYiBNeK14dqjrgPJu8vvuWC9UHkW4zwTQse',
+                       'version': 12,
+                       'grouped': False},
+        'range_short': {'signature': '9MQ5YX73sjb64Z1mywvyJqNLVT1vJxRonjpef4MrKcnZvMt1qLccquKRvsDhN32EHUarwjF9Ain9NaXw7pWmf1W',
+                       'version': 12,
+                       'grouped': False},
+        'range_long_limits': {'signature': '3xc7FyhYaQTfrdsciVbkV6FXznU77bGNH5cv4FPZnq9GcopC8PqdauqWUoxP3yDoPwddWJwzGFAmz3mSPDAjondM',
+                       'version': 12,
+                       'grouped': False},
+        'range_long_isolated': {'signature': '2py3EUTnMGe54CEwL5qUUcCPw8XDDU33S2KNgQ54Ydj47kBbPL4ivurs74q7DVBsaEFcTNqzaD78EfV2gucCtAj',
+                       'version': 12,
+                       'grouped': False},
+        'range_short_limits': {'signature': '3wgh6aTPHBDQD5JaJQx8mzyhGXfdzyfCs3TsSSicQTficS8rif8wmdn3Sz9QeUsKjntpRutrGRJmjN4axV4CnbU9',
+                       'version': 12,
+                       'grouped': False},
+        'group_market_range': {'signature': '2BkpndWZN8dhgXx2DdDCZiQj4zKPcXFfA3RncseANurFL4U2PZHfNJV5ZBssu8zb6hukuqrKR6EwjbRsUHoNkHx5',
+                       'version': 12,
+                       'grouped': True},
+        'group_market_range_tp': {'signature': '3uD13HGUUYXrCDNBRsW83Yc38v5ekiJSzyBzxVpBUsrbWhoZLVbSuhgxKAtKAs4B8XPmxFwwQLDdw5f9adPhEJ9A',
+                       'version': 12,
+                       'grouped': True},
+    },
+    'v0.1.32|testnet': {
+        'range_long': {'signature': '5QRiZqKiTfEfButrPP9n8K38QpoZoPq4BLG7CeGS5nazFguhmZM3deS9Ash3Z5cmuni1CjecTZ64o57ASf9qpvFP',
+                       'version': 12,
+                       'grouped': False},
+        'range_short': {'signature': '2T7bCaJwpXf46v4mZGMF9m7BqoW9weng5rRCk3veLX7SfvnRALy1qDGxadgaqQBQWUVfBhv28VjyosbkV8ezHsqo',
+                       'version': 12,
+                       'grouped': False},
+        'range_long_limits': {'signature': '4USFvLeTSrqa8bWqTe324yucFquf6Mxp3ZJB4ScqWFurcDfVm7KvZqhisBc6Cwoz2qpBba3VpPtDRBwiGuvRi4gy',
+                       'version': 12,
+                       'grouped': False},
+        'range_long_isolated': {'signature': '3DZdwPYn9gSokuA9ArfUVEzq2uQyoMnchirVqaGaPqxXLfScmLPEXj1EfVQBMGuD38kQqUCgRmjQwo6EWmY7Eyg4',
+                       'version': 12,
+                       'grouped': False},
+        'range_short_limits': {'signature': '679E9YyP99ZtNqxeqmUdsuTDPuERro7JncrdXbgjwB5CU2DiosgNMeBiUhYpDNSdSasv441L4GWz4eEc4CDTFouy',
+                       'version': 12,
+                       'grouped': False},
+        'group_market_range': {'signature': '4BzeygsGtLEnunwam34k57Me7qMEcWxmxMg4i5aVV8FzD4n3aHygSheRyAoh5F9NKd2EchYDJJo3VM6z7Q6BtYvt',
+                       'version': 12,
+                       'grouped': True},
+        'group_market_range_tp': {'signature': '5rDV4KrE4yCz1keLwxfqdyVyUn3Un3VUSJeGKi1a1PLxGpCtewNoo7o2GqSPrHZLxtFTkzUvGBT9L8ggk6jL7GbQ',
+                       'version': 12,
+                       'grouped': True},
+    },
 }
 
 
@@ -376,6 +499,10 @@ _EXPECTED_LAYOUT: Mapping[str, Mapping[str, str]] = {
         "ladder_3_limits": "legacy",
         "group_market_tp": "v4", "group_limit_tp": "v4",
         "group_market_stop": "v4", "group_market_tp_stop": "v4",
+        # A native range / OCO is a leaf conditional: V4 on mainnet.
+        "range_long": "v4", "range_short": "v4", "range_long_limits": "v4",
+        "range_long_isolated": "v4", "range_short_limits": "v4",
+        "group_market_range": "v4", "group_market_range_tp": "v4",
     },
     "v0.1.32": {name: "v12" for name in ALL_CASES},
 }
@@ -718,3 +845,114 @@ def test_no_automatic_layout_retry_in_the_agent() -> None:
     assert "for layout in (" not in src
     # there must be no loop that re-signs the same transaction
     assert src.count("_sign_transaction(") >= 1
+
+
+# --------------------------------------------------------------------------
+# 1b. The native RANGE / OCO vectors
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("generation", ["v0.1.31", "v0.1.32"])
+@pytest.mark.parametrize("net", ["mainnet", "testnet"])
+@pytest.mark.parametrize("case", RANGE_CASES)
+def test_range_matches_official_sdk_signature(generation: str, net: str, case: str) -> None:
+    """Our signed range bytes must reproduce the official SDK's signature."""
+    expected = RANGE_VECTORS[f"{generation}|{net}"][case]["signature"]
+    credentials = _credentials_for(net)
+    actions = CASE_ACTIONS[case]
+    message = _signed_message(credentials, actions, generation=generation)
+    assert _sign(message) == expected, (
+        f"{generation}/{net}/{case}: signed range bytes differ from the official SDK"
+    )
+
+
+@pytest.mark.parametrize("generation", ["v0.1.31", "v0.1.32"])
+@pytest.mark.parametrize("case", RANGE_CASES)
+def test_range_layout_is_v4_on_mainnet_and_v12_on_testnet(generation: str, case: str) -> None:
+    """A range order is a leaf conditional: V4 on mainnet, V12 on testnet."""
+    layout = bulk._select_signing_layout(CASE_ACTIONS[case], generation)
+    if generation == "v0.1.31":
+        assert layout == "v4", f"{generation}/{case}: wrong layout {layout!r}"
+    else:
+        assert layout == "v12", f"{generation}/{case}: wrong layout {layout!r}"
+
+
+def test_the_range_discriminant_is_seven() -> None:
+    """``rng`` is action discriminant 7, per the docs' ACTION_CODES table."""
+    encoded = bulk._encode_action(
+        {"rng": {"c": "BTC-USD", "d": True, "sz": 0.1, "pmin": 1.0, "pmax": 2.0,
+                 "lmin": None, "lmax": None, "i": False}},
+        bulk._signing_layout_arity("v4"))
+    assert encoded[:4] == bulk.struct.pack("<I", 7)
+
+
+def test_the_range_direction_is_the_position_direction_not_the_trigger() -> None:
+    """For ``rng`` the ``d`` byte is the POSITION direction.
+
+    This is the one place where a range order differs from a take profit or
+    a stop: for those, ``d`` selects the trigger direction; for a range
+    order - a collar around the position - ``d`` says whether the position
+    is long or short. The official SDK's own signature confirms it: the
+    long collar matches with ``d = true`` and the short collar with
+    ``d = false``, and the cross-combinations match nothing.
+    """
+    arity = bulk._signing_layout_arity("v4")
+    long_collar = bulk._encode_action(
+        {"rng": {"c": "BTC-USD", "d": True, "sz": 0.00041626, "pmin": 59000.0,
+                 "pmax": 65000.0, "lmin": None, "lmax": None, "i": False}}, arity)
+    short_collar = bulk._encode_action(
+        {"rng": {"c": "BTC-USD", "d": False, "sz": 0.00041626, "pmin": 59000.0,
+                 "pmax": 65000.0, "lmin": None, "lmax": None, "i": False}}, arity)
+    assert long_collar != short_collar
+    # the difference is exactly the one direction byte
+    differing = [i for i in range(min(len(long_collar), len(short_collar)))
+                 if long_collar[i] != short_collar[i]]
+    assert len(differing) == 1
+
+
+def test_the_range_optional_limit_prices_are_options() -> None:
+    """``lmin`` / ``lmax`` are Option fields: absent is a single 0 byte."""
+    arity = bulk._signing_layout_arity("v4")
+    without = bulk._encode_action(
+        {"rng": {"c": "BTC-USD", "d": True, "sz": 0.1, "pmin": 1.0, "pmax": 2.0,
+                 "lmin": None, "lmax": None, "i": False}}, arity)
+    with_limits = bulk._encode_action(
+        {"rng": {"c": "BTC-USD", "d": True, "sz": 0.1, "pmin": 1.0, "pmax": 2.0,
+                 "lmin": 0.9, "lmax": 2.1, "i": False}}, arity)
+    assert len(with_limits) == len(without) + 16
+    # the absent option is a single zero tag
+    assert without.count(b"\x00") >= 2
+
+
+def test_the_range_preserves_the_isolation_lane() -> None:
+    """The isolated lane is part of the signed bytes."""
+    arity = bulk._signing_layout_arity("v4")
+    base = {"rng": {"c": "BTC-USD", "d": True, "sz": 0.1, "pmin": 1.0, "pmax": 2.0,
+                    "lmin": None, "lmax": None, "i": False}}
+    iso_action = {"rng": dict(base["rng"], i=True)}
+    assert bulk._encode_action(base, arity) != bulk._encode_action(iso_action, arity)
+
+
+def test_the_range_carries_the_trailing_option_fields() -> None:
+    """The V4 range body ends with the commission and the two slippage Options."""
+    arity = bulk._signing_layout_arity("v4")
+    encoded = bulk._encode_action(
+        {"rng": {"c": "BTC-USD", "d": True, "sz": 0.1, "pmin": 1.0, "pmax": 2.0,
+                 "lmin": None, "lmax": None, "i": False}}, arity)
+    # disc(4) + symbol(8+len) + d(1) + size(8) + pmin(8) + pmax(8)
+    #      + lmin(1) + lmax(1) + iso(1) + commission(1) + sl(1) + tp(1)
+    expected_len = 4 + (8 + len("BTC-USD")) + 1 + 8 + 8 + 8 + 1 + 1 + 1 + 3
+    assert len(encoded) == expected_len
+
+
+def test_no_automatic_signing_layout_retry() -> None:
+    """A signing-layout failure must never be retried with another layout.
+
+    The agent signs ONCE per submission: one sign, one POST. A layout
+    failure is surfaced verbatim, never retried with a different layout.
+    """
+    src = Path(bulk.__file__).read_text(encoding="utf-8")
+    i = src.index("def _submit_order(")
+    j = src.index("\ndef ", i + 10)
+    body = src[i:j]
+    assert body.count("_sign_transaction(") == 1
+    assert "for _ in range" not in body
+    assert "while True" not in body
