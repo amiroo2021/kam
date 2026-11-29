@@ -39,6 +39,10 @@ For a reproducible clean-server migration, see `docs/NEW_SERVER_INSTALL.md`.
 For the Bulk exchange's transaction-signing rules (which signing layout each
 network expects, and why), see `docs/bulk_signing_layouts.md`.
 
+For the Bulk exchange's close verification (how a close outcome is decided
+from the execution evidence, the bounded read-only verification window, and
+the post-close protection management), see `docs/bulk_close_verification.md`.
+
 If Hermes is in a standard location you may omit `--hermes-root` and let it auto-detect. If several installations are found, the installer stops and asks you to choose one explicitly.
 
 After installation:
