@@ -102,3 +102,126 @@ def test_tradedesk_discovers_reya() -> None:
     desk = TradeDesk()
     assert "reya" in desk.list_exchanges()
     assert "bitget" in desk.list_accounts("reya")
+
+
+def test_order_details_matches_official_golden_vectors() -> None:
+    from eth_abi import encode
+    from eth_utils import keccak
+
+    def digest(order: dict) -> str:
+        inner = ",".join(f"{m['type']} {m['name']}" for m in reya._ORDER_DETAILS_TYPE)
+        typehash = keccak(text=f"OrderDetails({inner})")
+        types = ["bytes32"] + [m["type"] for m in reya._ORDER_DETAILS_TYPE]
+        values = [typehash] + [order[m["name"]] for m in reya._ORDER_DETAILS_TYPE]
+        return "0x" + keccak(encode(types, values)).hex()
+
+    canonical = {
+        "accountId": 1, "marketId": 2, "exchangeId": 3, "orderType": 0,
+        "quantity": 2 * 10**18, "limitPrice": 1000 * 10**18, "triggerPrice": 0,
+        "timeInForce": 0, "clientOrderId": 77, "reduceOnly": False, "postOnly": False,
+        "expiresAfter": 0, "signer": "0x000000000000000000000000000000000000bEEF", "nonce": 100,
+    }
+    assert digest(canonical) == "0xafd76928ba06e123f0d14a403d91fdc8a4f653c55bae7282db60b5f0acdde258"
+    sentinel = reya.FULL_POSITION_STOP_SENTINEL
+    sl = {
+        "accountId": 4021, "marketId": 3, "exchangeId": 1, "orderType": 1,
+        "quantity": -sentinel, "limitPrice": 1850 * 10**18, "triggerPrice": 1900 * 10**18,
+        "timeInForce": 1, "clientOrderId": 90210, "reduceOnly": False, "postOnly": False,
+        "expiresAfter": 0, "signer": "0x00000000000000000000000000000000000A11CE", "nonce": 1700000001,
+    }
+    assert digest(sl) == "0xd4c9a1c315228591d9d83e5ae5398320b0e9dfbe48600bb1490fd808e6978d40"
+
+
+def test_sign_typed_data_matches_eth_account_sdk_api() -> None:
+    from eth_account import Account
+    pk = "0x" + "11" * 32
+    acct = Account.from_key(pk)
+    types = {
+        "Order": [
+            {"name": "verifyingChainId", "type": "uint256"},
+            {"name": "deadline", "type": "uint256"},
+            {"name": "order", "type": "OrderDetails"},
+        ],
+        "OrderDetails": reya._ORDER_DETAILS_TYPE,
+    }
+    message = {
+        "verifyingChainId": reya.CHAIN_ID,
+        "deadline": 2000000000,
+        "order": {
+            "accountId": 1, "marketId": 1, "exchangeId": reya.DEX_ID, "orderType": 0,
+            "quantity": 10**18, "limitPrice": 1000 * 10**18, "triggerPrice": 0,
+            "timeInForce": 0, "clientOrderId": 0, "reduceOnly": False, "postOnly": False,
+            "expiresAfter": 0, "signer": acct.address, "nonce": 123,
+        },
+    }
+    sdk = Account.sign_typed_data(pk, reya._domain(), types, message).signature.hex()
+    if not sdk.startswith("0x"):
+        sdk = "0x" + sdk
+    assert reya._sign_typed(pk, types, message).lower() == sdk.lower()
+
+
+def test_reduce_only_only_on_ioc(monkeypatch) -> None:
+    calls = []
+
+    def fake_post(path, payload):
+        calls.append(payload)
+        return {"orderId": "1"}
+
+    monkeypatch.setattr(reya, "_post", fake_post)
+    monkeypatch.setattr(reya, "_perp_account_id", lambda creds: 123304)
+    creds = reya._credentials("bitget")
+    with pytest.raises(ValueError, match="reduce_only"):
+        reya._create_limit(
+            creds, symbol="ETHRUSDPERP", market_id=1, account_id=123304,
+            is_buy=False, qty=Decimal("0.01"), limit_px=Decimal("1600"),
+            tif="GTC", reduce_only=True,
+        )
+    reya._create_limit(
+        creds, symbol="ETHRUSDPERP", market_id=1, account_id=123304,
+        is_buy=False, qty=Decimal("0.01"), limit_px=Decimal("1600"),
+        tif="IOC", reduce_only=True,
+    )
+    assert calls[0]["timeInForce"] == "IOC"
+    assert calls[0]["reduceOnly"] is True
+    assert calls[0]["orderType"] == "LIMIT"
+
+
+def test_trigger_signs_full_position_sentinel() -> None:
+    creds = {"signer": "0x000000000000000000000000000000000000bEEF", "private_key": "0x" + "11" * 32}
+    sig = reya._sign_order(
+        creds, account_id=1, market_id=1, order_type=reya._OT_SL, is_buy=False,
+        qty=Decimal("0"), limit_price=Decimal("1850"), trigger_price=Decimal("1900"),
+        time_in_force=reya._TIF_IOC, reduce_only=False, post_only=False,
+        expires_after=0, nonce=1, deadline=2000000000,
+    )
+    assert sig.startswith("0x") and len(sig) == 132
+
+
+def test_cancel_payload_types_match_sdk(monkeypatch) -> None:
+    captured = {}
+
+    def fake_post(path, payload):
+        captured["path"] = path
+        captured["payload"] = payload
+        return {"ok": True}
+
+    monkeypatch.setattr(reya, "_post", fake_post)
+    creds = reya._credentials("bitget")
+    reya._cancel_one(creds, symbol="ETHRUSDPERP", market_id=1, account_id=123304, order_id="99")
+    assert captured["path"] == "/cancelOrder"
+    p = captured["payload"]
+    assert p["accountId"] == 123304
+    assert p["orderId"] == "99"
+    assert "signature" in p and p["signature"].startswith("0x")
+    assert "nonce" in p and "deadline" in p
+
+
+def test_live_balance_exposes_real_balance_not_deprecated() -> None:
+    resp = reya.execute({"operation": "balance", "account": "metamask"})
+    assert resp.success
+    data = resp.data or {}
+    assert data.get("real_balance")
+    assert data.get("margin_fields") == "unpublished"
+    # Telegram Balance line uses realBalance, not net-deposits deprecated.
+    assert resp.balance.value == resp.portfolio_summary.account_value
+

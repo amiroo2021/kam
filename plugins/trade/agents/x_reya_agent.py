@@ -634,6 +634,10 @@ def _balance(account: str) -> CanonicalResponse:
         chosen = next((r for r in rows if int(r.get("accountId") or 0) == perp_id), None)
         if chosen is None and rows:
             chosen = rows[0]
+        # OpenAPI AccountBalance: realBalance is the current published
+        # collateral/equity. balanceDEPRECATED tracks net deposits and can
+        # diverge (observed on metamask: 20000.92 vs 28324.20 with no positions).
+        # The v2 wallet API does not publish available margin, IM, or MM.
         amount = (chosen or {}).get("realBalance") or "0"
         unit = str((chosen or {}).get("asset") or "RUSD")
         summary = CanonicalPortfolioSummary(
@@ -647,7 +651,14 @@ def _balance(account: str) -> CanonicalResponse:
             operation="balance", exchange=name, account=creds["account"],
             balance=normalize_balance(summary.account_value, unit),
             portfolio_summary=summary,
-            data={"account_id": perp_id, "owner": creds["owner"], "signer": creds["signer"]},
+            data={
+                "account_id": perp_id,
+                "owner": creds["owner"],
+                "signer": creds["signer"],
+                "real_balance": str((chosen or {}).get("realBalance") or ""),
+                "balance_deprecated": str((chosen or {}).get("balanceDEPRECATED") or ""),
+                "margin_fields": "unpublished",
+            },
         )
     except Exception as exc:  # noqa: BLE001
         return make_failure(
