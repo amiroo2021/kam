@@ -69,8 +69,10 @@ ORDERS_GATEWAY = "0xfc8c96be87da63cecddbf54abfa7b13ee8044739"
 DEFAULT_DEADLINE_S = 60
 PERPETUAL_LIFETIME = 0
 API_TIMEOUT = 25
-LADDER_ABSOLUTE_MAX_ORDERS = 50
-LADDER_CHILD_PAUSE_SECONDS = 0.05
+LADDER_CHILD_PAUSE_SECONDS = 1.0
+RATE_LIMIT_SAFETY_BUFFER_S = 0.25
+RATE_LIMIT_MAX_RETRIES = 8
+REJECT_MAX_RETRIES = 2
 
 _ALIAS_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _USER_AGENT = "kam-reya-agent/1.0"
@@ -199,6 +201,30 @@ def capabilities() -> List[str]:
 # ---------------------------------------------------------------------------
 
 
+class ReyaApiError(RuntimeError):
+    def __init__(self, message: str, *, code: str = "", http_status: int = 0,
+                 retry_after_ms: Optional[int] = None, body: str = "", ambiguous: bool = False):
+        super().__init__(message)
+        self.code = code
+        self.http_status = http_status
+        self.retry_after_ms = retry_after_ms
+        self.body = body
+        self.ambiguous = ambiguous
+
+    @property
+    def is_rate_limited(self) -> bool:
+        blob = f"{self.code} {self.body} {self}".upper()
+        return "RATE_LIMITED" in blob or self.http_status == 429
+
+
+def _parse_error_body(raw: str) -> Dict[str, Any]:
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _get(path: str) -> Any:
     url = API_BASE + path
     req = urllib.request.Request(
@@ -209,8 +235,17 @@ def _get(path: str) -> Any:
         with urllib.request.urlopen(req, timeout=API_TIMEOUT) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", "replace")[:400]
-        raise RuntimeError(f"Reya GET {path} HTTP {exc.code}: {body}") from exc
+        body = exc.read().decode("utf-8", "replace")[:800]
+        parsed = _parse_error_body(body)
+        raise ReyaApiError(
+            f"Reya GET {path} HTTP {exc.code}: {body}",
+            code=str(parsed.get("error") or ""),
+            http_status=exc.code,
+            retry_after_ms=_retry_after_ms(parsed, exc),
+            body=body,
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise ReyaApiError(f"Reya GET {path} failed: {exc}", ambiguous=True) from exc
 
 
 def _post(path: str, payload: Mapping[str, Any]) -> Any:
@@ -227,10 +262,65 @@ def _post(path: str, payload: Mapping[str, Any]) -> Any:
     )
     try:
         with urllib.request.urlopen(req, timeout=API_TIMEOUT) as resp:
-            return json.loads(resp.read().decode())
+            raw = resp.read().decode()
+            parsed = json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", "replace")[:400]
-        raise RuntimeError(f"Reya POST {path} HTTP {exc.code}: {body}") from exc
+        body = exc.read().decode("utf-8", "replace")[:800]
+        parsed = _parse_error_body(body)
+        raise ReyaApiError(
+            f"Reya POST {path} HTTP {exc.code}: {body}",
+            code=str(parsed.get("error") or ""),
+            http_status=exc.code,
+            retry_after_ms=_retry_after_ms(parsed, exc),
+            body=body,
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise ReyaApiError(f"Reya POST {path} failed: {exc}", ambiguous=True) from exc
+    if isinstance(parsed, dict) and parsed.get("error"):
+        raise ReyaApiError(
+            f"Reya POST {path}: {parsed.get('error')}",
+            code=str(parsed.get("error") or ""),
+            retry_after_ms=_retry_after_ms(parsed, None),
+            body=json.dumps(parsed)[:800],
+        )
+    return parsed
+
+
+def _retry_after_ms(parsed: Mapping[str, Any], exc: Any) -> Optional[int]:
+    for key in ("retryAfterMs", "retry_after_ms", "retryAfter"):
+        if parsed.get(key) not in (None, ""):
+            try:
+                return int(parsed[key])
+            except (TypeError, ValueError):
+                pass
+    headers = getattr(exc, "headers", None) if exc is not None else None
+    if headers:
+        raw = headers.get("Retry-After")
+        if raw:
+            try:
+                val = float(raw)
+                return int(val * 1000) if val < 1000 else int(val)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _sleep_rate_limit(err: ReyaApiError) -> None:
+    ms = err.retry_after_ms if err.retry_after_ms is not None else 1000
+    time.sleep(max(0.0, (ms / 1000.0) + RATE_LIMIT_SAFETY_BUFFER_S))
+
+
+def _as_rows(payload: Any) -> List[Dict[str, Any]]:
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in ("data", "orders", "openOrders", "items", "results"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return [row for row in val if isinstance(row, dict)]
+        if any(k in payload for k in ("orderId", "order_id", "id", "symbol")):
+            return [payload]
+    return []
 
 
 def _redact(text: str, creds: Optional[Mapping[str, str]] = None) -> str:
@@ -667,6 +757,69 @@ def _balance(account: str) -> CanonicalResponse:
         )
 
 
+def _order_id(row: Mapping[str, Any]) -> str:
+    return str(row.get("orderId") or row.get("order_id") or row.get("id") or "").strip()
+
+
+def _order_is_buy(row: Mapping[str, Any]) -> bool:
+    if "isBuy" in row:
+        return bool(row.get("isBuy"))
+    if "is_buy" in row:
+        return bool(row.get("is_buy"))
+    side = str(row.get("side") or row.get("direction") or "").strip().lower()
+    return side in {"buy", "long", "bid"}
+
+
+def _order_qty(row: Mapping[str, Any]) -> Decimal:
+    for key in ("remainingQty", "remainingQuantity", "qty", "quantity", "size", "originalQty"):
+        if row.get(key) not in (None, ""):
+            try:
+                return abs(Decimal(str(row.get(key))))
+            except Exception:
+                continue
+    return Decimal("0")
+
+
+def _order_price(row: Mapping[str, Any]) -> Decimal:
+    for key in ("limitPx", "limitPrice", "price", "triggerPx", "triggerPrice"):
+        if row.get(key) not in (None, ""):
+            try:
+                return Decimal(str(row.get(key)))
+            except Exception:
+                continue
+    return Decimal("0")
+
+
+def _order_symbol(row: Mapping[str, Any]) -> str:
+    return str(row.get("symbol") or row.get("market") or "").strip()
+
+
+def _open_order_rows(creds: Mapping[str, str]) -> List[Dict[str, Any]]:
+    return _as_rows(_get(f"/wallet/{creds['owner']}/openOrders"))
+
+
+def _pending_order_dicts(rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        oid = _order_id(row)
+        native = _order_symbol(row)
+        if not oid or not native:
+            continue
+        is_buy = _order_is_buy(row)
+        out.append({
+            "order_id": oid,
+            "symbol": _display_symbol(native),
+            "exchange_instrument": native,
+            "side": "buy" if is_buy else "sell",
+            "order_type": str(row.get("orderType") or row.get("type") or "LIMIT"),
+            "status": str(row.get("status") or row.get("state") or ""),
+            "account_id": str(row.get("accountId") or row.get("account_id") or ""),
+            "size": format(_order_qty(row), "f"),
+            "price": format(_order_price(row), "f"),
+        })
+    return out
+
+
 def _order_classification(row: Mapping[str, Any]) -> Tuple[str, str]:
     kind = str(row.get("orderType") or row.get("type") or "LIMIT").upper()
     if "TAKE_PROFIT" in kind or kind == "TP":
@@ -682,20 +835,19 @@ def _positions_orders(account: str, operation: str = "positions_orders") -> Cano
         return err
     assert creds is not None
     try:
-        raw_positions = _get(f"/wallet/{creds['owner']}/positions") or []
-        raw_orders = _get(f"/wallet/{creds['owner']}/openOrders") or []
-        markets = _markets()
+        raw_positions = _as_rows(_get(f"/wallet/{creds['owner']}/positions"))
+        raw_orders = _open_order_rows(creds)
         positions: List[CanonicalPosition] = []
         for row in raw_positions:
             qty = Decimal(str(row.get("qty") or row.get("quantity") or row.get("size") or "0"))
             if qty == 0:
                 continue
-            native = str(row.get("symbol") or "")
+            native = _order_symbol(row) or str(row.get("symbol") or "")
             display = _display_symbol(native)
             side = "long" if qty > 0 else "short"
             tp = sl = None
             for order in raw_orders:
-                if str(order.get("symbol") or "") != native:
+                if _order_symbol(order) != native:
                     continue
                 cls, _ = _order_classification(order)
                 px = str(order.get("triggerPx") or order.get("triggerPrice") or "")
@@ -715,16 +867,15 @@ def _positions_orders(account: str, operation: str = "positions_orders") -> Cano
             ))
         groups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
         for row in raw_orders:
-            native = str(row.get("symbol") or "")
+            native = _order_symbol(row)
             display = _display_symbol(native)
-            is_buy = bool(row.get("isBuy") if "isBuy" in row else str(row.get("side") or "").lower() in {"buy", "long"})
-            side = "buy" if is_buy else "sell"
+            side = "buy" if _order_is_buy(row) else "sell"
             cls, _ = _order_classification(row)
             groups.setdefault((display, side, cls), []).append(row)
         order_groups: List[CanonicalOrderGroup] = []
         for (symbol, side, cls), rows in groups.items():
-            sizes = [abs(Decimal(str(x.get("qty") or x.get("quantity") or x.get("remainingQty") or "0"))) for x in rows]
-            prices = [Decimal(str(x.get("limitPx") or x.get("price") or x.get("triggerPx") or "0")) for x in rows]
+            sizes = [_order_qty(x) for x in rows]
+            prices = [_order_price(x) for x in rows]
             total = sum(sizes, Decimal("0"))
             weighted = sum((s * p for s, p in zip(sizes, prices)), Decimal("0"))
             disp = "TAKE PROFIT" if cls == "take_profit" else "STOP LOSS" if cls == "stop_loss" else "LIMIT"
@@ -736,13 +887,15 @@ def _positions_orders(account: str, operation: str = "positions_orders") -> Cano
                 max_price=format(max(prices) if prices else Decimal("0"), "f"),
                 classification=cls, display_type=disp,
                 reduce_only=any(bool(x.get("reduceOnly")) for x in rows),
-                order_ids=[str(x.get("orderId") or x.get("id") or "") for x in rows],
-                exchange_instrument=str(rows[0].get("symbol") or ""),
+                order_ids=[_order_id(x) for x in rows if _order_id(x)],
+                exchange_instrument=_order_symbol(rows[0]),
             ))
+        pending = _pending_order_dicts(raw_orders)
         return make_success(
             operation=operation, exchange=name, account=creds["account"],
             positions=positions, order_groups=order_groups,
             open_order_count=len(raw_orders),
+            data={"pending_orders": pending},
         )
     except Exception as exc:  # noqa: BLE001
         return make_failure(
@@ -912,6 +1065,63 @@ def _new_order(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         )
 
 
+def _order_resting(creds: Mapping[str, str], *, native: str, is_buy: bool,
+                   qty: Decimal, price: Decimal) -> bool:
+    for row in _open_order_rows(creds):
+        if _order_symbol(row) != native:
+            continue
+        if _order_is_buy(row) != is_buy:
+            continue
+        if abs(_order_qty(row) - qty) > Decimal("1e-12"):
+            continue
+        if abs(_order_price(row) - price) > Decimal("1e-12"):
+            continue
+        return True
+    return False
+
+
+def _submit_limit_resilient(
+    creds: Mapping[str, str],
+    *,
+    symbol: str,
+    market_id: int,
+    account_id: int,
+    is_buy: bool,
+    qty: Decimal,
+    limit_px: Decimal,
+) -> Tuple[str, Optional[str]]:
+    """Place one GTC limit. Returns (status, order_id).
+
+    status: accepted | rejected | ambiguous | rate_limited_exhausted
+    Always re-signs (fresh nonce/deadline) on each attempt.
+    """
+    rate_tries = 0
+    reject_tries = 0
+    while True:
+        try:
+            raw = _create_limit(
+                creds, symbol=symbol, market_id=market_id, account_id=account_id,
+                is_buy=is_buy, qty=qty, limit_px=limit_px, tif="GTC",
+            )
+            oid = str((raw or {}).get("orderId") or (raw or {}).get("id") or "") or None
+            return "accepted", oid
+        except ReyaApiError as err:
+            if err.is_rate_limited:
+                rate_tries += 1
+                if rate_tries > RATE_LIMIT_MAX_RETRIES:
+                    return "rate_limited_exhausted", None
+                _sleep_rate_limit(err)
+                continue
+            if err.ambiguous:
+                if _order_resting(creds, native=symbol, is_buy=is_buy, qty=qty, price=limit_px):
+                    return "accepted", None
+                return "ambiguous", None
+            reject_tries += 1
+            if reject_tries > REJECT_MAX_RETRIES:
+                return "rejected", None
+            continue
+
+
 def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
     creds, err = _need_creds(account, "ladder")
     if err:
@@ -934,47 +1144,128 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             operation="ladder", exchange=name, account=creds["account"],
             code="INVALID_REQUEST", message="Valid symbol, buy/sell side and order_count >= 1 required.",
         )
-    if count > LADDER_ABSOLUTE_MAX_ORDERS:
-        return make_failure(
-            operation="ladder", exchange=name, account=creds["account"],
-            code="LADDER_TOO_LARGE",
-            message=f"Ladder capped at {LADDER_ABSOLUTE_MAX_ORDERS} children.",
-        )
     try:
         tick = Decimal(str(market.get("tickSize") or "0.001"))
         step = Decimal(str(market.get("qtyStepSize") or "0.001"))
         distribution = str(request.get("distribution") or "uniform")
         prices = build_ladder_prices_linear(start, end, count, tick)
-        sizes, submitted_volume = allocate_ladder_sizes(total, count, step, distribution)
+        sizes, _allocated = allocate_ladder_sizes(total, count, step, distribution)
         account_id = _perp_account_id(creds)
-        submitted = 0
+        native = str(market["symbol"])
+        is_buy = side == "buy"
+        accepted = 0
+        rejected = 0
+        uncertain = 0
+        not_attempted = 0
         submitted_sz = Decimal("0")
-        for price, size in zip(prices, sizes):
+        child_ids: List[str] = []
+        stop_reason: Optional[str] = None
+        for index, (price, size) in enumerate(zip(prices, sizes)):
             if size <= 0:
+                not_attempted += 1
                 continue
-            raw = _create_limit(
-                creds, symbol=str(market["symbol"]), market_id=int(market["marketId"]),
-                account_id=account_id, is_buy=(side == "buy"), qty=size, limit_px=price, tif="GTC",
+            if _order_resting(creds, native=native, is_buy=is_buy, qty=size, price=price):
+                accepted += 1
+                submitted_sz += size
+                continue
+            status, oid = _submit_limit_resilient(
+                creds, symbol=native, market_id=int(market["marketId"]),
+                account_id=account_id, is_buy=is_buy, qty=size, limit_px=price,
             )
-            submitted += 1
-            submitted_sz += size
-            time.sleep(LADDER_CHILD_PAUSE_SECONDS)
+            if status == "accepted":
+                accepted += 1
+                submitted_sz += size
+                if oid:
+                    child_ids.append(oid)
+            elif status == "rate_limited_exhausted":
+                stop_reason = "RATE_LIMITED_ERROR"
+                not_attempted += (len(prices) - index)
+                break
+            elif status == "ambiguous":
+                uncertain += 1
+                not_attempted += (len(prices) - index - 1)
+                stop_reason = "AMBIGUOUS_SUBMISSION"
+                break
+            else:
+                rejected += 1
+            remaining_after = count - (index + 1)
+            if remaining_after > 0 and status == "accepted":
+                time.sleep(LADDER_CHILD_PAUSE_SECONDS)
+        remaining = count - accepted - rejected - uncertain - not_attempted
+        if remaining < 0:
+            remaining = 0
+        partial = accepted not in (0, count)
+        verified = accepted == count and rejected == 0 and uncertain == 0
+        if verified:
+            status_s = "success"
+        elif accepted == 0:
+            status_s = "failed"
+        else:
+            status_s = "partial"
         result = CanonicalLadderResult(
-            symbol=_display_symbol(str(market["symbol"])), side=side,
+            symbol=_display_symbol(native), side=side,
             distribution=distribution, requested_order_count=count,
-            submitted_order_count=submitted,
+            submitted_order_count=accepted,
             requested_volume=format(total, "f"),
             submitted_volume=format(submitted_sz, "f"),
             batch_count=1,
-            verified=submitted == count,
-            partial=submitted != count,
+            verified=verified,
+            partial=partial,
+            status=status_s,
+            accepted_child_count=accepted,
+            rejected_child_count=rejected,
+            uncertain_child_count=uncertain,
+            not_attempted_child_count=not_attempted,
+            child_order_ids=child_ids or None,
+            rate_limited=stop_reason == "RATE_LIMITED_ERROR",
+            exchange_reason=stop_reason,
         )
-        return make_success(operation="ladder", exchange=name, account=creds["account"], ladder=result)
+        data = {
+            "requested": count,
+            "placed": accepted,
+            "failed": rejected,
+            "uncertain": uncertain,
+            "remaining": not_attempted,
+        }
+        if status_s == "failed":
+            return make_failure(
+                operation="ladder", exchange=name, account=creds["account"],
+                code=stop_reason or "LADDER_FAILED",
+                message=_redact(f"Placed 0/{count} children.", creds),
+                ladder=result, data=data,
+            )
+        return make_success(
+            operation="ladder", exchange=name, account=creds["account"],
+            ladder=result, data=data,
+        )
     except Exception as exc:  # noqa: BLE001
         return make_failure(
             operation="ladder", exchange=name, account=creds["account"],
             code="LADDER_FAILED", message=_redact(str(exc), creds),
         )
+
+
+def _cancel_one_resilient(creds: Mapping[str, str], *, symbol: str, market_id: int,
+                          account_id: int, order_id: str) -> str:
+    rate_tries = 0
+    while True:
+        try:
+            _cancel_one(
+                creds, symbol=symbol, market_id=market_id,
+                account_id=account_id, order_id=order_id,
+            )
+            return "cancelled"
+        except ReyaApiError as err:
+            if err.is_rate_limited:
+                rate_tries += 1
+                if rate_tries > RATE_LIMIT_MAX_RETRIES:
+                    return "rate_limited"
+                _sleep_rate_limit(err)
+                continue
+            if err.ambiguous:
+                still = any(_order_id(r) == str(order_id) for r in _open_order_rows(creds))
+                return "still_open" if still else "cancelled"
+            return "failed"
 
 
 def _cancel_order_group(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
@@ -991,30 +1282,37 @@ def _cancel_order_group(account: str, request: Mapping[str, Any]) -> CanonicalRe
         )
     try:
         native = str(market["symbol"])
-        orders = _get(f"/wallet/{creds['owner']}/openOrders") or []
+        orders = _open_order_rows(creds)
+        want_buy = side == "buy"
         targets = []
         for row in orders:
-            if str(row.get("symbol") or "") != native:
+            if _order_symbol(row) != native:
                 continue
-            is_buy = bool(row.get("isBuy") if "isBuy" in row else str(row.get("side") or "").lower() in {"buy", "long"})
-            if (is_buy and side != "buy") or (not is_buy and side != "sell"):
+            if _order_is_buy(row) != want_buy:
                 continue
-            oid = str(row.get("orderId") or row.get("id") or "")
+            oid = _order_id(row)
             if oid:
                 targets.append(oid)
         account_id = _perp_account_id(creds)
         cancelled = 0
-        for oid in targets:
-            _cancel_one(
+        failed = 0
+        for index, oid in enumerate(targets):
+            status = _cancel_one_resilient(
                 creds, symbol=native, market_id=int(market["marketId"]),
                 account_id=account_id, order_id=oid,
             )
-            cancelled += 1
-        remaining = _get(f"/wallet/{creds['owner']}/openOrders") or []
+            if status == "cancelled":
+                cancelled += 1
+            else:
+                failed += 1
+                if status == "rate_limited":
+                    break
+            if index + 1 < len(targets) and status == "cancelled":
+                time.sleep(LADDER_CHILD_PAUSE_SECONDS)
+        remaining = _open_order_rows(creds)
         still = [
             r for r in remaining
-            if str(r.get("symbol") or "") == native
-            and str(r.get("orderId") or r.get("id") or "") in set(targets)
+            if _order_symbol(r) == native and _order_id(r) in set(targets)
         ]
         result = CanonicalCancelGroupResult(
             symbol=_display_symbol(native), side=side,
@@ -1023,6 +1321,9 @@ def _cancel_order_group(account: str, request: Mapping[str, Any]) -> CanonicalRe
             remaining_target_count=len(still),
             verified=len(still) == 0,
             partial=bool(still) and cancelled > 0,
+            requested_cancel_count=len(targets),
+            verified_cancel_count=len(targets) - len(still),
+            rate_limited=failed > 0 and cancelled < len(targets) and len(still) > 0,
         )
         return make_success(
             operation="cancel_order_group", exchange=name, account=creds["account"],

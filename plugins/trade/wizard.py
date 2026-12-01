@@ -2831,8 +2831,7 @@ class TradeWizard:
             lines.extend(extra_lines)
         if refresh:
             state.cancel.pop("refreshed", None)
-        if self._is_mt5(state):
-            buttons.append([_button_row(*BUTTON_REFRESH)])
+        buttons.append([_button_row(*BUTTON_REFRESH)])
         buttons.append([_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)])
         screen = Screen(
             text="\n".join(lines).rstrip(),
@@ -3325,6 +3324,7 @@ class TradeWizard:
             buttons=buttons,
             state="positions_orders",
         )
+        state.menu_cache.pop("cancel_orders", None)
         return self._store_list_screen(
             chat_key,
             "positions_orders",
