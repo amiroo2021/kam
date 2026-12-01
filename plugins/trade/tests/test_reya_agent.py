@@ -222,7 +222,9 @@ def test_live_balance_maps_free_collateral() -> None:
     data = resp.data or {}
     assert data.get("real_balance")
     assert data.get("free_collateral")
-    assert resp.portfolio_summary.withdrawable
+    # freeCollateral is available margin, not withdrawable — wizard shows —.
+    assert resp.portfolio_summary.withdrawable == ""
     assert resp.portfolio_summary.margin_used
+    assert resp.portfolio_summary.account_value
     assert resp.portfolio_summary.total_position_value == ""
 

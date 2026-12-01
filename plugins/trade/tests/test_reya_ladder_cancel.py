@@ -99,6 +99,24 @@ def test_ladder_over_50_rejected_before_submit(ladder_harness) -> None:
         assert placed == []
 
 
+def test_existing_pending_orders_reduce_market_room(ladder_harness) -> None:
+    placed, resting, _, calls = ladder_harness
+    for i in range(10):
+        resting.append({
+            "orderId": str(100 + i), "symbol": HYPE, "isBuy": False,
+            "qty": "1", "limitPx": str(10 + i), "orderType": "LIMIT", "status": "OPEN",
+        })
+    resp = _run_ladder(41)
+    assert not resp.success
+    assert resp.error.code == "OPEN_ORDER_COUNT_EXCEEDED_ERROR"
+    assert "10 resting" in (resp.error.message or "")
+    assert calls["n"] == 0
+    resp_ok = _run_ladder(40)
+    assert resp_ok.success
+    assert resp_ok.ladder.accepted_child_count == 40
+    assert calls["n"] == 40
+
+
 def test_hype_half_gaussian_undersized_children_rejected(ladder_harness) -> None:
     placed, _, _, calls = ladder_harness
     resp = reya._ladder("metamask", {

@@ -738,8 +738,9 @@ def _balance(account: str) -> CanonicalResponse:
         summary_row = next((r for r in summaries if int(r.get("accountId") or 0) == perp_id), None)
         if summary_row is None and summaries:
             summary_row = summaries[0]
-        # realBalance = collateral. accountSummaries.equity includes uPnL.
-        # freeCollateral is the GUI "Free Balance". IM is published there too.
+        # realBalance = collateral (no haircut, no uPnL).
+        # equity = display value. freeCollateral = marginBalance − IM:
+        # available trading margin, NOT a withdrawal limit (official margin-system.md).
         collateral = (chosen or {}).get("realBalance") or "0"
         unit = str((chosen or {}).get("asset") or "RUSD")
         equity = str((summary_row or {}).get("equity") or collateral)
@@ -747,7 +748,7 @@ def _balance(account: str) -> CanonicalResponse:
         im = str((summary_row or {}).get("initialMarginRequirement") or "")
         summary = CanonicalPortfolioSummary(
             account_value=_money(equity),
-            withdrawable=_money(free) if free else "",
+            withdrawable="",
             margin_used=_money(im) if im else "",
             total_position_value="",
             unit=unit,
