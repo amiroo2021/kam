@@ -781,12 +781,18 @@ def _order_id(row: Mapping[str, Any]) -> str:
 
 
 def _order_is_buy(row: Mapping[str, Any]) -> bool:
-    if "isBuy" in row:
-        return bool(row.get("isBuy"))
-    if "is_buy" in row:
-        return bool(row.get("is_buy"))
-    side = str(row.get("side") or row.get("direction") or "").strip().lower()
-    return side in {"buy", "long", "bid"}
+    """Reya orders use Side B=buy / A=sell. isBuy is often present-but-null."""
+    raw = row.get("side") or row.get("direction")
+    if raw not in (None, ""):
+        token = str(raw).strip().upper()
+        if token in {"A", "SELL", "SHORT", "ASK"}:
+            return False
+        if token in {"B", "BUY", "LONG", "BID"}:
+            return True
+    for key in ("isBuy", "is_buy"):
+        if key in row and row.get(key) is not None:
+            return bool(row.get(key))
+    return str(raw or "").strip().lower() in {"buy", "long", "bid"}
 
 
 def _order_qty(row: Mapping[str, Any]) -> Decimal:

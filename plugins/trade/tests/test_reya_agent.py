@@ -342,3 +342,57 @@ def test_positions_orders_computes_short_hype_pnl(monkeypatch) -> None:
     from plugins.trade.wizard import _pnl_format
     assert _pnl_format(p.pnl).startswith("+")
 
+
+def test_order_side_b_is_buy_a_is_sell() -> None:
+    from plugins.trade.wizard import _direction_emoji
+    buy = {"side": "B", "isBuy": None, "symbol": "BTCRUSDPERP", "qty": "1", "limitPx": "58700", "orderType": "LIMIT", "orderId": "1"}
+    sell = {"side": "A", "isBuy": None, "symbol": "BTCRUSDPERP", "qty": "1", "limitPx": "65000", "orderType": "LIMIT", "orderId": "2"}
+    assert reya._order_is_buy(buy) is True
+    assert reya._order_is_buy(sell) is False
+    assert _direction_emoji("buy") == "🔵"
+    assert _direction_emoji("sell") == "🔴"
+    # Positions still use A/B independently
+    assert reya._position_is_long({"qty": "5.7", "side": "A"}) is False
+
+
+def test_mixed_buy_sell_same_market_group_separately(monkeypatch) -> None:
+    from plugins.trade.wizard import _direction_emoji, TradeWizard
+    rows = [
+        {"orderId": "1", "symbol": "BTCRUSDPERP", "side": "B", "isBuy": None, "qty": "1", "limitPx": "58000", "orderType": "LIMIT"},
+        {"orderId": "2", "symbol": "BTCRUSDPERP", "side": "B", "isBuy": None, "qty": "1", "limitPx": "58400", "orderType": "LIMIT"},
+        {"orderId": "3", "symbol": "BTCRUSDPERP", "side": "A", "isBuy": None, "qty": "1", "limitPx": "65000", "orderType": "LIMIT"},
+        {"orderId": "4", "symbol": "HYPERUSDPERP", "side": "A", "isBuy": None, "qty": "3", "limitPx": "69.1", "orderType": "LIMIT"},
+    ]
+    monkeypatch.setattr(reya, "_get", lambda path: [] if "positions" in path else rows)
+    monkeypatch.setattr(reya, "_open_order_rows", lambda _c: rows)
+    monkeypatch.setattr(reya, "_resolve_market", lambda s: {"symbol": "BTCRUSDPERP", "tickSize": "1"})
+    pos = reya.execute({"operation": "positions_orders", "account": "metamask"})
+    assert pos.success
+    groups = {(g.symbol, g.side): g for g in pos.order_groups}
+    assert ("BTC", "buy") in groups and ("BTC", "sell") in groups
+    assert groups[("BTC", "buy")].order_count == 2
+    assert groups[("BTC", "sell")].order_count == 1
+    assert groups[("HYPE", "sell")].order_count == 1
+    assert _direction_emoji(groups[("BTC", "buy")].side) == "🔵"
+    assert _direction_emoji(groups[("BTC", "sell")].side) == "🔴"
+
+    class _Desk:
+        def execute(self, request):
+            return pos
+        def list_exchanges(self):
+            return ["reya"]
+        def list_accounts(self, exchange):
+            return ["metamask"]
+        def capabilities(self, exchange=None):
+            return reya.capabilities()
+    wiz = TradeWizard(tradedesk=_Desk())  # type: ignore[arg-type]
+    key = ("tg", 9)
+    st = wiz._state_for(key)
+    st.exchange, st.account = "reya", "metamask"
+    screen = wiz._render_cancel_orders(key, refresh=True)
+    text = screen.text
+    assert "Open orders: 4" in text
+    cbs = [b.get("callback_data") or "" for row in screen.buttons for b in row]
+    assert any("cancel_group:" in c and "buy" in c for c in cbs)
+    assert any("cancel_group:" in c and "sell" in c for c in cbs)
+
