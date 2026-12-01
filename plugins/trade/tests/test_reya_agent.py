@@ -298,3 +298,47 @@ def test_close_and_tp_use_side_not_unsigned_qty(monkeypatch) -> None:
     assert tp.success
     assert trig.get("is_buy") is True
 
+
+def test_unrealized_pnl_long_short_pos_neg() -> None:
+    from plugins.trade.wizard import _pnl_format
+    m = {"markPrice": "70"}
+    long_win = reya._position_unrealized_pnl(
+        {"avgEntryPrice": "60"}, m, Decimal("2"), True)
+    long_lose = reya._position_unrealized_pnl(
+        {"avgEntryPrice": "80"}, m, Decimal("2"), True)
+    short_win = reya._position_unrealized_pnl(
+        {"avgEntryPrice": "80"}, m, Decimal("2"), False)
+    short_lose = reya._position_unrealized_pnl(
+        {"avgEntryPrice": "60"}, m, Decimal("2"), False)
+    assert Decimal(long_win) == Decimal("20")
+    assert Decimal(long_lose) == Decimal("-20")
+    assert Decimal(short_win) == Decimal("20")
+    assert Decimal(short_lose) == Decimal("-20")
+    assert _pnl_format(long_win).startswith("+")
+    assert _pnl_format(long_lose).startswith("-")
+    assert reya._position_unrealized_pnl({"avgEntryPrice": "60"}, {}, Decimal("1"), True) is None
+    assert _pnl_format("") == "—"
+    assert _pnl_format(None) == "—"
+    # API field wins if present
+    assert reya._position_unrealized_pnl(
+        {"unrealizedPnl": "3.5", "avgEntryPrice": "60"}, m, Decimal("2"), True) == "3.5"
+
+
+def test_positions_orders_computes_short_hype_pnl(monkeypatch) -> None:
+    rows = [{"symbol": "HYPERUSDPERP", "qty": "13.3", "side": "A",
+             "avgEntryPrice": "67.74544360902255639"}]
+    monkeypatch.setattr(reya, "_get", lambda path: rows if "positions" in path else [])
+    monkeypatch.setattr(reya, "_open_order_rows", lambda _c: [])
+    monkeypatch.setattr(reya, "_resolve_market", lambda s: {
+        "symbol": "HYPERUSDPERP", "tickSize": "0.001", "markPrice": "67.3",
+        "qtyStepSize": "0.1", "minOrderQty": "1",
+    })
+    resp = reya.execute({"operation": "positions_orders", "account": "bitget"})
+    assert resp.success
+    p = resp.positions[0]
+    assert p.side == "short"
+    assert p.pnl != "0"
+    assert Decimal(p.pnl) > 0  # entry 67.745 > mark 67.3
+    from plugins.trade.wizard import _pnl_format
+    assert _pnl_format(p.pnl).startswith("+")
+

@@ -872,6 +872,36 @@ def _display_entry_price(raw: Any, tick: Decimal) -> str:
     return rendered
 
 
+def _position_unrealized_pnl(
+    row: Mapping[str, Any],
+    market: Mapping[str, Any],
+    qty: Decimal,
+    is_long: bool,
+) -> Optional[str]:
+    """Per-position uPnL. Position rows have no unrealizedPnl; compute from mark.
+
+    Reya perp quote is rUSD with contract multiplier 1. Missing mark/entry → None
+    (wizard shows —). Never default to 0.
+    """
+    for key in ("unrealizedPnl", "unrealizedPnlUsd", "pnl"):
+        raw = row.get(key)
+        if raw not in (None, ""):
+            return str(raw)
+    raw_entry = row.get("avgEntryPrice") or row.get("entryPrice")
+    raw_mark = market.get("markPrice") or row.get("markPrice")
+    if raw_entry in (None, "") or raw_mark in (None, ""):
+        return None
+    try:
+        entry = Decimal(str(raw_entry))
+        mark = Decimal(str(raw_mark))
+    except Exception:
+        return None
+    if entry <= 0 or mark <= 0 or qty <= 0:
+        return None
+    pnl = (mark - entry) * qty if is_long else (entry - mark) * qty
+    return format(pnl, "f")
+
+
 def _order_classification(row: Mapping[str, Any]) -> Tuple[str, str]:
     kind = str(row.get("orderType") or row.get("type") or "LIMIT").upper()
     if "TAKE_PROFIT" in kind or kind == "TP":
@@ -910,15 +940,17 @@ def _positions_orders(account: str, operation: str = "positions_orders") -> Cano
                     tp = px
                 elif cls == "stop_loss" and px:
                     sl = px
+            pnl = _position_unrealized_pnl(row, market, abs(qty), side == "long")
+            mark = str(market.get("markPrice") or row.get("markPrice") or "") or None
             positions.append(CanonicalPosition(
                 symbol=display,
                 side=side,
                 size=format(abs(qty), "f"),
                 entry_price=_display_entry_price(raw_entry, tick),
-                pnl=str(row.get("unrealizedPnl") or row.get("pnl") or "0"),
+                pnl="" if pnl is None else pnl,
                 tp=tp, sl=sl,
                 exchange_instrument=native,
-                mark=str(row.get("markPrice") or "") or None,
+                mark=mark,
             ))
         groups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
         for row in raw_orders:
