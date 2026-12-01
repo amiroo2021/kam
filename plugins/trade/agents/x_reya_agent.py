@@ -732,9 +732,9 @@ def _balance(account: str) -> CanonicalResponse:
         unit = str((chosen or {}).get("asset") or "RUSD")
         summary = CanonicalPortfolioSummary(
             account_value=_money(amount),
-            withdrawable=_money(amount),
-            margin_used="0.00",
-            total_position_value="0.00",
+            withdrawable="",
+            margin_used="",
+            total_position_value="",
             unit=unit,
         )
         return make_success(
