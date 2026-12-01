@@ -839,6 +839,39 @@ def _pending_order_dicts(rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, An
     return out
 
 
+def _position_is_long(row: Mapping[str, Any]) -> bool:
+    """Reya Position.side is B=long / A=short; qty is unsigned."""
+    raw = row.get("side")
+    if raw not in (None, ""):
+        token = str(raw).strip().upper()
+        if token in {"A", "SELL", "SHORT", "ASK"}:
+            return False
+        if token in {"B", "BUY", "LONG", "BID"}:
+            return True
+    if "isBuy" in row:
+        return bool(row.get("isBuy"))
+    try:
+        return Decimal(str(row.get("qty") or row.get("quantity") or row.get("size") or "0")) >= 0
+    except Exception:
+        return True
+
+
+def _display_entry_price(raw: Any, tick: Decimal) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return "0"
+    try:
+        px = Decimal(text)
+    except Exception:
+        return text
+    if tick > 0:
+        px = _quantize(px, tick, ROUND_HALF_UP)
+    rendered = format(px, "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".") or "0"
+    return rendered
+
+
 def _order_classification(row: Mapping[str, Any]) -> Tuple[str, str]:
     kind = str(row.get("orderType") or row.get("type") or "LIMIT").upper()
     if "TAKE_PROFIT" in kind or kind == "TP":
@@ -863,7 +896,10 @@ def _positions_orders(account: str, operation: str = "positions_orders") -> Cano
                 continue
             native = _order_symbol(row) or str(row.get("symbol") or "")
             display = _display_symbol(native)
-            side = "long" if qty > 0 else "short"
+            side = "long" if _position_is_long(row) else "short"
+            market = _resolve_market(native) or {}
+            tick = Decimal(str(market.get("tickSize") or "0.001"))
+            raw_entry = row.get("avgEntryPrice") or row.get("entryPrice") or "0"
             tp = sl = None
             for order in raw_orders:
                 if _order_symbol(order) != native:
@@ -878,7 +914,7 @@ def _positions_orders(account: str, operation: str = "positions_orders") -> Cano
                 symbol=display,
                 side=side,
                 size=format(abs(qty), "f"),
-                entry_price=str(row.get("avgEntryPrice") or row.get("entryPrice") or "0"),
+                entry_price=_display_entry_price(raw_entry, tick),
                 pnl=str(row.get("unrealizedPnl") or row.get("pnl") or "0"),
                 tp=tp, sl=sl,
                 exchange_instrument=native,
@@ -1488,7 +1524,7 @@ def _close_position(account: str, request: Mapping[str, Any]) -> CanonicalRespon
         )
     try:
         native = str(market["symbol"])
-        positions = _get(f"/wallet/{creds['owner']}/positions") or []
+        positions = _as_rows(_get(f"/wallet/{creds['owner']}/positions"))
         pos = next((p for p in positions if str(p.get("symbol") or "") == native), None)
         qty = Decimal(str((pos or {}).get("qty") or (pos or {}).get("size") or "0"))
         if qty == 0:
@@ -1502,7 +1538,7 @@ def _close_position(account: str, request: Mapping[str, Any]) -> CanonicalRespon
         close_qty = _quantize(min(close_qty, abs(qty)), step)
         mark = Decimal(str(market.get("markPrice") or (pos or {}).get("markPrice") or "0"))
         tick = Decimal(str(market.get("tickSize") or "0.001"))
-        is_long = qty > 0
+        is_long = _position_is_long(pos or {})
         # Close a long by selling (is_buy=False) below mark; close a short by buying above mark.
         is_buy = not is_long
         limit_px = _quantize(mark * (Decimal("1.01") if is_buy else Decimal("0.99")), tick, ROUND_HALF_UP)
@@ -1577,7 +1613,7 @@ def _set_trigger(account: str, request: Mapping[str, Any], *, kind: str) -> Cano
             )
     try:
         native = str(market["symbol"])
-        positions = _get(f"/wallet/{creds['owner']}/positions") or []
+        positions = _as_rows(_get(f"/wallet/{creds['owner']}/positions"))
         pos = next((p for p in positions if str(p.get("symbol") or "") == native), None)
         qty = Decimal(str((pos or {}).get("qty") or (pos or {}).get("size") or "0"))
         if qty == 0:
@@ -1588,7 +1624,7 @@ def _set_trigger(account: str, request: Mapping[str, Any], *, kind: str) -> Cano
         tick = Decimal(str(market.get("tickSize") or "0.001"))
         trigger_px = _quantize(Decimal(price_raw), tick, ROUND_HALF_UP)
         # Protecting a LONG means selling to close (is_buy=False); SHORT buys back.
-        is_buy = qty < 0
+        is_buy = not _position_is_long(pos or {})
         # Child limit: slightly worse than trigger so it can fill inside the venue band.
         if is_buy:
             limit_px = _quantize(trigger_px * Decimal("1.005"), tick, ROUND_HALF_UP)

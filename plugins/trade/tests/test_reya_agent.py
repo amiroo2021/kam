@@ -228,3 +228,73 @@ def test_live_balance_maps_free_collateral() -> None:
     assert resp.portfolio_summary.account_value
     assert resp.portfolio_summary.total_position_value == ""
 
+
+def test_position_side_a_is_short_b_is_long() -> None:
+    assert reya._position_is_long({"qty": "5.7", "side": "A"}) is False
+    assert reya._position_is_long({"qty": "1", "side": "B"}) is True
+    assert reya._position_is_long({"qty": "-2"}) is False
+    assert reya._position_is_long({"qty": "2"}) is True
+
+
+def test_hype_entry_rounds_to_tick() -> None:
+    tick = Decimal("0.001")
+    assert reya._display_entry_price("67.224923076923076923", tick) == "67.225"
+    assert reya._display_entry_price("67.347157894736842105", tick) == "67.347"
+
+
+def test_positions_orders_short_hype_and_long_btc(monkeypatch) -> None:
+    rows = [
+        {"symbol": "HYPERUSDPERP", "qty": "5.7", "side": "A",
+         "avgEntryPrice": "67.347157894736842105"},
+        {"symbol": "BTCRUSDPERP", "qty": "1", "side": "B", "avgEntryPrice": "59300.1234"},
+    ]
+    monkeypatch.setattr(reya, "_get", lambda path: rows if "positions" in path else [])
+    monkeypatch.setattr(reya, "_open_order_rows", lambda _c: [])
+    monkeypatch.setattr(reya, "_resolve_market", lambda s: {
+        "symbol": "HYPERUSDPERP" if "HYPE" in str(s).upper() else "BTCRUSDPERP",
+        "tickSize": "0.001" if "HYPE" in str(s).upper() else "1",
+        "qtyStepSize": "0.1", "minOrderQty": "1",
+    })
+    resp = reya.execute({"operation": "positions_orders", "account": "bitget"})
+    assert resp.success
+    by = {p.symbol: p for p in resp.positions}
+    assert by["HYPE"].side == "short"
+    assert by["HYPE"].entry_price == "67.347"
+    assert by["BTC"].side == "long"
+    from plugins.trade.wizard import _direction_emoji
+    assert _direction_emoji(by["HYPE"].side) == "🔴"
+    assert _direction_emoji(by["BTC"].side) == "🔵"
+
+
+def test_close_and_tp_use_side_not_unsigned_qty(monkeypatch) -> None:
+    captured = {}
+    short = {"symbol": "HYPERUSDPERP", "qty": "5.7", "side": "A", "avgEntryPrice": "67.35"}
+    monkeypatch.setattr(reya, "_resolve_market", lambda _s: {
+        "symbol": "HYPERUSDPERP", "marketId": 43, "tickSize": "0.001",
+        "qtyStepSize": "0.1", "minOrderQty": "1", "markPrice": "67.3",
+    })
+    monkeypatch.setattr(reya, "_perp_account_id", lambda _c: 123304)
+    monkeypatch.setattr(reya, "_get", lambda path: [short] if "positions" in path else [])
+    monkeypatch.setattr(reya, "_as_rows", lambda payload: payload if isinstance(payload, list) else [])
+    def create_limit(creds, **kw):
+        captured.update(kw)
+        return {"orderId": "9"}
+    monkeypatch.setattr(reya, "_create_limit", create_limit)
+    monkeypatch.setattr(reya, "_create_trigger", lambda *a, **k: captured.update(k) or {"orderId": "8"})
+    close = reya.execute({"operation": "close_position", "account": "bitget", "symbol": "HYPE"})
+    assert close.success
+    assert captured.get("is_buy") is True  # buy to cover short
+    captured.clear()
+    # set_tp uses _create_trigger via _set_trigger; patch that inner create
+    monkeypatch.setattr(reya, "_open_order_rows", lambda _c: [])
+    monkeypatch.setattr(reya, "_cancel_one", lambda *a, **k: None)
+    # Re-bind create used by trigger
+    trig = {}
+    def fake_trigger(*args, **kw):
+        trig.update(kw)
+        return {"orderId": "7"}
+    monkeypatch.setattr(reya, "_create_trigger", fake_trigger)
+    tp = reya.execute({"operation": "set_tp", "account": "bitget", "symbol": "HYPE", "price": "60"})
+    assert tp.success
+    assert trig.get("is_buy") is True
+
