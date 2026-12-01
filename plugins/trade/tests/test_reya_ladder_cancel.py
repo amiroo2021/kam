@@ -12,7 +12,7 @@ reya = importlib.import_module("plugins.trade.agents.x_reya_agent")
 HYPE = "HYPERUSDPERP"
 MARKET = {
     "symbol": HYPE, "marketId": 9, "tickSize": "0.01", "qtyStepSize": "0.1",
-    "minOrderQty": "0.1", "markPrice": "68.67",
+    "minOrderQty": "1", "markPrice": "68.67",
 }
 
 
@@ -86,17 +86,46 @@ def test_ladder_50_no_local_cap(ladder_harness) -> None:
     assert calls["n"] == 50
 
 
-def test_ladder_100_and_250_children(ladder_harness) -> None:
-    for count in (100, 250):
-        ladder_harness[0].clear()
+def test_ladder_over_50_rejected_before_submit(ladder_harness) -> None:
+    placed, _, _, calls = ladder_harness
+    for count in (51, 100, 250):
+        calls["n"] = 0
+        placed.clear()
         ladder_harness[1].clear()
-        ladder_harness[3]["n"] = 0
         resp = _run_ladder(count)
-        assert resp.success, getattr(resp.error, "message", None)
-        assert resp.ladder.requested_order_count == count
-        assert resp.ladder.accepted_child_count == count
-        assert resp.data["placed"] == count
-        assert resp.data["remaining"] == 0
+        assert not resp.success
+        assert resp.error.code == "OPEN_ORDER_COUNT_EXCEEDED_ERROR"
+        assert calls["n"] == 0
+        assert placed == []
+
+
+def test_hype_half_gaussian_undersized_children_rejected(ladder_harness) -> None:
+    placed, _, _, calls = ladder_harness
+    resp = reya._ladder("metamask", {
+        "symbol": "HYPE", "side": "sell", "order_count": 50,
+        "total_volume": "20",  # 20 HYPE / 50 < min 1
+        "start_price": "68", "end_price": "77",
+        "distribution": "half_gaussian",
+    })
+    assert not resp.success
+    assert resp.error.code == "LADDER_MIN_SIZE"
+    assert "minOrderQty" in (resp.error.message or "")
+    assert calls["n"] == 0
+
+
+def test_new_order_rejects_below_min_qty(monkeypatch) -> None:
+    monkeypatch.setattr(reya, "_resolve_market", lambda _s: dict(MARKET))
+    monkeypatch.setattr(reya, "_perp_account_id", lambda _c: 124382)
+    created = []
+    monkeypatch.setattr(reya, "_create_limit", lambda *a, **k: created.append(k) or {"orderId": "1"})
+    resp = reya.execute({
+        "operation": "new_order", "account": "metamask",
+        "symbol": "HYPE", "side": "sell", "order_type": "limit",
+        "size": "0.2", "price": "68",
+    })
+    assert not resp.success
+    assert resp.error.code == "PRICE_QTY_BOUNDS_ERROR"
+    assert created == []
 
 
 def test_ladder_rate_limit_recovery_resumes(ladder_harness) -> None:

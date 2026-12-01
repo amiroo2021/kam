@@ -73,6 +73,16 @@ LADDER_CHILD_PAUSE_SECONDS = 1.0
 RATE_LIMIT_SAFETY_BUFFER_S = 0.25
 RATE_LIMIT_MAX_RETRIES = 8
 REJECT_MAX_RETRIES = 2
+# Official Standard-tier resting caps (docs.reya.xyz rate-limits).
+# Market Maker is 300 / 1,500; we assume Standard until told otherwise.
+STANDARD_RESTING_PER_MARKET = 50
+STANDARD_RESTING_ACCOUNT = 200
+HARD_STOP_CODES = {
+    "OPEN_ORDER_COUNT_EXCEEDED_ERROR",
+    "OPEN_ORDER_NOTIONAL_EXCEEDED_ERROR",
+    "PRICE_QTY_BOUNDS_ERROR",
+    "INPUT_VALIDATION_ERROR",
+}
 
 _ALIAS_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _USER_AGENT = "kam-reya-agent/1.0"
@@ -719,35 +729,43 @@ def _balance(account: str) -> CanonicalResponse:
         return err
     assert creds is not None
     try:
-        rows = _get(f"/wallet/{creds['owner']}/accountBalances") or []
+        rows = _as_rows(_get(f"/wallet/{creds['owner']}/accountBalances"))
+        summaries = _as_rows(_get(f"/wallet/{creds['owner']}/accountSummaries"))
         perp_id = _perp_account_id(creds)
         chosen = next((r for r in rows if int(r.get("accountId") or 0) == perp_id), None)
         if chosen is None and rows:
             chosen = rows[0]
-        # OpenAPI AccountBalance: realBalance is the current published
-        # collateral/equity. balanceDEPRECATED tracks net deposits and can
-        # diverge (observed on metamask: 20000.92 vs 28324.20 with no positions).
-        # The v2 wallet API does not publish available margin, IM, or MM.
-        amount = (chosen or {}).get("realBalance") or "0"
+        summary_row = next((r for r in summaries if int(r.get("accountId") or 0) == perp_id), None)
+        if summary_row is None and summaries:
+            summary_row = summaries[0]
+        # realBalance = collateral. accountSummaries.equity includes uPnL.
+        # freeCollateral is the GUI "Free Balance". IM is published there too.
+        collateral = (chosen or {}).get("realBalance") or "0"
         unit = str((chosen or {}).get("asset") or "RUSD")
+        equity = str((summary_row or {}).get("equity") or collateral)
+        free = str((summary_row or {}).get("freeCollateral") or "")
+        im = str((summary_row or {}).get("initialMarginRequirement") or "")
         summary = CanonicalPortfolioSummary(
-            account_value=_money(amount),
-            withdrawable="",
-            margin_used="",
+            account_value=_money(equity),
+            withdrawable=_money(free) if free else "",
+            margin_used=_money(im) if im else "",
             total_position_value="",
             unit=unit,
         )
         return make_success(
             operation="balance", exchange=name, account=creds["account"],
-            balance=normalize_balance(summary.account_value, unit),
+            balance=normalize_balance(_money(collateral), unit),
             portfolio_summary=summary,
             data={
                 "account_id": perp_id,
                 "owner": creds["owner"],
                 "signer": creds["signer"],
-                "real_balance": str((chosen or {}).get("realBalance") or ""),
+                "real_balance": str(collateral),
                 "balance_deprecated": str((chosen or {}).get("balanceDEPRECATED") or ""),
-                "margin_fields": "unpublished",
+                "equity": equity,
+                "free_collateral": free,
+                "initial_margin_requirement": im,
+                "unrealized_pnl": str((summary_row or {}).get("unrealizedPnl") or ""),
             },
         )
     except Exception as exc:  # noqa: BLE001
@@ -1030,6 +1048,13 @@ def _new_order(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         tick = Decimal(str(market.get("tickSize") or "0.001"))
         step = Decimal(str(market.get("qtyStepSize") or "0.001"))
         qty = _quantize(Decimal(size_raw), step)
+        min_qty = _min_order_qty(market)
+        if min_qty > 0 and qty < min_qty:
+            return make_failure(
+                operation="new_order", exchange=name, account=creds["account"],
+                code="PRICE_QTY_BOUNDS_ERROR",
+                message=f"Trade size below minimum. minOrderQty={min_qty}, qtyStepSize={step}.",
+            )
         tif = "IOC" if order_type == "market" else "GTC"
         if order_type == "market":
             mark = Decimal(str(market.get("markPrice") or "0"))
@@ -1112,6 +1137,8 @@ def _submit_limit_resilient(
                     return "rate_limited_exhausted", None
                 _sleep_rate_limit(err)
                 continue
+            if err.code in HARD_STOP_CODES:
+                return "rejected", None
             if err.ambiguous:
                 if _order_resting(creds, native=symbol, is_buy=is_buy, qty=qty, price=limit_px):
                     return "accepted", None
@@ -1120,6 +1147,71 @@ def _submit_limit_resilient(
             if reject_tries > REJECT_MAX_RETRIES:
                 return "rejected", None
             continue
+
+
+def _min_order_qty(market: Mapping[str, Any]) -> Decimal:
+    raw = market.get("minOrderQty") or market.get("qtyStepSize") or "0"
+    try:
+        return Decimal(str(raw))
+    except Exception:
+        return Decimal("0")
+
+
+def _ladder_sizes_ok(total: Decimal, count: int, step: Decimal, min_qty: Decimal,
+                     distribution: str) -> bool:
+    try:
+        sizes, _ = allocate_ladder_sizes(total, count, step, distribution)
+    except ValueError:
+        return False
+    return bool(sizes) and all(s >= min_qty for s in sizes)
+
+
+def _min_volume_for_count(count: int, step: Decimal, min_qty: Decimal,
+                          distribution: str) -> Optional[Decimal]:
+    lo = max(min_qty * count, step * count)
+    hi = lo
+    for _ in range(24):
+        if _ladder_sizes_ok(hi, count, step, min_qty, distribution):
+            break
+        hi *= 2
+    else:
+        return None
+    if not _ladder_sizes_ok(hi, count, step, min_qty, distribution):
+        return None
+    while hi - lo > step:
+        mid = ((lo + hi) / 2).quantize(step)
+        if mid <= lo:
+            break
+        if _ladder_sizes_ok(mid, count, step, min_qty, distribution):
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def _max_count_for_volume(total: Decimal, step: Decimal, min_qty: Decimal,
+                          distribution: str, cap: int) -> int:
+    best = 0
+    for n in range(1, cap + 1):
+        if _ladder_sizes_ok(total, n, step, min_qty, distribution):
+            best = n
+        elif best:
+            break
+    return best
+
+
+def _resting_counts(creds: Mapping[str, str], native: str) -> Tuple[int, int]:
+    rows = _open_order_rows(creds)
+    total = 0
+    market = 0
+    for row in rows:
+        cls, _ = _order_classification(row)
+        if cls in {"take_profit", "stop_loss"}:
+            continue
+        total += 1
+        if _order_symbol(row) == native:
+            market += 1
+    return market, total
 
 
 def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
@@ -1147,9 +1239,55 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
     try:
         tick = Decimal(str(market.get("tickSize") or "0.001"))
         step = Decimal(str(market.get("qtyStepSize") or "0.001"))
+        min_qty = _min_order_qty(market)
         distribution = str(request.get("distribution") or "uniform")
         prices = build_ladder_prices_linear(start, end, count, tick)
-        sizes, _allocated = allocate_ladder_sizes(total, count, step, distribution)
+        try:
+            sizes, _allocated = allocate_ladder_sizes(total, count, step, distribution)
+        except ValueError as exc:
+            return make_failure(
+                operation="ladder", exchange=name, account=creds["account"],
+                code="LADDER_MIN_SIZE",
+                message=f"Cannot allocate {count} children from {total} with increment {step} ({exc}).",
+            )
+        undersized = [s for s in sizes if s < min_qty]
+        if undersized:
+            need = _min_volume_for_count(count, step, min_qty, distribution)
+            max_n = _max_count_for_volume(total, step, min_qty, distribution, count)
+            return make_failure(
+                operation="ladder", exchange=name, account=creds["account"],
+                code="LADDER_MIN_SIZE",
+                message=(
+                    f"Every child must be ≥ {min_qty} (minOrderQty); step {step}. "
+                    f"Smallest planned child is {min(undersized)}. "
+                    f"Minimum volume for {count} {distribution} orders: {need}. "
+                    f"Maximum orders for volume {total}: {max_n}."
+                ),
+                data={"min_order_qty": str(min_qty), "qty_step": str(step),
+                      "min_volume": str(need or ""), "max_order_count": max_n},
+            )
+        native = str(market["symbol"])
+        market_resting, account_resting = _resting_counts(creds, native)
+        market_room = max(0, STANDARD_RESTING_PER_MARKET - market_resting)
+        account_room = max(0, STANDARD_RESTING_ACCOUNT - account_resting)
+        room = min(market_room, account_room)
+        if count > room:
+            return make_failure(
+                operation="ladder", exchange=name, account=creds["account"],
+                code="OPEN_ORDER_COUNT_EXCEEDED_ERROR",
+                message=(
+                    f"Standard accounts may rest {STANDARD_RESTING_PER_MARKET} orders per market "
+                    f"and {STANDARD_RESTING_ACCOUNT} across all markets. "
+                    f"This market already has {market_resting} resting "
+                    f"({account_resting} account-wide). Requested {count} would exceed the cap. "
+                    f"Maximum additional orders now: {room}."
+                ),
+                data={"per_market_cap": STANDARD_RESTING_PER_MARKET,
+                      "account_cap": STANDARD_RESTING_ACCOUNT,
+                      "market_resting": market_resting,
+                      "account_resting": account_resting,
+                      "room": room},
+            )
         account_id = _perp_account_id(creds)
         native = str(market["symbol"])
         is_buy = side == "buy"

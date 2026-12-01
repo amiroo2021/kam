@@ -216,14 +216,13 @@ def test_cancel_payload_types_match_sdk(monkeypatch) -> None:
     assert "nonce" in p and "deadline" in p
 
 
-def test_live_balance_exposes_real_balance_not_deprecated() -> None:
+def test_live_balance_maps_free_collateral() -> None:
     resp = reya.execute({"operation": "balance", "account": "metamask"})
     assert resp.success
     data = resp.data or {}
     assert data.get("real_balance")
-    assert data.get("margin_fields") == "unpublished"
-    assert resp.balance.value == resp.portfolio_summary.account_value
-    assert resp.portfolio_summary.withdrawable == ""
-    assert resp.portfolio_summary.margin_used == ""
+    assert data.get("free_collateral")
+    assert resp.portfolio_summary.withdrawable
+    assert resp.portfolio_summary.margin_used
     assert resp.portfolio_summary.total_position_value == ""
 
