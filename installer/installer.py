@@ -209,34 +209,51 @@ def cmd_install(args: argparse.Namespace) -> int:
         if legacy_dir.is_dir():
             print(f"DRY: would migrate legacy {legacy_dir} → retired")
 
-    # Dependencies (SDK + requirements) — required so exchange agents that
-    # import third-party SDKs (edgex, hyperliquid, pacifica, rise, …) can
-    # load on a fresh Hermes venv. Without this, TradeDesk silently skips
-    # agents that fail import and /trade shows a partial exchange list.
+    # Effective runtime detection. The tree that is written and the
+    # interpreter that receives the dependencies are BOTH decided from the
+    # running system, not assumed:
+    #   * Giant  — the install tree shadows the PYTHONPATH runtime dir, so a
+    #     deploy into the runtime dir leaves the gateway on stale agents.
+    #   * Contabo — dependencies installed into the tools interpreter leave
+    #     every SDK-backed agent failing to import.
+    from environment import AmbiguousEnvironment, require_effective_environment
+
+    try:
+        effective = require_effective_environment(hermes_root=hermes_root)
+    except AmbiguousEnvironment as exc:
+        print("ERROR: the effective runtime could not be determined:", file=sys.stderr)
+        for reason in exc.reasons:
+            print(f"  - {reason}", file=sys.stderr)
+        print(
+            "Refusing to deploy to an assumed location. Pass --hermes-root "
+            "explicitly, or stop the conflicting gateway instance.",
+            file=sys.stderr,
+        )
+        if not dry_run:
+            return 1
+        effective = None
+
     deps_record: dict = {"action": "skipped", "reason": "skip-deps" if args.skip_deps else None}
-    if not args.skip_deps:
+    if not args.skip_deps and effective is not None:
         try:
             from install_trade import install_dependencies as _install_dependencies
-            from adapter_wiring import _python_exe as _py_exe
         except Exception:
-            # Fallback local import of python exe helper
             from install_trade import install_dependencies as _install_dependencies
 
-            def _py_exe(root: Path) -> Path:
-                v = root / "venv" / "bin" / "python"
-                return v if v.is_file() else Path(sys.executable)
-
         try:
-            python_exe = _py_exe(hermes_root)
-            print(f"dependencies: python={python_exe}")
+            # The interpreter the GATEWAY runs — not the tools python.
+            python_exe = effective.interpreter
+            print(f"dependencies: python={python_exe} (gateway environment)")
+            if effective.venv:
+                print(f"dependencies: virtualenv={effective.venv}")
             deps_record = _install_dependencies(python_exe, dry_run)
             print(f"dependencies: {deps_record.get('action')}")
         except Exception as exc:
             print(f"ERROR: dependency install failed: {exc}", file=sys.stderr)
             print(
                 "Hint: if the Hermes venv has no pip, run:\n"
-                f"  {hermes_root}/venv/bin/python -m ensurepip --upgrade\n"
-                f"  {hermes_root}/venv/bin/python -m pip install --upgrade pip\n"
+                f"  {effective.interpreter} -m ensurepip --upgrade\n"
+                f"  {effective.interpreter} -m pip install --upgrade pip\n"
                 "Then re-run install. To install agent files/wiring without SDKs:\n"
                 "  ./install.sh --trade --hermes-root "
                 f"{hermes_root} --skip-deps",
@@ -245,6 +262,45 @@ def cmd_install(args: argparse.Namespace) -> int:
             if not dry_run:
                 return 1
             deps_record = {"action": "error", "error": str(exc)}
+
+    # Runtime synchronisation. The existing installer copies the payload into
+    # the tree named by --hermes-root, which is NOT necessarily the tree the
+    # gateway imports. Synchronise every tree the live surfaces actually
+    # import, so the running gateway cannot keep stale agents (Giant).
+    runtime_record: dict = {"action": "skipped"}
+    if effective is not None:
+        try:
+            from runtime_sync import sync_plugin_tree as _sync_plugin_tree
+
+            repo_root = Path(__file__).resolve().parent.parent
+            targets = []
+            if effective.plugin_root is not None:
+                targets.append(effective.plugin_root.parent.parent)
+            for web_root in effective.web_plugin_roots.values():
+                if web_root is not None:
+                    tree = web_root.parent.parent
+                    if tree not in targets:
+                        targets.append(tree)
+            sync_reports = []
+            for tree in targets:
+                rep = _sync_plugin_tree(repo_root, tree, dry_run=dry_run)
+                sync_reports.append(rep)
+                verb = "would sync" if dry_run else "synced"
+                print(
+                    f"runtime sync: {verb} {tree} "
+                    f"(copied={len(rep.get('copied') or [])}, "
+                    f"removed={len(rep.get('removed') or [])}, "
+                    f"preserved={len(rep.get('preserved') or [])})"
+                )
+                for err in rep.get("errors") or []:
+                    print(f"  ERROR: {err}", file=sys.stderr)
+            runtime_record = {"action": "synced", "targets": [str(t) for t in targets],
+                              "reports": sync_reports}
+        except Exception as exc:  # noqa: BLE001
+            print(f"ERROR: runtime synchronisation failed: {exc}", file=sys.stderr)
+            if not dry_run:
+                return 1
+            runtime_record = {"action": "error", "error": str(exc)}
 
     # Shared core (idempotent).
     shared_record = _install_shared(
@@ -301,6 +357,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     for cap, res in zip(caps, results):
         set_capability(manifest, cap, res)
     manifest["shared"] = shared_record
+    manifest["runtime"] = runtime_record
     manifest["adapter_wiring"] = {
         "capabilities": caps,
         "patches": wiring.get("patches") or [],
@@ -406,6 +463,23 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(f"    {msg}")
     if not menu_ok:
         failed.append("command_menu")
+
+    # Layer D: the RUNTIME the gateway actually imports. The layers above
+    # answer "is the payload present and wired?"; this layer answers "is the
+    # tree the gateway imports current, do the agents import, does the
+    # /trade keyboard offer every exchange, and is the running gateway still
+    # holding the previous modules?" (Giant + Contabo production failures).
+    print("==> verify runtime layer")
+    from verify_runtime import run as run_verify_runtime
+
+    repo_root = Path(__file__).resolve().parent.parent
+    try:
+        runtime_ok = run_verify_runtime(repo_root=repo_root, hermes_root=hermes_root)
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [FAIL] runtime verification error: {type(exc).__name__}: {exc}")
+        runtime_ok = False
+    if not runtime_ok:
+        failed.append("runtime")
 
     if failed:
         print(f"VERIFY FAILED: {', '.join(failed)}")

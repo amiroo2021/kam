@@ -36,6 +36,16 @@ sudo ./verify.sh --trade --hermes-root /usr/local/lib/hermes-agent
 
 For a reproducible clean-server migration, see `docs/NEW_SERVER_INSTALL.md`.
 
+**Deployment reference:** [`installer/docs/deployment-reference.md`](installer/docs/deployment-reference.md)
+documents how the installer decides *which* tree to write to and *which*
+Python environment to install dependencies into — including the two
+production failures this prevents (an install tree that shadows the
+`PYTHONPATH` runtime directory, and dependencies installed into the wrong
+interpreter), the supported installation layouts, the dependency
+installation and import-verification procedure, the gateway restart
+requirements, and a troubleshooting checklist for a missing exchange agent.
+Read it before deploying to a new host.
+
 For the Bulk exchange's transaction-signing rules (which signing layout each
 network expects, and why), see `docs/bulk_signing_layouts.md`.
 
@@ -97,6 +107,22 @@ Offline and read-only for exchange APIs. Never places or cancels an order. webtr
 ```
 
 Prints PASS or FAIL with the exact failed checks, and exits non-zero on failure. Missing `WEB_PASSWORD` is a hard FAIL with guidance to set it in `$HERMES_HOME/.env`.
+
+The **runtime layer** additionally verifies the deployment itself, not just
+the payload's presence:
+
+- the tree the **running gateway actually imports** (the install tree can
+  shadow the `PYTHONPATH` runtime directory — see the
+  [deployment reference](installer/docs/deployment-reference.md));
+- the **effective Python environment** the gateway runs;
+- that **every exchange agent imports** with that interpreter;
+- that the **rendered `/trade` keyboard** offers every exchange;
+- that **`/trade` and `/tradespot`** are separately registered;
+- that the **running gateway is not holding stale modules** (it must have
+  started after the payload was written).
+
+Verification is read-only: it detects, imports and renders, but never
+installs, writes or restarts.
 
 ---
 
@@ -220,7 +246,21 @@ The installer stops on purpose. Re-run with `--hermes-root` naming the one you w
 That is the `hermes_cli/commands.py` seam. Check for `CommandDef("trade"` in that file and re-run the installer.
 
 **An exchange is missing from the wizard**
-Confirm `plugins/trade/agents/x_<exchange>_agent.py` exists in the installed tree, then check the gateway log for `Failed to load agent` — usually a missing Python dependency.
+Work through the
+[troubleshooting checklist](installer/docs/deployment-reference.md#troubleshooting-a-missing-exchange-agent).
+The two usual causes are a **shadowed tree** (the payload is in the tree the
+gateway does not import) and a **wrong interpreter** (the dependency is
+installed for a different Python than the gateway runs).  A quick check:
+
+```bash
+# which tree does the GATEWAY import?
+python - <<'PY'
+import sys; sys.path.insert(0, "/usr/local/lib/hermes-agent")
+import importlib.util as u; print(u.find_spec("plugins.trade.wizard").origin)
+PY
+# does the agent import with the GATEWAY's interpreter?
+<gateway-interpreter> -c "import plugins.trade.agents.x_<exchange>_agent"
+```
 
 **An exchange appears but has no accounts**
 Credentials are missing or incomplete. Every variable in a block is required. Check `.env.example` for the exact names.
