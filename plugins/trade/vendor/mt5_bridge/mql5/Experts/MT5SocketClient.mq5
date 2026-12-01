@@ -643,12 +643,13 @@ string HandleGetSymbolInfo(string requestId, string params)
     StringReplace(base, "\"", "");
 
     string data = StringFormat(
-        "{\"symbol\":\"%s\",\"contract_size\":%.8f,\"volume_min\":%.8f,\"volume_max\":%.8f,\"volume_step\":%.8f,\"digits\":%d,\"point\":%.10f,\"tick_size\":%.10f,\"stops_level\":%d,\"freeze_level\":%d,\"currency_base\":\"%s\"}",
+        "{\"symbol\":\"%s\",\"contract_size\":%.8f,\"volume_min\":%.8f,\"volume_max\":%.8f,\"volume_step\":%.8f,\"volume_limit\":%.8f,\"digits\":%d,\"point\":%.10f,\"tick_size\":%.10f,\"stops_level\":%d,\"freeze_level\":%d,\"currency_base\":\"%s\"}",
         jsonSymbol,
         SymbolInfoDouble(symbol, SYMBOL_TRADE_CONTRACT_SIZE),
         SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN),
         SymbolInfoDouble(symbol, SYMBOL_VOLUME_MAX),
         SymbolInfoDouble(symbol, SYMBOL_VOLUME_STEP),
+        SymbolInfoDouble(symbol, SYMBOL_VOLUME_LIMIT),
         (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS),
         SymbolInfoDouble(symbol, SYMBOL_POINT),
         SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE),

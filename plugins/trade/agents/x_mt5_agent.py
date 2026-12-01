@@ -348,7 +348,7 @@ def _info_dec(info: Dict[str, Any], key: str) -> Optional[Decimal]:
     return value
 
 
-def _token_qty_to_lots(token_qty: Decimal, info: Dict[str, Any]) -> Decimal:
+def _token_qty_to_lots(token_qty: Decimal, info: Dict[str, Any], *, enforce_max: bool = True) -> Decimal:
     contract = _info_dec(info, "contract_size")
     if contract is None or contract <= 0:
         raise _OrderError(
@@ -379,13 +379,68 @@ def _token_qty_to_lots(token_qty: Decimal, info: Dict[str, Any]) -> Decimal:
             f"({_compact_decimal(vmin)} lots).",
             "INVALID_VOLUME",
         )
-    if vmax is not None and vmax > 0 and lots > vmax:
+    if enforce_max and vmax is not None and vmax > 0 and lots > vmax:
         raise _OrderError(
             f"Volume exceeds broker maximum {_compact_decimal(vmax * contract)} "
             f"({_compact_decimal(vmax)} lots).",
             "INVALID_VOLUME",
         )
     return lots
+
+
+def _exposure_is_buy(side_or_type: Any) -> bool:
+    text = str(side_or_type or "").strip().lower()
+    return "buy" in text or text == "long"
+
+
+def _exposure_is_sell(side_or_type: Any) -> bool:
+    text = str(side_or_type or "").strip().lower()
+    return "sell" in text or text == "short"
+
+
+def _row_symbol(row: Any) -> str:
+    if hasattr(row, "symbol"):
+        return str(getattr(row, "symbol", "") or "")
+    if isinstance(row, dict):
+        return str(row.get("symbol") or "")
+    return ""
+
+
+def _row_volume_lots(row: Any) -> Decimal:
+    if hasattr(row, "volume"):
+        raw = getattr(row, "volume", 0)
+    elif isinstance(row, dict):
+        raw = row.get("volume") or row.get("size") or 0
+    else:
+        raw = 0
+    try:
+        return abs(Decimal(str(raw)))
+    except Exception:
+        return Decimal("0")
+
+
+def _row_type(row: Any) -> str:
+    if hasattr(row, "order_type"):
+        return str(getattr(row, "order_type", "") or getattr(row, "type", "") or "")
+    if isinstance(row, dict):
+        return str(row.get("order_type") or row.get("type") or row.get("side") or "")
+    return ""
+
+
+def _same_direction_lots(positions: Any, orders: Any, symbol: str, side: str) -> Decimal:
+    want_buy = side == "buy"
+    total = Decimal("0")
+    native = str(symbol or "")
+    for row in list(positions or []) + list(orders or []):
+        if _row_symbol(row) != native:
+            continue
+        is_buy = _exposure_is_buy(_row_type(row))
+        is_sell = _exposure_is_sell(_row_type(row))
+        if want_buy and is_buy:
+            total += _row_volume_lots(row)
+        elif (not want_buy) and is_sell:
+            total += _row_volume_lots(row)
+    return total
 
 
 def _validate_limit_price(
@@ -1120,6 +1175,7 @@ async def _quote_candidate(bridge: Any, symbol: str) -> Dict[str, Any]:
             step = _info_dec(info, "volume_step")
             vmin = _info_dec(info, "volume_min")
             vmax = _info_dec(info, "volume_max")
+            vlimit = _info_dec(info, "volume_limit")
             tick = _info_dec(info, "tick_size") or _info_dec(info, "point")
             if contract is not None:
                 row["contract_size"] = _compact_decimal(contract)
@@ -1129,6 +1185,8 @@ async def _quote_candidate(bridge: Any, symbol: str) -> Dict[str, Any]:
                 row["volume_min"] = _compact_decimal(vmin)
             if vmax is not None:
                 row["volume_max"] = _compact_decimal(vmax)
+            if "volume_limit" in info:
+                row["volume_limit"] = _compact_decimal(vlimit) if vlimit is not None else "0"
             if tick is not None:
                 row["tick_size"] = _compact_decimal(tick)
             base = str(info.get("currency_base") or "").strip()
@@ -1224,6 +1282,7 @@ def _execute_resolve_instrument(creds: Dict[str, Any], request: Dict[str, Any]) 
         "contract_size": str(contract) if contract is not None else None,
         "volume_min": str(vmin) if vmin is not None else None,
         "volume_max": str(_info_dec(info, "volume_max")) if info and _info_dec(info, "volume_max") is not None else None,
+        "volume_limit": str(_info_dec(info, "volume_limit")) if info and "volume_limit" in info else None,
         "volume_step": str(step) if step is not None else None,
         "digits": (info or {}).get("digits"),
         "tick_size": str(tick) if tick is not None else None,
@@ -1508,9 +1567,13 @@ def _execute_ladder(creds: Dict[str, Any], request: Dict[str, Any]) -> Canonical
         tick = await bridge.get_tick(match)
         bid = _tick_price(tick, "bid")
         ask = _tick_price(tick, "ask")
-        lots = _token_qty_to_lots(token_qty, info)
+        lots = _token_qty_to_lots(token_qty, info, enforce_max=False)
         step = _info_dec(info, "volume_step") or Decimal("0")
         tick_size = _info_dec(info, "tick_size") or _info_dec(info, "point") or Decimal("0")
+        vmin = _info_dec(info, "volume_min")
+        vmax = _info_dec(info, "volume_max")
+        vlimit = _info_dec(info, "volume_limit") if "volume_limit" in info else None
+        contract = _info_dec(info, "contract_size") or Decimal("1")
         try:
             children, submitted_lots, vwap = build_ladder_children(
                 side=side,
@@ -1524,6 +1587,38 @@ def _execute_ladder(creds: Dict[str, Any], request: Dict[str, Any]) -> Canonical
             )
         except ValueError as exc:
             raise _OrderError(str(exc).replace("_", " ").title(), str(exc) or "INVALID_LADDER_REQUEST") from exc
+        for index, child in enumerate(children, start=1):
+            child_lots = Decimal(str(child["size"]))
+            if vmin is not None and vmin > 0 and child_lots < vmin:
+                raise _OrderError(
+                    f"Ladder child {index} volume {_compact_decimal(child_lots)} lots "
+                    f"({_compact_decimal(child_lots * contract)} tokens) is below broker "
+                    f"minimum {_compact_decimal(vmin)} lots.",
+                    "INVALID_VOLUME",
+                )
+            if vmax is not None and vmax > 0 and child_lots > vmax:
+                raise _OrderError(
+                    f"Ladder child {index} volume {_compact_decimal(child_lots)} lots "
+                    f"({_compact_decimal(child_lots * contract)} tokens) exceeds broker "
+                    f"maximum {_compact_decimal(vmax)} lots per order "
+                    f"({_compact_decimal(vmax * contract)} tokens).",
+                    "INVALID_VOLUME",
+                )
+        if vlimit is not None and vlimit > 0:
+            positions = await bridge.get_positions()
+            try:
+                pending = await bridge.get_orders()
+            except Exception:
+                pending = []
+            existing = _same_direction_lots(positions, pending, match, side)
+            proposed = sum((Decimal(str(c["size"])) for c in children), Decimal("0"))
+            if existing + proposed > vlimit:
+                raise _OrderError(
+                    f"Projected directional volume {_compact_decimal(existing + proposed)} lots "
+                    f"(existing {_compact_decimal(existing)} + ladder {_compact_decimal(proposed)}) "
+                    f"exceeds broker cumulative limit {_compact_decimal(vlimit)} lots.",
+                    "VOLUME_LIMIT_EXCEEDED",
+                )
         ok = []
         failed = []
         for child in children:

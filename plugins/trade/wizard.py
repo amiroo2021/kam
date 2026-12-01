@@ -1278,6 +1278,7 @@ class TradeWizard:
                             "contract_size",
                             "volume_min",
                             "volume_max",
+                            "volume_limit",
                             "volume_step",
                             "currency_base",
                             "tick_size",
@@ -1951,6 +1952,118 @@ class TradeWizard:
         base = str(info.get("base") or info.get("currency_base") or "").strip()
         return base.upper() if base else ""
 
+    @staticmethod
+    def _mt5_fmt_qty(lots: Any, contract: Any, token: str) -> str:
+        try:
+            lot_d = Decimal(str(lots))
+        except Exception:
+            return str(lots)
+        lot_txt = format(lot_d.normalize(), "f")
+        if "." in lot_txt:
+            lot_txt = lot_txt.rstrip("0").rstrip(".") or "0"
+        try:
+            tok = lot_d * Decimal(str(contract))
+            tok_txt = format(tok.normalize(), "f")
+            if "." in tok_txt:
+                tok_txt = tok_txt.rstrip("0").rstrip(".") or "0"
+        except Exception:
+            return f"{lot_txt} lots"
+        label = str(token or "").strip()
+        return f"{lot_txt} lots ({tok_txt} {label})".rstrip()
+
+    def _mt5_existing_directional_lots(self, state: WizardState, native: str, side: str) -> Optional[Decimal]:
+        exchange = str(state.exchange or "").strip()
+        account = str(state.account or "").strip()
+        if not exchange or not account or not native:
+            return None
+        try:
+            response = self._desk.execute(
+                {"operation": "positions_orders", "exchange": exchange, "account": account}
+            )
+        except Exception:
+            return None
+        if not getattr(response, "success", False):
+            return None
+        total = Decimal("0")
+        want_buy = side == "buy"
+        for pos in response.positions or []:
+            if str(getattr(pos, "symbol", "") or "") != native:
+                continue
+            ps = str(getattr(pos, "side", "") or "").lower()
+            if want_buy and ps in {"long", "buy"} or ((not want_buy) and ps in {"short", "sell"}):
+                try:
+                    total += Decimal(str(getattr(pos, "size", "0") or "0"))
+                except Exception:
+                    pass
+        for group in response.order_groups or []:
+            if str(getattr(group, "symbol", "") or "") != native:
+                continue
+            gs = str(getattr(group, "side", "") or "").lower()
+            if want_buy and gs == "buy" or ((not want_buy) and gs == "sell"):
+                try:
+                    total += Decimal(str(getattr(group, "total_size", "0") or "0"))
+                except Exception:
+                    pass
+        return total
+
+    def _mt5_ladder_volume_lines(self, state: WizardState, total_volume: Any, order_count: Any, side: str) -> List[str]:
+        info = state.resolved_instrument or {}
+        contract = info.get("contract_size") or state.ladder.get("contract_size")
+        token = self._mt5_token_code(state)
+        lines: List[str] = []
+        vmax = info.get("volume_max")
+        if vmax not in (None, ""):
+            lines.append(f"Max per order: {self._mt5_fmt_qty(vmax, contract or 1, token)}")
+        else:
+            lines.append("Max per order: unavailable")
+        try:
+            from plugins.trade.ladder_math import build_ladder_children
+            lots_total = Decimal(str(total_volume)) / Decimal(str(contract))
+            step = Decimal(str(info.get("volume_step") or "0.01"))
+            tick = Decimal(str(info.get("tick_size") or info.get("price_increment") or "0.01"))
+            start = Decimal(str(state.ladder.get("start_price") or "0"))
+            end = Decimal(str(state.ladder.get("end_price") or "0"))
+            count = int(str(order_count or "0"))
+            dist = str(state.ladder.get("distribution") or "half_gaussian")
+            children, _, _ = build_ladder_children(
+                side=side, distribution=dist, order_count=count,
+                total_volume=lots_total, start_price=start, end_price=end,
+                size_increment=step, price_increment=tick,
+            )
+            largest = max((Decimal(str(c["size"])) for c in children), default=Decimal("0"))
+            lines.append(f"Largest order: {self._mt5_fmt_qty(largest, contract or 1, token)}")
+        except Exception:
+            pass
+        if "volume_limit" not in info:
+            lines.append("Cumulative directional limit: unavailable")
+        else:
+            raw_limit = info.get("volume_limit")
+            try:
+                vlimit = Decimal(str(raw_limit))
+            except Exception:
+                vlimit = None
+            if vlimit is None:
+                lines.append("Cumulative directional limit: unavailable")
+            elif vlimit == 0:
+                lines.append("Cumulative directional limit: 0 (no cumulative cap)")
+            else:
+                lines.append(f"Cumulative directional limit: {self._mt5_fmt_qty(vlimit, contract or 1, token)}")
+                native = str(state.order.get("symbol") or state.symbol or "").strip()
+                existing = self._mt5_existing_directional_lots(state, native, side)
+                if existing is None:
+                    lines.append("Existing directional volume: unavailable")
+                else:
+                    lines.append(f"Existing directional volume: {self._mt5_fmt_qty(existing, contract or 1, token)}")
+                    try:
+                        proposed = Decimal(str(total_volume)) / Decimal(str(contract))
+                        projected = existing + proposed
+                        remain = vlimit - projected
+                        lines.append(f"Projected after ladder: {self._mt5_fmt_qty(projected, contract or 1, token)}")
+                        lines.append(f"Remaining capacity: {self._mt5_fmt_qty(remain, contract or 1, token)}")
+                    except Exception:
+                        pass
+        return lines
+
     def _refresh_mt5_quote(self, state: WizardState) -> None:
         symbol = str(state.order.get("symbol") or state.symbol or "").strip()
         exchange = str(state.exchange or "").strip()
@@ -2497,6 +2610,7 @@ class TradeWizard:
                     lines.append(f"Total lots: {lot_txt}")
                 except Exception:
                     pass
+            lines.extend(self._mt5_ladder_volume_lines(state, total_volume, requested_count, side))
             lines.extend(self._mt5_live_quote_lines(state))
             lines.extend(
                 [

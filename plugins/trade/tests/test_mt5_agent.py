@@ -764,6 +764,8 @@ class _Mt5OrderDesk:
                     "contract_size": "1",
                     "volume_step": "0.01",
                     "volume_min": "0.01",
+                    "volume_max": "100",
+                    "volume_limit": "0",
                     "currency_base": "BTC",
                     "bid": "69850",
                     "ask": "69860",
@@ -925,6 +927,8 @@ def test_wizard_mt5_ladder_confirm_shows_lots():
     assert "Type: LIMIT" in confirm.text
     assert "BTCUSD.c" in confirm.text
     assert "Total lots:" in confirm.text
+    assert "Max per order:" in confirm.text
+    assert "Cumulative directional limit: 0 (no cumulative cap)" in confirm.text
     assert not any(req.get("operation") == "ladder" for req in desk.requests)
     result = wizard.handle_callback(key, "confirm")
     ladders = [req for req in desk.requests if req.get("operation") == "ladder"]
@@ -1486,6 +1490,164 @@ def test_cancel_back_uses_cache_and_errors_are_not_zero_orders():
     assert "ACCOUNT_IDENTITY_MISMATCH" in err.text
     assert "No open orders." not in err.text
     assert "Open orders: 0" not in err.text
+
+
+def _btc_ladder_bridge(fake_bridge, **info):
+    fake_bridge.symbols = ["BTCUSD.c"]
+    fake_bridge.tick = SimpleNamespace(bid=69850, ask=69860, last=69855)
+    fake_bridge.symbol_info.update(
+        {
+            "contract_size": 1,
+            "volume_min": 0.01,
+            "volume_step": 0.01,
+            "volume_max": 100,
+            "tick_size": 1,
+            "point": 1,
+            "digits": 0,
+            "currency_base": "BTC",
+        }
+    )
+    fake_bridge.symbol_info.update(info)
+    fake_bridge.positions = []
+    fake_bridge.orders = []
+
+
+def test_ladder_total_110_accepted_when_children_under_max(fake_bridge, monkeypatch):
+    _btc_ladder_bridge(fake_bridge)
+    _bind_account(fake_bridge, monkeypatch)
+    resp = mt5.execute(
+        {
+            "operation": "ladder",
+            "account": "lite7486706",
+            "symbol": "BTCUSD.c",
+            "side": "sell",
+            "distribution": "uniform",
+            "order_count": "2",
+            "total_volume": "110",
+            "start_price": "70000",
+            "end_price": "72000",
+        }
+    )
+    assert resp.success, getattr(resp.error, "message", None)
+    assert fake_bridge.pending_calls
+    assert all(vol <= 100 for _s, _t, _p, vol, _b in fake_bridge.pending_calls)
+
+
+def test_ladder_rejects_child_over_volume_max(fake_bridge, monkeypatch):
+    _btc_ladder_bridge(fake_bridge)
+    _bind_account(fake_bridge, monkeypatch)
+    resp = mt5.execute(
+        {
+            "operation": "ladder",
+            "account": "lite7486706",
+            "symbol": "BTCUSD.c",
+            "side": "sell",
+            "distribution": "uniform",
+            "order_count": "1",
+            "total_volume": "110",
+            "start_price": "70000",
+            "end_price": "72000",
+        }
+    )
+    assert not resp.success
+    assert resp.error.code == "INVALID_VOLUME"
+    assert "child 1" in (resp.error.message or "").lower()
+    assert fake_bridge.pending_calls == []
+
+
+def test_ladder_rejects_cumulative_limit(fake_bridge, monkeypatch):
+    _btc_ladder_bridge(fake_bridge, volume_limit=20)
+    fake_bridge.positions = [
+        SimpleNamespace(ticket=1, symbol="BTCUSD.c", order_type="SELL", volume=12, open_price=71000, stop_loss=0, take_profit=0, profit=0)
+    ]
+    fake_bridge.orders = [
+        {"ticket": 2, "symbol": "BTCUSD.c", "type": "SELL_LIMIT", "volume": 5, "price": 73000}
+    ]
+    _bind_account(fake_bridge, monkeypatch)
+    resp = mt5.execute(
+        {
+            "operation": "ladder",
+            "account": "lite7486706",
+            "symbol": "BTCUSD.c",
+            "side": "sell",
+            "distribution": "uniform",
+            "order_count": "2",
+            "total_volume": "10",
+            "start_price": "70000",
+            "end_price": "72000",
+        }
+    )
+    assert not resp.success
+    assert resp.error.code == "VOLUME_LIMIT_EXCEEDED"
+    assert fake_bridge.pending_calls == []
+
+
+def test_ladder_volume_limit_zero_skips_cumulative(fake_bridge, monkeypatch):
+    _btc_ladder_bridge(fake_bridge, volume_limit=0)
+    _bind_account(fake_bridge, monkeypatch)
+    resp = mt5.execute(
+        {
+            "operation": "ladder",
+            "account": "lite7486706",
+            "symbol": "BTCUSD.c",
+            "side": "sell",
+            "distribution": "uniform",
+            "order_count": "2",
+            "total_volume": "110",
+            "start_price": "70000",
+            "end_price": "72000",
+        }
+    )
+    assert resp.success
+    assert len(fake_bridge.pending_calls) == 2
+
+
+def test_ladder_volume_limit_unavailable_skips_cumulative(fake_bridge, monkeypatch):
+    _btc_ladder_bridge(fake_bridge)
+    fake_bridge.symbol_info.pop("volume_limit", None)
+    _bind_account(fake_bridge, monkeypatch)
+    resp = mt5.execute(
+        {
+            "operation": "ladder",
+            "account": "lite7486706",
+            "symbol": "BTCUSD.c",
+            "side": "sell",
+            "distribution": "uniform",
+            "order_count": "2",
+            "total_volume": "110",
+            "start_price": "70000",
+            "end_price": "72000",
+        }
+    )
+    assert resp.success
+    assert fake_bridge.pending_calls
+
+
+def test_ladder_cumulative_ignores_opposite_side(fake_bridge, monkeypatch):
+    _btc_ladder_bridge(fake_bridge, volume_limit=20)
+    fake_bridge.positions = [
+        SimpleNamespace(ticket=1, symbol="BTCUSD.c", order_type="BUY", volume=50, open_price=69000, stop_loss=0, take_profit=0, profit=0)
+    ]
+    fake_bridge.orders = [
+        {"ticket": 2, "symbol": "BTCUSD.c", "type": "BUY_LIMIT", "volume": 50, "price": 68000}
+    ]
+    _bind_account(fake_bridge, monkeypatch)
+    resp = mt5.execute(
+        {
+            "operation": "ladder",
+            "account": "lite7486706",
+            "symbol": "BTCUSD.c",
+            "side": "sell",
+            "distribution": "uniform",
+            "order_count": "2",
+            "total_volume": "10",
+            "start_price": "70000",
+            "end_price": "72000",
+        }
+    )
+    assert resp.success, getattr(resp.error, "message", None)
+    assert fake_bridge.pending_calls
+
 
 
 
