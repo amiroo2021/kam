@@ -442,9 +442,65 @@ def verify_trade_keyboard(
     sees, so a missing exchange is visible here even when a standalone
     ``list_exchanges()`` call looks healthy.
     """
-    code = r'''
+    return _render_exchange_keyboard(
+        plugin_root,
+        python_exe,
+        command_module="wizard",
+        command_handler="handle_trade_command",
+        command_text="/trade",
+        callback_prefix="trade",
+        timeout=timeout,
+    )
+
+
+def verify_tradespot_keyboard(
+    plugin_root: Path,
+    python_exe: Path,
+    *,
+    timeout: int = 300,
+) -> Dict[str, Any]:
+    """Render the real ``/tradespot`` exchange-selection keyboard.
+
+    ``/tradespot`` is a SEPARATE registration from ``/trade`` and serves a
+    different set of venues (spot-only agents).  Verifying only ``/trade``
+    cannot detect a spot exchange missing from its own menu, and treating
+    the spot desk's agents as if they belonged to ``/trade`` reports a
+    false failure for every correctly-classified spot-only venue.
+    """
+    return _render_exchange_keyboard(
+        plugin_root,
+        python_exe,
+        command_module="tradespot_wizard",
+        command_handler="handle_tradespot_command",
+        command_text="/tradespot",
+        callback_prefix="tradespot",
+        timeout=timeout,
+    )
+
+
+def _render_exchange_keyboard(
+    plugin_root: Path,
+    python_exe: Path,
+    *,
+    command_module: str,
+    command_handler: str,
+    command_text: str,
+    callback_prefix: str,
+    timeout: int = 300,
+) -> Dict[str, Any]:
+    """Render one wizard's exchange-selection keyboard.
+
+    *command_module* is the module inside ``plugins.trade`` that owns the
+    command (``wizard`` for ``/trade``, ``tradespot_wizard`` for
+    ``/tradespot``).  The handler is driven with a stub adapter, exactly as
+    the user would, and the rendered button labels are returned.
+    """
+    code = (
+        r'''
 import asyncio, json, sys
-from plugins.trade import wizard as W
+from plugins.trade import __CMD_MODULE__ as W
+
+CB_PREFIX = "__CB_PREFIX__"
 
 class A:
     def __init__(self): self.sent = []
@@ -457,7 +513,7 @@ class A:
                 label = str(btn.get("text", "") or "")
                 suf = str(btn.get("callback_data", "") or "")
                 if not label or not suf: continue
-                cb = suf if (callback_prefix and suf.startswith(f"{callback_prefix}:")) else f"{callback_prefix}:{suf}"
+                cb = suf if (CB_PREFIX and suf.startswith(f"{CB_PREFIX}:")) else f"{CB_PREFIX}:{suf}"
                 br.append([label, cb])
             if br: rows.append(br)
         self.sent.append({"text": text, "rows": rows})
@@ -465,12 +521,12 @@ class A:
 
 class M:
     class _C: id = 0
-    def __init__(self): self.chat = self._C(); self.text = "/trade"; self.message_thread_id = None
+    def __init__(self): self.chat = self._C(); self.text = "__CMD_TEXT__"; self.message_thread_id = None
 
 async def main():
     ad = A(); msg = M()
     ck = W._chat_key_from_message(msg)
-    await W.handle_trade_command(ad, msg)
+    await W.__CMD_HANDLER__(ad, msg)
     payload = ad.sent[-1] if ad.sent else {"text": "", "rows": []}
     labels = [b[0] for row in payload["rows"] for b in row]
     cbs = [b[1] for row in payload["rows"] for b in row]
@@ -478,11 +534,21 @@ async def main():
 
 asyncio.run(main())
 '''
+    )
+    code = (
+        code.replace("__CMD_MODULE__", command_module)
+        .replace("__CMD_HANDLER__", command_handler)
+        .replace("__CMD_TEXT__", command_text)
+        .replace("__CB_PREFIX__", callback_prefix)
+    )
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
         [str(plugin_root.parent.parent)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
     )
-    report: Dict[str, Any] = {"plugin_root": str(plugin_root)}
+    report: Dict[str, Any] = {
+        "plugin_root": str(plugin_root),
+        "keyboard": command_text,
+    }
     try:
         proc = subprocess.run(
             [str(python_exe), "-c", code],
@@ -511,13 +577,87 @@ asyncio.run(main())
     return report
 
 
+def discover_desk_partitions(plugin_root: Path, python_exe: Path) -> Dict[str, Any]:
+    """Return the exchanges each desk actually registers.
+
+    ``TradeDesk`` (the ``/trade`` wizard) and ``SpotDesk`` (the
+    ``/tradespot`` wizard) discover agents by DIFFERENT filename
+    patterns and they legitimately overlap (``azverse``, ``hyperliquid``
+    and ``mexc`` serve both).  A file whose declared ``name`` does not
+    match its filename exchange is rejected by ``TradeDesk`` and picked
+    up by ``SpotDesk`` under the spot filename pattern, so the exchange
+    it serves is NOT the one its filename suggests.
+
+    The desk lists are therefore the only authoritative source for which
+    menu serves which venue.  ``filename`` maps every discovered agent
+    file to the exchange name implied by its filename, so a caller can
+    see exactly where the two naming schemes disagree.
+    """
+    code = r'''
+import json
+from plugins.trade.tradedesk import TradeDesk
+from plugins.trade.spotdesk import SpotDesk
+print("__RESULT__" + json.dumps({
+    "trade": sorted(TradeDesk().list_exchanges()),
+    "spot": sorted(SpotDesk().list_exchanges()),
+}))
+'''
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(plugin_root.parent.parent)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
+    report: Dict[str, Any] = {"plugin_root": str(plugin_root)}
+
+    # The filename mapping is a pure filesystem fact and is available even
+    # when the desk probe fails, so the caller can always see where the
+    # filename-derived exchange name disagrees with the served one.
+    filename_to_exchange: Dict[str, str] = {}
+    agents_dir = plugin_root / "agents"
+    if agents_dir.is_dir():
+        for path in sorted(agents_dir.glob("x_*_agent.py")):
+            stem = path.stem
+            if stem.startswith("x_") and stem.endswith("_agent"):
+                filename_to_exchange[path.stem] = stem[2:-len("_agent")]
+    report["filename_to_exchange"] = filename_to_exchange
+
+    try:
+        proc = subprocess.run(
+            [str(python_exe), "-c", code],
+            capture_output=True, text=True, timeout=300, env=env,
+            cwd=_neutral_cwd(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        report["error"] = str(exc)
+        report["ok"] = False
+        return report
+    if proc.returncode != 0:
+        report["error"] = ((proc.stdout or "") + (proc.stderr or "")).strip()[-1200:]
+        report["ok"] = False
+        return report
+    import json
+
+    payload: Dict[str, Any] = {}
+    for line in (proc.stdout or "").split("\n"):
+        if line.startswith("__RESULT__"):
+            payload = json.loads(line[len("__RESULT__"):])
+    report.update(payload)
+    trade = list(payload.get("trade") or [])
+    spot = list(payload.get("spot") or [])
+    report["trade"] = trade
+    report["spot"] = spot
+    report["ok"] = bool(trade or spot)
+    return report
+
+
 __all__ = [
     "PRESERVED_CONFIG_NAMES",
     "discover_agents",
+    "discover_desk_partitions",
     "install_dependencies_into",
     "sha256",
     "sync_plugin_tree",
     "verify_agent_imports",
     "verify_trade_and_tradespot_separation",
     "verify_trade_keyboard",
+    "verify_tradespot_keyboard",
 ]

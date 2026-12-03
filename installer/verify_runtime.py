@@ -120,6 +120,23 @@ def _check_tree(
     else:
         print(f"    [ok] {label}: all {len(expected)} exchange agents import")
 
+    # Which desk serves which venue is authoritative: the two wizards
+    # discover agents by DIFFERENT filename patterns and they overlap.
+    # An agent file whose declared name disagrees with its filename
+    # exchange (e.g. x_hyperliquid_spot_agent.py declares
+    # name="hyperliquid") is served by the SPOT desk, not the trade desk.
+    # Comparing the trade keyboard against EVERY discovered agent file
+    # reports a false failure for such a file, so each agent is checked
+    # against the keyboard that actually serves it.
+    partitions: Dict[str, Any] = RS.discover_desk_partitions(plugin_root, interpreter)
+    detail["partitions"] = partitions
+    trade_exchanges = set(partitions.get("trade") or [])
+    spot_exchanges = set(partitions.get("spot") or [])
+    if not partitions.get("ok"):
+        print(f"    [FAIL] {label}: desk partitions could not be resolved: {partitions.get('error')}")
+        failures.append(f"{label}:trade-keyboard")
+        partitions = {}
+
     keyboard: Dict[str, Any] = RS.verify_trade_keyboard(plugin_root, interpreter)
     detail["keyboard"] = keyboard
     kb_exchanges = list(keyboard.get("exchanges") or [])
@@ -127,13 +144,37 @@ def _check_tree(
         print(f"    [FAIL] {label}: /trade keyboard could not be rendered: {keyboard.get('error')}")
         failures.append(f"{label}:trade-keyboard")
     else:
-        missing = sorted(set(expected) - set(kb_exchanges))
+        # Every venue the TRADE desk serves must appear in /trade.
+        missing = sorted(trade_exchanges - set(kb_exchanges))
+        # Every venue the SPOT desk serves must NOT appear in /trade
+        # unless it is also a trade venue (azverse/hyperliquid/mexc
+        # legitimately serve both).
+        spot_only = sorted(spot_exchanges - trade_exchanges)
+        leaked = sorted(set(spot_only) & set(kb_exchanges))
         if missing:
             print(f"    [FAIL] {label}: exchanges missing from the /trade keyboard: {missing}")
+            failures.append(f"{label}:trade-keyboard")
+        elif leaked:
+            print(f"    [FAIL] {label}: spot-only exchanges present in the /trade keyboard: {leaked}")
             failures.append(f"{label}:trade-keyboard")
         else:
             print(f"    [ok] {label}: /trade keyboard offers all {len(kb_exchanges)} exchanges")
             print(f"        {' '.join(kb_exchanges)}")
+
+    spot_keyboard: Dict[str, Any] = RS.verify_tradespot_keyboard(plugin_root, interpreter)
+    detail["spot_keyboard"] = spot_keyboard
+    spot_kb = list(spot_keyboard.get("exchanges") or [])
+    if not spot_keyboard.get("ok"):
+        print(f"    [FAIL] {label}: /tradespot keyboard could not be rendered: {spot_keyboard.get('error')}")
+        failures.append(f"{label}:tradespot-keyboard")
+    else:
+        missing_spot = sorted(spot_exchanges - set(spot_kb))
+        if missing_spot:
+            print(f"    [FAIL] {label}: exchanges missing from the /tradespot keyboard: {missing_spot}")
+            failures.append(f"{label}:tradespot-keyboard")
+        else:
+            print(f"    [ok] {label}: /tradespot keyboard offers all {len(spot_kb)} exchanges")
+            print(f"        {' '.join(spot_kb)}")
 
     separation: Dict[str, Any] = RS.verify_trade_and_tradespot_separation(plugin_root, interpreter)
     detail["separation"] = separation
