@@ -1967,6 +1967,271 @@ def capabilities() -> List[str]:
     ]
 
 
+class _LighterSignerHolder:
+    """Owns a dedicated event loop and the ``SignerClient`` bound to it.
+
+    The Lighter SDK's ``SignerClient.__init__`` creates an
+    ``aiohttp.ClientSession``. aiohttp requires a live event loop at
+    **construction** (``aiohttp/connector.py`` calls
+    ``asyncio.get_running_loop()``) and the session is bound to the loop
+    that created it.
+
+    A client is therefore only usable on the loop that built it:
+
+    * built in a synchronous caller with no running loop -> ``RuntimeError:
+      no running event loop`` at construction (the live failure);
+    * built on the caller's loop but used on the bridge thread's loop ->
+      ``Event loop is closed`` and the batch never reaches the exchange.
+
+    This holder removes both hazards. It runs a dedicated event loop in
+    its own worker thread; the client is built on THAT loop and every
+    batch of the ladder is submitted onto it, so:
+
+    * construction and use always happen on the same, live loop;
+    * every batch shares ONE client, so the SDK's per-API-key nonce
+      counter stays strictly consecutive across batch boundaries;
+    * the client is closed on that same loop, so no aiohttp session is
+      leaked.
+
+    The loop lives exactly as long as the holder, which spans one
+    ladder.
+    """
+
+    __slots__ = ("_credentials", "_client", "_loop", "_thread", "_closed")
+
+    def __init__(self, credentials: Dict[str, Any]) -> None:
+        self._credentials = credentials
+        self._client: Any = None
+        self._loop: Any = None
+        self._thread: Any = None
+        self._closed = False
+
+    # -- the owning loop ------------------------------------------------
+    def _ensure_loop(self) -> Any:
+        """Start (once) the worker thread that owns the client."""
+        if self._loop is not None:
+            return self._loop
+        ready = threading.Event()
+
+        def _runner() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            self._loop = loop
+            ready.set()
+            try:
+                loop.run_forever()
+            finally:
+                try:
+                    loop.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        self._thread = threading.Thread(
+            target=_runner, name="lighter-signer-loop", daemon=True
+        )
+        self._thread.start()
+        if not ready.wait(timeout=30.0):
+            raise RuntimeError("Lighter signer event loop did not start")
+        return self._loop
+
+    def run(self, coro_factory: Any, timeout: float = 300.0) -> Any:
+        """Run ``coro_factory()`` on the OWNING loop and return its result.
+
+        The coroutine object is created inside the owning loop's context
+        and awaited there, so nothing is ever created on one loop and
+        awaited on another.
+        """
+        loop = self._ensure_loop()
+        future = asyncio.run_coroutine_threadsafe(coro_factory(), loop)
+        return future.result(timeout=timeout)
+
+    # -- the client -----------------------------------------------------
+    @property
+    def loop(self) -> Any:
+        """The event loop the cached client was built on (None if unused)."""
+        return self._loop
+
+    @property
+    def client_or_none(self) -> Any:
+        """The cached client without building one (None if never built)."""
+        return self._client
+
+    @property
+    def client(self) -> Any:
+        """Return the client, building it on the OWNING loop.
+
+        MUST be called from inside a coroutine running on this holder's
+        loop - that is the only context in which the client may be
+        constructed, because construction requires a live loop and binds
+        the resulting aiohttp session to it.
+        """
+        if self._client is not None:
+            return self._client
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError as exc:
+            raise RuntimeError(
+                "Lighter SignerClient must be created on the event loop that "
+                "uses it (no running event loop in this thread)"
+            ) from exc
+        if self._loop is not None and running is not self._loop:
+            raise RuntimeError(
+                "Lighter SignerClient must be created on its owning event loop"
+            )
+        client = _build_signer_client(self._credentials)
+        self._client = client
+        return client
+
+    async def aclose(self) -> None:
+        """Close the cached client ON the owning loop."""
+        client = self._client
+        self._client = None
+        if client is None:
+            return
+        closer = getattr(client, "close", None)
+        if closer is None:
+            return
+        try:
+            result = closer()
+            if hasattr(result, "__await__"):
+                await result
+        except Exception:  # noqa: BLE001
+            pass
+
+    def close(self, timeout: float = 30.0) -> None:
+        """Close the client on its owning loop, then stop that loop.
+
+        Safe to call more than once and safe to call when no client was
+        ever built.
+        """
+        loop = self._loop
+        if loop is None:
+            self._client = None
+            return
+        try:
+            if not loop.is_closed():
+                asyncio.run_coroutine_threadsafe(
+                    self.aclose(), loop
+                ).result(timeout=timeout)
+        except Exception:  # noqa: BLE001
+            pass
+        self._client = None
+        self._closed = True
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except Exception:  # noqa: BLE001
+            pass
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        self._thread = None
+        self._loop = None
+
+    def close_on_owning_loop(self, timeout: float = 30.0) -> None:
+        """Backwards-compatible alias for :meth:`close`."""
+        self.close(timeout=timeout)
+
+
+async def _submit_ladder_batch_on_holder_loop(
+    *,
+    credentials: Dict[str, Any],
+    market: Dict[str, Any],
+    side: str,
+    children: List[Dict[str, Decimal]],
+    client_order_indices: List[int],
+    signer_holder: Any,
+    size_decimals: int = 0,
+    price_decimals: int = 0,
+    ws_session: Any = None,
+    cid: str = "",
+) -> Dict[str, Any]:
+    """Submit ONE ladder batch ON the holder's owning event loop.
+
+    This coroutine runs on the holder's loop, so the SignerClient is
+    constructed, used and closed on that loop.
+
+    It calls the established synchronous seam ``_submit_send_tx_batch``
+    from inside the loop thread.  That seam is the upstream patch point
+    (the existing regression suite mocks it), so keeping the call here
+    preserves that contract.  Because we are already ON a running loop,
+    the seam's own bridge must not call ``asyncio.run`` — it detects the
+    running loop and would offload to yet another thread, which would
+    rebuild the client on a DIFFERENT loop and break the binding.
+
+    So the seam is called with the client already built, and the coroutine
+    awaits the async core directly when the seam is the stock one.  A
+    MOCKED seam is a plain callable and is called as-is.
+    """
+    # Build the client HERE, on the owning loop.
+    client = signer_holder.client
+
+    submit = _submit_send_tx_batch
+    # The stock seam is a coroutine-bridging sync function; when it has
+    # been replaced by a mock (the upstream test contract) it is a plain
+    # callable and must be used as-is.
+    #
+    # The identity check MUST be against the module-level original: a
+    # MagicMock happily manufactures ANY attribute, so a
+    # ``getattr(submit, "_lighter_stock_seam", False)`` check would be
+    # truthy for a mock and would silently bypass the patched seam.
+    if submit is _LIGHTER_STOCK_SUBMIT_SEND_TX_BATCH:
+        # The stock seam applies the per-L1 sliding-window limiter
+        # (``limiter.acquire()``) around the HTTP call.  Calling the
+        # async core directly would SKIP that pacing, so the limiter
+        # slot is acquired by the CALLER (on the ladder thread, which is
+        # not the owning loop - ``acquire()`` blocks, and blocking the
+        # owning loop would stall the client).
+        #
+        # The slot is taken by the caller BEFORE the batch is scheduled
+        # onto the owning loop; see ``_execute_ladder``.
+        #
+        # ``max_retries=0`` preserves the KAM safety contract: one write
+        # attempt per batch, then reconcile. A 429 propagates as an
+        # outcome, it is never blindly retried.
+        return await _submit_send_tx_batch_async(
+            credentials=credentials,
+            market=market,
+            side=side,
+            children=children,
+            client_order_indices=client_order_indices,
+            signer=client,
+            size_decimals=size_decimals,
+            price_decimals=price_decimals,
+            ws_session=ws_session,
+            cid=cid,
+        )
+
+    # The seam is called with the full keyword set.  A MOCKED seam (the
+    # upstream regression contract) may accept a narrower set, so fall
+    # back to the minimal call exactly like the upstream ladder did.
+    try:
+        result = submit(
+            credentials=credentials,
+            market=market,
+            side=side,
+            children=children,
+            client_order_indices=client_order_indices,
+            signer=client,
+            size_decimals=size_decimals,
+            price_decimals=price_decimals,
+            ws_session=ws_session,
+            cid=cid,
+        )
+    except TypeError as exc:
+        if "unexpected keyword" not in str(exc):
+            raise
+        result = submit(
+            credentials=credentials,
+            market=market,
+            side=side,
+            children=children,
+            client_order_indices=client_order_indices,
+        )
+    if asyncio.iscoroutine(result):
+        result = await result
+    return result
+
+
 def _build_signer_client(credentials: Dict[str, Any]) -> Any:
     candidates = [
         ("lighter", "SignerClient"),
@@ -3337,6 +3602,639 @@ def _classify_send_tx_batch_envelope_failure(
     }
 
 
+async def _submit_send_tx_batch_async(
+    *,
+    credentials: Dict[str, Any],
+    market: Dict[str, Any],
+    side: str,
+    children: List[Dict[str, Decimal]],
+    client_order_indices: List[int],
+    signer: Any,
+    size_decimals: int = 0,
+    price_decimals: int = 0,
+    ws_session: Any = None,
+    cid: str = "",
+) -> Dict[str, Any]:
+    """ASYNC CORE — submit one ``send_tx_batch`` request.
+
+    MUST be awaited on the event loop that owns ``signer``.  The SDK's
+    ``SignerClient`` creates an ``aiohttp.ClientSession`` at construction
+    time, and aiohttp requires a live event loop at BOTH construction and
+    use, so the client is built by the CALLER, inside the loop that will
+    use it, and passed in here.
+
+    One client spans every batch of a ladder, so the SDK's nonce counter
+    stays strictly consecutive across batch boundaries.
+    """
+    # Captured by the inner blocks below so the classifier can read .body
+    # and .status on the ORIGINAL SDK exception in addition to the
+    # sanitized string. Python deletes ``exc`` when its ``except`` block
+    # ends, so the original exception is read from this holder - never
+    # from ``exc``.
+    last_send_tx_batch_exc_holder: List[Any] = [None]
+
+    # The client MUST be created on the loop that uses it. Prefer the
+    # holder: it builds lazily here (on this loop) and caches the
+    # client for every later batch of the same ladder.
+    # The client was built by the CALLER, on the loop that owns it.
+    batch_signer = signer
+    api_key_index = int(credentials["api_key_index"])
+    # ------------------------------------------------------------------
+    # 0. Tier-aware L2 transaction-budget check.
+    #
+    # The limit depends on the account tier:
+    #   * Standard / unknown → the documented 40/min tx-type limit,
+    #     applied conservatively at 30 txs per 60 s (today's proven
+    #     behaviour).
+    #   * Plus / Premium     → the sendTx request bucket governs and
+    #     L2CreateOrder additionally consumes VOLUME QUOTA (n txs in
+    #     one request consume n quota). The volume quota is shared
+    #     per L1 address across processes, so it is reserved in the
+    #     cross-process ledger before we sign.
+    #
+    # A sendTxBatch with N L2CreateOrder transactions consumes N
+    # against this budget AND counts as ONE request against the
+    # sendTx bucket. Requests and transactions are counted
+    # separately.
+    # ------------------------------------------------------------------
+    policy = _get_lighter_tier_policy(credentials)
+    budget = _get_lighter_tier_budget(credentials, policy, kind="create")
+    quota_ledger: Optional[_LighterQuotaLedger] = None
+    quota_reserved = 0
+    if policy.quota_bearing and policy.l1_address:
+        quota_ledger = _LighterQuotaLedger(
+            policy.l1_address,
+            window_seconds=policy.window_seconds,
+        )
+    try:
+        budget.wait_for_capacity(len(children))
+    except _LighterBudgetExhausted as exc:
+        return {
+            "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
+            "tx_hashes": [],
+            "submitted_count": len(children),
+            "accepted_count": 0,
+            "rejected_count": 0,
+            "unknown_count": 0,
+            "api_code": 23000,
+            "api_message": sanitize_error_message(str(exc)),
+            "raw_response": None,
+            "nonces": [],
+            "child_to_tx_hash": {},
+            "rate_limit_reason": sanitize_error_message(str(exc)),
+            "tier_policy": policy.describe(),
+        }
+    if quota_ledger is not None:
+        try:
+            quota_reserved = quota_ledger.reserve(
+                len(children),
+                remaining_hint=policy.quota_remaining,
+                ceiling=policy.quota_remaining,
+            )
+        except _LighterQuotaLedgerUnavailable as exc:
+            # Cross-process coordination is unavailable. Roll the
+            # local reservation back and fall back to the
+            # conservative budget rather than proceed unserialised.
+            budget.rollback(len(children))
+            logger.warning(
+                "[LIGHTER-TIER] quota ledger unavailable (%s); "
+                "falling back to conservative pacing",
+                sanitize_error_message(str(exc))[:160],
+            )
+            fallback = _standard_lighter_policy(
+                "cross-process quota ledger unavailable; conservative pacing"
+            )
+            budget = _get_lighter_tier_budget(credentials, fallback, kind="create")
+            try:
+                budget.wait_for_capacity(len(children))
+            except _LighterBudgetExhausted as exc2:
+                return {
+                    "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
+                    "tx_hashes": [],
+                    "submitted_count": len(children),
+                    "accepted_count": 0,
+                    "rejected_count": 0,
+                    "unknown_count": 0,
+                    "api_code": 23000,
+                    "api_message": sanitize_error_message(str(exc2)),
+                    "raw_response": None,
+                    "nonces": [],
+                    "child_to_tx_hash": {},
+                    "rate_limit_reason": sanitize_error_message(str(exc2)),
+                    "tier_policy": fallback.describe(),
+                }
+    # ------------------------------------------------------------------
+    # 1. Reserve nonces for every child in this batch.
+    # ------------------------------------------------------------------
+    try:
+        nonces = await _reserve_ladder_nonces(
+            signer=batch_signer,
+            api_key_index=api_key_index,
+            count=len(children),
+            credentials=credentials,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "outcome": _LADDER_BATCH_OUTCOME_AMBIGUOUS,
+            "tx_hashes": [],
+            "submitted_count": 0,
+            "api_code": None,
+            "api_message": sanitize_error_message(str(exc)),
+            "raw_response": None,
+            "nonces": [],
+            "child_to_tx_hash": {},
+            "ambiguity_reason": "nonce reservation failed",
+        }
+
+    # ------------------------------------------------------------------
+    # 2. Sign each child independently.
+    # ------------------------------------------------------------------
+    tx_types: List[int] = []
+    tx_infos: List[str] = []
+    signed_hashes: List[str] = []
+    sign_failed = False
+    sign_failure_msg = ""
+    try:
+        for child, client_order_index, nonce in zip(children, client_order_indices, nonces):
+            submitted_volume = _quantize_down(Decimal(child["size"]), size_decimals)
+            submitted_price = _quantize_down(Decimal(child["price"]), price_decimals)
+            base_amount = _to_scaled_int(submitted_volume, size_decimals)
+            price_int = _to_scaled_int(submitted_price, price_decimals)
+            if base_amount <= 0:
+                raise ValueError(
+                    "Volume must be positive after Lighter size quantization"
+                )
+            if price_int <= 0:
+                raise ValueError(
+                    "Price must be positive after Lighter price quantization"
+                )
+            # sign_create_order is the sync method on SignerClient
+            # that returns (tx_type, tx_info, tx_hash, error)
+            # without going through the network.
+            tx_type, tx_info, tx_hash, error = batch_signer.sign_create_order(
+                market_index=int(market["market_id"]),
+                client_order_index=int(client_order_index),
+                base_amount=int(base_amount),
+                price=int(price_int),
+                is_ask=side == "sell",
+                order_type=batch_signer.ORDER_TYPE_LIMIT,
+                time_in_force=batch_signer.ORDER_TIME_IN_FORCE_GOOD_TILL_TIME,
+                reduce_only=False,
+                trigger_price=batch_signer.NIL_TRIGGER_PRICE,
+                order_expiry=batch_signer.DEFAULT_28_DAY_ORDER_EXPIRY,
+                nonce=int(nonce),
+                api_key_index=api_key_index,
+            )
+            if error is not None:
+                sign_failed = True
+                sign_failure_msg = sanitize_error_message(str(error))
+                break
+            tx_types.append(int(tx_type))
+            tx_infos.append(tx_info)
+            signed_hashes.append(tx_hash)
+    except Exception as exc:  # noqa: BLE001
+        sign_failed = True
+        sign_failure_msg = sanitize_error_message(str(exc))
+
+    if sign_failed:
+        # Roll back ALL nonces we reserved for this batch.
+        for _ in range(len(nonces)):
+            try:
+                batch_signer.nonce_manager.acknowledge_failure(api_key_index)
+            except Exception:  # noqa: BLE001
+                pass
+        return {
+            "outcome": _LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED,
+            "tx_hashes": [],
+            "submitted_count": 0,
+            "api_code": None,
+            "api_message": sign_failure_msg or "Sign-time failure",
+            "raw_response": None,
+            "nonces": list(nonces),
+            "child_to_tx_hash": {},
+            "ambiguity_reason": "sign failure",
+        }
+
+    # ------------------------------------------------------------------
+    # 3. Submit through WS jsonapi/sendtxbatch when a session exists,
+    #    else REST send_tx_batch. ONE write. NO retry.
+    # ------------------------------------------------------------------
+    api_response = None
+    submit_error: Optional[str] = None
+    sent_write = False
+    t_submit = time.monotonic()
+    try:
+        if ws_session is not None:
+            req_id = f"ladder-{cid or _ladder_cid()}-{int(t_submit * 1000)}"
+            payload = _build_ws_sendtxbatch_payload(
+                req_id=req_id, tx_types=tx_types, tx_infos=tx_infos,
+            )
+            if len(payload.encode("utf-8")) > LIGHTER_WS_MAX_MESSAGE_BYTES:
+                raise ValueError("WS sendtxbatch payload exceeds 64KB")
+            await ws_session.send(payload)
+            sent_write = True
+            raw = await asyncio.wait_for(
+                ws_session.recv(), timeout=LIGHTER_WS_RECV_TIMEOUT_SECONDS,
+            )
+            parsed = _parse_ws_sendtxbatch_response(raw)
+            api_response = _WsBatchResponse(parsed)
+            if parsed.get("code") == 23000:
+                raise _LighterRateLimitError(23000, parsed.get("message") or "Too Many Requests")
+        else:
+            sent_write = True
+            api_response = await batch_signer.send_tx_batch(
+                tx_types=tx_types, tx_infos=tx_infos
+            )
+    except ValueError as exc:
+        # Oversize / local reject: write never left this process.
+        submit_error = sanitize_error_message(str(exc))
+        last_send_tx_batch_exc_holder[0] = exc
+    except _LighterRateLimitError as exc:
+        submit_error = sanitize_error_message(str(exc))
+        last_send_tx_batch_exc_holder[0] = exc
+    except Exception as exc:  # noqa: BLE001
+        submit_error = sanitize_error_message(str(exc))
+        last_send_tx_batch_exc_holder[0] = exc
+
+    if isinstance(last_send_tx_batch_exc_holder[0], _LighterRateLimitError):
+        for _ in range(len(nonces)):
+            try:
+                batch_signer.nonce_manager.acknowledge_failure(api_key_index)
+            except Exception:  # noqa: BLE001
+                pass
+        return {
+            "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
+            "tx_hashes": [],
+            "submitted_count": len(children),
+            "accepted_count": 0,
+            "rejected_count": len(children),
+            "unknown_count": 0,
+            "api_code": 23000,
+            "api_message": submit_error or "Too Many Requests",
+            "raw_response": None,
+            "nonces": list(nonces),
+            "child_to_tx_hash": {},
+            "timing_ms": {"submit": (time.monotonic() - t_submit) * 1000.0},
+        }
+
+    if isinstance(last_send_tx_batch_exc_holder[0], ValueError) and "exceeds" in str(
+        last_send_tx_batch_exc_holder[0]
+    ):
+        for _ in range(len(nonces)):
+            try:
+                batch_signer.nonce_manager.acknowledge_failure(api_key_index)
+            except Exception:  # noqa: BLE001
+                pass
+        return {
+            "outcome": _LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED,
+            "tx_hashes": [],
+            "submitted_count": 0,
+            "accepted_count": 0,
+            "rejected_count": len(children),
+            "unknown_count": 0,
+            "api_code": None,
+            "api_message": submit_error or "WS sendtxbatch payload exceeds 64KB",
+            "raw_response": None,
+            "nonces": list(nonces),
+            "child_to_tx_hash": {},
+            "timing_ms": {"submit": (time.monotonic() - t_submit) * 1000.0},
+        }
+
+    if submit_error is not None and not sent_write:
+        # Local reject (oversize) or send() failed before the server
+        # could accept — treat like envelope reject: roll back nonces.
+        envelope_failure = _classify_send_tx_batch_envelope_failure(
+            last_send_tx_batch_exc_holder[0]
+            if last_send_tx_batch_exc_holder[0] is not None
+            else RuntimeError(submit_error)
+        )
+        for _ in range(len(nonces)):
+            try:
+                batch_signer.nonce_manager.acknowledge_failure(api_key_index)
+            except Exception:  # noqa: BLE001
+                pass
+        return {
+            "outcome": envelope_failure.get("outcome") or _LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED,
+            "tx_hashes": [],
+            "submitted_count": 0,
+            "accepted_count": 0,
+            "rejected_count": len(children),
+            "unknown_count": 0,
+            "api_code": envelope_failure.get("code"),
+            "api_message": envelope_failure.get("reason") or submit_error,
+            "raw_response": None,
+            "nonces": list(nonces),
+            "child_to_tx_hash": {},
+            "timing_ms": {"submit": (time.monotonic() - t_submit) * 1000.0},
+        }
+
+    if submit_error is not None:
+        # Transport / network exception during send_tx_batch.
+        # Inspect the exception for a definite Lighter backend
+        # code. If present, the outcome is concrete (e.g.
+        # INSUFFICIENT_MARGIN). Only genuine transport / parse
+        # failures (no backend code) get classified as AMBIGUOUS.
+        #
+        # Nonce policy (verified): when an envelope exception is
+        # raised (e.g. BadRequestException with code 21739), the
+        # Lighter backend has REJECTED the batch envelope before
+        # sequencing any of the contained transactions. The
+        # per-tx nonces are NOT consumed. We roll them back via
+        # ``acknowledge_failure`` so the next batch's reservation
+        # starts cleanly from the unchanged server counter.
+        #
+        # We classify from BOTH the original exception (which
+        # carries .body and .status) and the sanitized string.
+        envelope_failure = _classify_send_tx_batch_envelope_failure(
+            last_send_tx_batch_exc_holder[0]
+            if last_send_tx_batch_exc_holder[0] is not None
+            else RuntimeError(submit_error)
+        )
+        if not envelope_failure["ambiguity"]:
+            # Backend definitively rejected the batch envelope.
+            # Nonces were not consumed. Roll them back.
+            for _ in range(len(nonces)):
+                try:
+                    batch_signer.nonce_manager.acknowledge_failure(
+                        api_key_index
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            return {
+                "outcome": envelope_failure["outcome"],
+                "tx_hashes": [],
+                "submitted_count": len(children),
+                "accepted_count": 0,
+                "rejected_count": len(children),
+                "unknown_count": 0,
+                "api_code": envelope_failure["code"],
+                "api_message": envelope_failure["reason"]
+                or "Backend rejected the batch",
+                "raw_response": None,
+                "nonces": list(nonces),
+                "child_to_tx_hash": {},
+                "per_tx": [
+                    {
+                        "index": i,
+                        "client_order_index": int(ci),
+                        "status": _LIGHTER_PER_TX_API_REJECTED,
+                        "tx_hash": None,
+                        "reason": envelope_failure["reason"]
+                        or "Backend rejected the batch",
+                    }
+                    for i, ci in enumerate(client_order_indices)
+                ],
+            }
+        # Genuine transport ambiguity. Do NOT rollback — the
+        # envelope MAY have been accepted by the backend and the
+        # nonces consumed.
+        #
+        # Special case: HTTP 429 / SDK BadRequestException carrying
+        # backend code 23000 is a definitive RATE_LIMITED signal,
+        # not ambiguity. Promote it.
+        #
+        # NOTE: ``exc`` is deleted by Python when its ``except``
+        # block ends, so the original exception is read from
+        # ``last_send_tx_batch_exc_holder`` — never from ``exc``.
+        transport_exc = last_send_tx_batch_exc_holder[0]
+        if transport_exc is None:
+            transport_exc = RuntimeError(submit_error)
+        backend_code_from_exc = _extract_backend_code_from_exception(transport_exc)
+        exc_status = (
+            getattr(transport_exc, "status", None)
+            or getattr(transport_exc, "status_code", None)
+        )
+        is_rate_limit = (
+            backend_code_from_exc == 23000
+            or exc_status == 429
+            or "Too Many Requests" in submit_error
+            or "ratelimit" in submit_error.lower()
+        )
+        if is_rate_limit:
+            # The L2 transactions for this batch never reached the
+            # Lighter sequencer — the envelope was rejected at the
+            # API layer. Roll back the local budget reservation
+            # so a future batch can use the slots.
+            budget.rollback(len(children))
+            # The volume quota was not consumed either (the txs
+            # never reached the sequencer), so release it back to
+            # the cross-process ledger.
+            if quota_ledger is not None and quota_reserved:
+                quota_ledger.release(quota_reserved)
+            # Nonces were NOT consumed by the server because the
+            # batch envelope never reached the sequencer. Roll
+            # them back so the next batch's reservation starts
+            # cleanly from the unchanged server counter.
+            for _ in range(len(nonces)):
+                try:
+                    batch_signer.nonce_manager.acknowledge_failure(api_key_index)
+                except Exception:  # noqa: BLE001
+                    pass
+            # Sanitize the exception text — strip L1 addresses
+            # (the Lighter backend includes the L1Address in its
+            # 23000 body) and shorten to a stable, user-safe form.
+            sanitized_exc_msg = sanitize_lighter_message(submit_error)
+            return {
+                "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
+                "tx_hashes": [],
+                "submitted_count": len(children),
+                "accepted_count": 0,
+                "rejected_count": 0,
+                "unknown_count": 0,
+                "api_code": 23000 if backend_code_from_exc == 23000 else None,
+                "api_message": sanitized_exc_msg
+                or "Too Many Requests: 40 requests per 60 second is allowed",
+                "raw_response": None,
+                "nonces": list(nonces),
+                "child_to_tx_hash": {},
+                "rate_limit_reason": "Too Many Requests: 40 requests per 60 second is allowed",
+            }
+        return {
+            "outcome": _LADDER_BATCH_OUTCOME_AMBIGUOUS,
+            "tx_hashes": [],
+            "submitted_count": len(children),
+            "accepted_count": 0,
+            "rejected_count": 0,
+            "unknown_count": len(children),
+            "api_code": None,
+            "api_message": submit_error,
+            "raw_response": None,
+            "nonces": list(nonces),
+            "child_to_tx_hash": {},
+            "ambiguity_reason": "transport exception during send_tx_batch; "
+            "nonces NOT rolled back per Lighter nonce contract",
+            "per_tx": [
+                {
+                    "index": i,
+                    "client_order_index": int(ci),
+                    "status": _LIGHTER_PER_TX_UNKNOWN,
+                    "tx_hash": None,
+                    "reason": "transport exception",
+                }
+                for i, ci in enumerate(client_order_indices)
+            ],
+        }
+
+    # ------------------------------------------------------------------
+    # 4. Classify the envelope response.
+    # ------------------------------------------------------------------
+    api_code = getattr(api_response, "code", None)
+    api_message = str(getattr(api_response, "message", "") or "").strip()
+
+    try:
+        code_int = int(api_code) if api_code is not None else 0
+    except (TypeError, ValueError):
+        code_int = 0
+
+    # Per-tx classification using the SDK response shape. The
+    # response.tx_hash list maps 1:1 to submitted transactions;
+    # an absent / null entry marks a tx that the backend
+    # rejected at the API server level (e.g. maker-order margin
+    # check).
+    per_tx = _classify_send_tx_batch_per_tx(
+        client_order_indices=list(client_order_indices),
+        api_response=api_response,
+        envelope_code=code_int,
+        envelope_message=api_message,
+    )
+    response_tx_hashes = [
+        (entry.get("tx_hash") or "") for entry in per_tx
+    ]
+    accepted_count = sum(
+        1 for entry in per_tx
+        if entry.get("status") == _LIGHTER_PER_TX_API_ACCEPTED
+    )
+    rejected_count = sum(
+        1 for entry in per_tx
+        if entry.get("status") == _LIGHTER_PER_TX_API_REJECTED
+    )
+    unknown_count = sum(
+        1 for entry in per_tx
+        if entry.get("status") == _LIGHTER_PER_TX_UNKNOWN
+    )
+
+    # Map per-child client_order_index -> response tx_hash (may be None).
+    child_to_tx_hash: Dict[int, Optional[str]] = {
+        int(entry["client_order_index"]): entry.get("tx_hash")
+        for entry in per_tx
+    }
+
+    # Sanitize the message — strip L1 addresses, etc.
+    sanitized_msg = sanitize_lighter_message(api_message) if api_message else ""
+
+    # Lighter's success code is 200. Anything else is a batch-level
+    # rejection. Roll back nonces in that case.
+    if code_int == 23000:
+        for _ in range(len(nonces)):
+            try:
+                batch_signer.nonce_manager.acknowledge_failure(api_key_index)
+            except Exception:  # noqa: BLE001
+                pass
+        return {
+            "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
+            "tx_hashes": response_tx_hashes,
+            "submitted_count": len(children),
+            "accepted_count": 0,
+            "rejected_count": len(children),
+            "unknown_count": 0,
+            "api_code": code_int,
+            "api_message": sanitized_msg or "Too Many Requests",
+            "raw_response": api_response,
+            "nonces": list(nonces),
+            "child_to_tx_hash": child_to_tx_hash,
+            "per_tx": per_tx,
+        }
+    if code_int != 200:
+        # Envelope-level rejection (non-200, non-23000). Nonces
+        # were not consumed. Roll back.
+        for _ in range(len(nonces)):
+            try:
+                batch_signer.nonce_manager.acknowledge_failure(api_key_index)
+            except Exception:  # noqa: BLE001
+                pass
+        return {
+            "outcome": _LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED,
+            "tx_hashes": response_tx_hashes,
+            "submitted_count": len(children),
+            "accepted_count": 0,
+            "rejected_count": len(children),
+            "unknown_count": 0,
+            "api_code": code_int,
+            "api_message": sanitized_msg or "Exchange rejected the batch",
+            "raw_response": api_response,
+            "nonces": list(nonces),
+            "child_to_tx_hash": child_to_tx_hash,
+            "per_tx": per_tx,
+        }
+
+    # code_int == 200 — envelope accepted. Inspect per-tx outcomes.
+    #
+    # Definite per-tx rejections (e.g. insufficient margin on a
+    # maker order) cause the ladder to STOP. We do not send the
+    # next batch — the rejected children's reason (e.g. margin
+    # constraint) applies equally to remaining batches.
+    #
+    # Nonce policy on a 200 envelope with mixed outcomes:
+    #   * accepted txs: nonces CONSUMED server-side
+    #   * rejected (maker-API-rejection) txs: nonces NOT consumed
+    #     server-side (per official docs)
+    # We do NOT rollback any nonces. Future operations create a
+    # fresh SignerClient which fetches the current server nonce
+    # via ``_ensure_nonce``. No long-term state corruption.
+    #
+    # Choose the most severe definite outcome to report:
+    #   * any INSUFFICIENT_MARGIN  →  INSUFFICIENT_MARGIN
+    #   * any INVALID_ORDER       →  INVALID_ORDER
+    #   * any PRICE_TOO_FAR        →  PRICE_TOO_FAR_FROM_MARK
+    #   * any other REJECTED        →  EXCHANGE_REJECTED
+    #   * all ACCEPTED              →  SUCCESS
+    if rejected_count > 0:
+        # Pick the most specific outcome. Backend code per-tx is
+        # not in the response, so we map based on the envelope
+        # message body (if present) or fall back to a generic
+        # per-tx rejection (LADDER_BATCH_PARTIAL_PER_TX). The
+        # canonical ladder code is decided in the post-loop
+        # assembly; here we only pick the batch_outcome.
+        envelope_msg_lower = sanitized_msg.lower()
+        if "not enough margin" in envelope_msg_lower or "21739" in envelope_msg_lower:
+            batch_outcome = _LADDER_BATCH_OUTCOME_INSUFFICIENT_MARGIN
+        elif "price" in envelope_msg_lower and "far" in envelope_msg_lower:
+            batch_outcome = _LADDER_BATCH_OUTCOME_PRICE_TOO_FAR
+        elif "invalid" in envelope_msg_lower:
+            batch_outcome = _LADDER_BATCH_OUTCOME_INVALID_ORDER
+        else:
+            # Generic per-tx rejection. Mark this as a partial-per-tx
+            # stop so the ladder halts here; the canonical assembly
+            # will surface LADDER_BATCH_PARTIAL_PER_TX.
+            batch_outcome = _LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED
+    else:
+        batch_outcome = _LADDER_BATCH_OUTCOME_SUCCESS
+
+    return {
+        "outcome": batch_outcome,
+        "tx_hashes": response_tx_hashes,
+        "submitted_count": len(children),
+        "accepted_count": accepted_count,
+        "rejected_count": rejected_count,
+        "unknown_count": unknown_count,
+        "api_code": code_int,
+        "api_message": sanitized_msg,
+        "raw_response": api_response,
+        "nonces": list(nonces),
+        "child_to_tx_hash": child_to_tx_hash,
+        "per_tx": per_tx,
+    }
+
+# Wrap in the per-L1 sliding-window limiter (1 HTTP slot per
+# send_tx_batch). A 429 inside the envelope propagates through the
+# returned dict's outcome — caller decides whether to stop.
+# No retry at this layer — KAM safety contract.
+#
+# ``_run_lighter_coro_blocking`` bridges the coroutine safely whether
+# or not the calling thread already has a running event loop (the
+# Hermes/Telegram gateway loop). It never calls ``asyncio.run`` on a
+# thread that already has a running loop.
+
 def _submit_send_tx_batch(
     *,
     credentials: Dict[str, Any],
@@ -3345,647 +4243,60 @@ def _submit_send_tx_batch(
     children: List[Dict[str, Decimal]],
     client_order_indices: List[int],
     signer: Any = None,
+    signer_holder: Any = None,
+    size_decimals: int = 0,
+    price_decimals: int = 0,
     ws_session: Any = None,
     cid: str = "",
 ) -> Dict[str, Any]:
-    """Submit one ``send_tx_batch`` HTTP request carrying N independent
-    L2CreateOrder transactions. NO automatic retry.
+    """Submit one ``send_tx_batch`` request (synchronous entry point).
 
-    Each child is signed via ``signer.sign_create_order`` with an
-    explicit nonce reserved from ``nonce_manager.async_next_nonce``.
-    The signed tx_info strings and tx_types are then packed into a
-    single ``signer.send_tx_batch`` HTTP call.
+    Each child is signed via ``signer.sign_create_order`` with an explicit
+    nonce reserved from ``nonce_manager.async_next_nonce``.  The signed
+    tx_info strings and tx_types are then packed into a single
+    ``signer.send_tx_batch`` HTTP call.
 
-    On a sign-time failure for any child, we rollback ALL reserved
-    nonces for this batch via ``nonce_manager.acknowledge_failure``
-    so the manager's counter stays consistent. The caller is then
-    free to retry or stop.
+    ``signer_holder`` is a :class:`_LighterSignerHolder` shared by every
+    batch of one ladder.  The client is built lazily INSIDE the coroutine —
+    i.e. on the loop that signs and submits — and cached there, so one
+    ladder keeps ONE client (one nonce manager, consecutive nonces across
+    batch boundaries) while construction and use always happen on the same
+    loop.
 
-    Returned dict:
-      ``outcome``            one of the ``_LADDER_BATCH_OUTCOME_*`` constants
-      ``tx_hashes``          list of per-child tx hashes (from response, may
-                             contain ``None`` for rejected children)
-      ``per_tx``             list of per-tx outcome dicts
-      ``submitted_count``    number of txs sent in the batch
-      ``accepted_count``     number of txs with ACCEPTED outcome
-      ``rejected_count``     number of txs with REJECTED outcome
-      ``unknown_count``      number of txs with UNKNOWN outcome
-      ``api_code``           envelope ``code`` (200 on success)
-      ``api_message``        sanitized envelope ``message``
-      ``raw_response``       the parsed ``RespSendTxBatch`` or None
-      ``nonces``             per-child nonces we used (for reconciliation)
-      ``child_to_tx_hash``   zip(client_order_indices, response.tx_hash)
+    When ``signer_holder`` is None the client is built inside the bridged
+    coroutine as well, so this entry point is safe from a synchronous
+    caller with no running loop.
+
+    On a sign-time failure for any child, we rollback ALL reserved nonces
+    for this batch via ``nonce_manager.acknowledge_failure`` so the
+    manager's counter stays consistent.
+
+    NO automatic retry: one write attempt per batch.
     """
-    if len(children) != len(client_order_indices):
-        raise ValueError("children / client_order_indices length mismatch")
-    if len(children) == 0:
-        return {
-            "outcome": _LADDER_BATCH_OUTCOME_SUCCESS,
-            "tx_hashes": [],
-            "submitted_count": 0,
-            "api_code": 200,
-            "api_message": "",
-            "raw_response": None,
-            "nonces": [],
-            "child_to_tx_hash": {},
-        }
-
-    size_decimals = int(market.get("size_decimals") or market.get("supported_size_decimals") or 0)
-    price_decimals = int(market.get("price_decimals") or market.get("supported_price_decimals") or 0)
-
-    # Captured by the inner async block so the classifier can read
-    # .body and .status on the original SDK exception in addition
-    # to the sanitized string.
-    last_send_tx_batch_exc_holder: List[Any] = [None]
+    holder = signer_holder
 
     async def _run_batch() -> Dict[str, Any]:
-        batch_signer = signer if signer is not None else _build_signer_client(credentials)
-        api_key_index = int(credentials["api_key_index"])
-        # ------------------------------------------------------------------
-        # 0. Tier-aware L2 transaction-budget check.
-        #
-        # The limit depends on the account tier:
-        #   * Standard / unknown → the documented 40/min tx-type limit,
-        #     applied conservatively at 30 txs per 60 s (today's proven
-        #     behaviour).
-        #   * Plus / Premium     → the sendTx request bucket governs and
-        #     L2CreateOrder additionally consumes VOLUME QUOTA (n txs in
-        #     one request consume n quota). The volume quota is shared
-        #     per L1 address across processes, so it is reserved in the
-        #     cross-process ledger before we sign.
-        #
-        # A sendTxBatch with N L2CreateOrder transactions consumes N
-        # against this budget AND counts as ONE request against the
-        # sendTx bucket. Requests and transactions are counted
-        # separately.
-        # ------------------------------------------------------------------
-        policy = _get_lighter_tier_policy(credentials)
-        budget = _get_lighter_tier_budget(credentials, policy, kind="create")
-        quota_ledger: Optional[_LighterQuotaLedger] = None
-        quota_reserved = 0
-        if policy.quota_bearing and policy.l1_address:
-            quota_ledger = _LighterQuotaLedger(
-                policy.l1_address,
-                window_seconds=policy.window_seconds,
-            )
-        try:
-            budget.wait_for_capacity(len(children))
-        except _LighterBudgetExhausted as exc:
-            return {
-                "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
-                "tx_hashes": [],
-                "submitted_count": len(children),
-                "accepted_count": 0,
-                "rejected_count": 0,
-                "unknown_count": 0,
-                "api_code": 23000,
-                "api_message": sanitize_error_message(str(exc)),
-                "raw_response": None,
-                "nonces": [],
-                "child_to_tx_hash": {},
-                "rate_limit_reason": sanitize_error_message(str(exc)),
-                "tier_policy": policy.describe(),
-            }
-        if quota_ledger is not None:
-            try:
-                quota_reserved = quota_ledger.reserve(
-                    len(children),
-                    remaining_hint=policy.quota_remaining,
-                    ceiling=policy.quota_remaining,
-                )
-            except _LighterQuotaLedgerUnavailable as exc:
-                # Cross-process coordination is unavailable. Roll the
-                # local reservation back and fall back to the
-                # conservative budget rather than proceed unserialised.
-                budget.rollback(len(children))
-                logger.warning(
-                    "[LIGHTER-TIER] quota ledger unavailable (%s); "
-                    "falling back to conservative pacing",
-                    sanitize_error_message(str(exc))[:160],
-                )
-                fallback = _standard_lighter_policy(
-                    "cross-process quota ledger unavailable; conservative pacing"
-                )
-                budget = _get_lighter_tier_budget(credentials, fallback, kind="create")
-                try:
-                    budget.wait_for_capacity(len(children))
-                except _LighterBudgetExhausted as exc2:
-                    return {
-                        "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
-                        "tx_hashes": [],
-                        "submitted_count": len(children),
-                        "accepted_count": 0,
-                        "rejected_count": 0,
-                        "unknown_count": 0,
-                        "api_code": 23000,
-                        "api_message": sanitize_error_message(str(exc2)),
-                        "raw_response": None,
-                        "nonces": [],
-                        "child_to_tx_hash": {},
-                        "rate_limit_reason": sanitize_error_message(str(exc2)),
-                        "tier_policy": fallback.describe(),
-                    }
-        # ------------------------------------------------------------------
-        # 1. Reserve nonces for every child in this batch.
-        # ------------------------------------------------------------------
-        try:
-            nonces = await _reserve_ladder_nonces(
-                signer=batch_signer,
-                api_key_index=api_key_index,
-                count=len(children),
-                credentials=credentials,
-            )
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "outcome": _LADDER_BATCH_OUTCOME_AMBIGUOUS,
-                "tx_hashes": [],
-                "submitted_count": 0,
-                "api_code": None,
-                "api_message": sanitize_error_message(str(exc)),
-                "raw_response": None,
-                "nonces": [],
-                "child_to_tx_hash": {},
-                "ambiguity_reason": "nonce reservation failed",
-            }
-
-        # ------------------------------------------------------------------
-        # 2. Sign each child independently.
-        # ------------------------------------------------------------------
-        tx_types: List[int] = []
-        tx_infos: List[str] = []
-        signed_hashes: List[str] = []
-        sign_failed = False
-        sign_failure_msg = ""
-        try:
-            for child, client_order_index, nonce in zip(children, client_order_indices, nonces):
-                submitted_volume = _quantize_down(Decimal(child["size"]), size_decimals)
-                submitted_price = _quantize_down(Decimal(child["price"]), price_decimals)
-                base_amount = _to_scaled_int(submitted_volume, size_decimals)
-                price_int = _to_scaled_int(submitted_price, price_decimals)
-                if base_amount <= 0:
-                    raise ValueError(
-                        "Volume must be positive after Lighter size quantization"
-                    )
-                if price_int <= 0:
-                    raise ValueError(
-                        "Price must be positive after Lighter price quantization"
-                    )
-                # sign_create_order is the sync method on SignerClient
-                # that returns (tx_type, tx_info, tx_hash, error)
-                # without going through the network.
-                tx_type, tx_info, tx_hash, error = batch_signer.sign_create_order(
-                    market_index=int(market["market_id"]),
-                    client_order_index=int(client_order_index),
-                    base_amount=int(base_amount),
-                    price=int(price_int),
-                    is_ask=side == "sell",
-                    order_type=batch_signer.ORDER_TYPE_LIMIT,
-                    time_in_force=batch_signer.ORDER_TIME_IN_FORCE_GOOD_TILL_TIME,
-                    reduce_only=False,
-                    trigger_price=batch_signer.NIL_TRIGGER_PRICE,
-                    order_expiry=batch_signer.DEFAULT_28_DAY_ORDER_EXPIRY,
-                    nonce=int(nonce),
-                    api_key_index=api_key_index,
-                )
-                if error is not None:
-                    sign_failed = True
-                    sign_failure_msg = sanitize_error_message(str(error))
-                    break
-                tx_types.append(int(tx_type))
-                tx_infos.append(tx_info)
-                signed_hashes.append(tx_hash)
-        except Exception as exc:  # noqa: BLE001
-            sign_failed = True
-            sign_failure_msg = sanitize_error_message(str(exc))
-
-        if sign_failed:
-            # Roll back ALL nonces we reserved for this batch.
-            for _ in range(len(nonces)):
-                try:
-                    batch_signer.nonce_manager.acknowledge_failure(api_key_index)
-                except Exception:  # noqa: BLE001
-                    pass
-            return {
-                "outcome": _LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED,
-                "tx_hashes": [],
-                "submitted_count": 0,
-                "api_code": None,
-                "api_message": sign_failure_msg or "Sign-time failure",
-                "raw_response": None,
-                "nonces": list(nonces),
-                "child_to_tx_hash": {},
-                "ambiguity_reason": "sign failure",
-            }
-
-        # ------------------------------------------------------------------
-        # 3. Submit through WS jsonapi/sendtxbatch when a session exists,
-        #    else REST send_tx_batch. ONE write. NO retry.
-        # ------------------------------------------------------------------
-        api_response = None
-        submit_error: Optional[str] = None
-        sent_write = False
-        t_submit = time.monotonic()
-        try:
-            if ws_session is not None:
-                req_id = f"ladder-{cid or _ladder_cid()}-{int(t_submit * 1000)}"
-                payload = _build_ws_sendtxbatch_payload(
-                    req_id=req_id, tx_types=tx_types, tx_infos=tx_infos,
-                )
-                if len(payload.encode("utf-8")) > LIGHTER_WS_MAX_MESSAGE_BYTES:
-                    raise ValueError("WS sendtxbatch payload exceeds 64KB")
-                await ws_session.send(payload)
-                sent_write = True
-                raw = await asyncio.wait_for(
-                    ws_session.recv(), timeout=LIGHTER_WS_RECV_TIMEOUT_SECONDS,
-                )
-                parsed = _parse_ws_sendtxbatch_response(raw)
-                api_response = _WsBatchResponse(parsed)
-                if parsed.get("code") == 23000:
-                    raise _LighterRateLimitError(23000, parsed.get("message") or "Too Many Requests")
-            else:
-                sent_write = True
-                api_response = await batch_signer.send_tx_batch(
-                    tx_types=tx_types, tx_infos=tx_infos
-                )
-        except ValueError as exc:
-            # Oversize / local reject: write never left this process.
-            submit_error = sanitize_error_message(str(exc))
-            last_send_tx_batch_exc_holder[0] = exc
-        except _LighterRateLimitError as exc:
-            submit_error = sanitize_error_message(str(exc))
-            last_send_tx_batch_exc_holder[0] = exc
-        except Exception as exc:  # noqa: BLE001
-            submit_error = sanitize_error_message(str(exc))
-            last_send_tx_batch_exc_holder[0] = exc
-
-        if isinstance(last_send_tx_batch_exc_holder[0], _LighterRateLimitError):
-            for _ in range(len(nonces)):
-                try:
-                    batch_signer.nonce_manager.acknowledge_failure(api_key_index)
-                except Exception:  # noqa: BLE001
-                    pass
-            return {
-                "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
-                "tx_hashes": [],
-                "submitted_count": len(children),
-                "accepted_count": 0,
-                "rejected_count": len(children),
-                "unknown_count": 0,
-                "api_code": 23000,
-                "api_message": submit_error or "Too Many Requests",
-                "raw_response": None,
-                "nonces": list(nonces),
-                "child_to_tx_hash": {},
-                "timing_ms": {"submit": (time.monotonic() - t_submit) * 1000.0},
-            }
-
-        if isinstance(last_send_tx_batch_exc_holder[0], ValueError) and "exceeds" in str(
-            last_send_tx_batch_exc_holder[0]
-        ):
-            for _ in range(len(nonces)):
-                try:
-                    batch_signer.nonce_manager.acknowledge_failure(api_key_index)
-                except Exception:  # noqa: BLE001
-                    pass
-            return {
-                "outcome": _LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED,
-                "tx_hashes": [],
-                "submitted_count": 0,
-                "accepted_count": 0,
-                "rejected_count": len(children),
-                "unknown_count": 0,
-                "api_code": None,
-                "api_message": submit_error or "WS sendtxbatch payload exceeds 64KB",
-                "raw_response": None,
-                "nonces": list(nonces),
-                "child_to_tx_hash": {},
-                "timing_ms": {"submit": (time.monotonic() - t_submit) * 1000.0},
-            }
-
-        if submit_error is not None and not sent_write:
-            # Local reject (oversize) or send() failed before the server
-            # could accept — treat like envelope reject: roll back nonces.
-            envelope_failure = _classify_send_tx_batch_envelope_failure(
-                last_send_tx_batch_exc_holder[0]
-                if last_send_tx_batch_exc_holder[0] is not None
-                else RuntimeError(submit_error)
-            )
-            for _ in range(len(nonces)):
-                try:
-                    batch_signer.nonce_manager.acknowledge_failure(api_key_index)
-                except Exception:  # noqa: BLE001
-                    pass
-            return {
-                "outcome": envelope_failure.get("outcome") or _LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED,
-                "tx_hashes": [],
-                "submitted_count": 0,
-                "accepted_count": 0,
-                "rejected_count": len(children),
-                "unknown_count": 0,
-                "api_code": envelope_failure.get("code"),
-                "api_message": envelope_failure.get("reason") or submit_error,
-                "raw_response": None,
-                "nonces": list(nonces),
-                "child_to_tx_hash": {},
-                "timing_ms": {"submit": (time.monotonic() - t_submit) * 1000.0},
-            }
-
-        if submit_error is not None:
-            # Transport / network exception during send_tx_batch.
-            # Inspect the exception for a definite Lighter backend
-            # code. If present, the outcome is concrete (e.g.
-            # INSUFFICIENT_MARGIN). Only genuine transport / parse
-            # failures (no backend code) get classified as AMBIGUOUS.
-            #
-            # Nonce policy (verified): when an envelope exception is
-            # raised (e.g. BadRequestException with code 21739), the
-            # Lighter backend has REJECTED the batch envelope before
-            # sequencing any of the contained transactions. The
-            # per-tx nonces are NOT consumed. We roll them back via
-            # ``acknowledge_failure`` so the next batch's reservation
-            # starts cleanly from the unchanged server counter.
-            #
-            # We classify from BOTH the original exception (which
-            # carries .body and .status) and the sanitized string.
-            envelope_failure = _classify_send_tx_batch_envelope_failure(
-                last_send_tx_batch_exc_holder[0]
-                if last_send_tx_batch_exc_holder[0] is not None
-                else RuntimeError(submit_error)
-            )
-            if not envelope_failure["ambiguity"]:
-                # Backend definitively rejected the batch envelope.
-                # Nonces were not consumed. Roll them back.
-                for _ in range(len(nonces)):
-                    try:
-                        batch_signer.nonce_manager.acknowledge_failure(
-                            api_key_index
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
-                return {
-                    "outcome": envelope_failure["outcome"],
-                    "tx_hashes": [],
-                    "submitted_count": len(children),
-                    "accepted_count": 0,
-                    "rejected_count": len(children),
-                    "unknown_count": 0,
-                    "api_code": envelope_failure["code"],
-                    "api_message": envelope_failure["reason"]
-                    or "Backend rejected the batch",
-                    "raw_response": None,
-                    "nonces": list(nonces),
-                    "child_to_tx_hash": {},
-                    "per_tx": [
-                        {
-                            "index": i,
-                            "client_order_index": int(ci),
-                            "status": _LIGHTER_PER_TX_API_REJECTED,
-                            "tx_hash": None,
-                            "reason": envelope_failure["reason"]
-                            or "Backend rejected the batch",
-                        }
-                        for i, ci in enumerate(client_order_indices)
-                    ],
-                }
-            # Genuine transport ambiguity. Do NOT rollback — the
-            # envelope MAY have been accepted by the backend and the
-            # nonces consumed.
-            #
-            # Special case: HTTP 429 / SDK BadRequestException carrying
-            # backend code 23000 is a definitive RATE_LIMITED signal,
-            # not ambiguity. Promote it.
-            #
-            # NOTE: ``exc`` is deleted by Python when its ``except``
-            # block ends, so the original exception is read from
-            # ``last_send_tx_batch_exc_holder`` — never from ``exc``.
-            transport_exc = last_send_tx_batch_exc_holder[0]
-            if transport_exc is None:
-                transport_exc = RuntimeError(submit_error)
-            backend_code_from_exc = _extract_backend_code_from_exception(transport_exc)
-            exc_status = (
-                getattr(transport_exc, "status", None)
-                or getattr(transport_exc, "status_code", None)
-            )
-            is_rate_limit = (
-                backend_code_from_exc == 23000
-                or exc_status == 429
-                or "Too Many Requests" in submit_error
-                or "ratelimit" in submit_error.lower()
-            )
-            if is_rate_limit:
-                # The L2 transactions for this batch never reached the
-                # Lighter sequencer — the envelope was rejected at the
-                # API layer. Roll back the local budget reservation
-                # so a future batch can use the slots.
-                budget.rollback(len(children))
-                # The volume quota was not consumed either (the txs
-                # never reached the sequencer), so release it back to
-                # the cross-process ledger.
-                if quota_ledger is not None and quota_reserved:
-                    quota_ledger.release(quota_reserved)
-                # Nonces were NOT consumed by the server because the
-                # batch envelope never reached the sequencer. Roll
-                # them back so the next batch's reservation starts
-                # cleanly from the unchanged server counter.
-                for _ in range(len(nonces)):
-                    try:
-                        batch_signer.nonce_manager.acknowledge_failure(api_key_index)
-                    except Exception:  # noqa: BLE001
-                        pass
-                # Sanitize the exception text — strip L1 addresses
-                # (the Lighter backend includes the L1Address in its
-                # 23000 body) and shorten to a stable, user-safe form.
-                sanitized_exc_msg = sanitize_lighter_message(submit_error)
-                return {
-                    "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
-                    "tx_hashes": [],
-                    "submitted_count": len(children),
-                    "accepted_count": 0,
-                    "rejected_count": 0,
-                    "unknown_count": 0,
-                    "api_code": 23000 if backend_code_from_exc == 23000 else None,
-                    "api_message": sanitized_exc_msg
-                    or "Too Many Requests: 40 requests per 60 second is allowed",
-                    "raw_response": None,
-                    "nonces": list(nonces),
-                    "child_to_tx_hash": {},
-                    "rate_limit_reason": "Too Many Requests: 40 requests per 60 second is allowed",
-                }
-            return {
-                "outcome": _LADDER_BATCH_OUTCOME_AMBIGUOUS,
-                "tx_hashes": [],
-                "submitted_count": len(children),
-                "accepted_count": 0,
-                "rejected_count": 0,
-                "unknown_count": len(children),
-                "api_code": None,
-                "api_message": submit_error,
-                "raw_response": None,
-                "nonces": list(nonces),
-                "child_to_tx_hash": {},
-                "ambiguity_reason": "transport exception during send_tx_batch; "
-                "nonces NOT rolled back per Lighter nonce contract",
-                "per_tx": [
-                    {
-                        "index": i,
-                        "client_order_index": int(ci),
-                        "status": _LIGHTER_PER_TX_UNKNOWN,
-                        "tx_hash": None,
-                        "reason": "transport exception",
-                    }
-                    for i, ci in enumerate(client_order_indices)
-                ],
-            }
-
-        # ------------------------------------------------------------------
-        # 4. Classify the envelope response.
-        # ------------------------------------------------------------------
-        api_code = getattr(api_response, "code", None)
-        api_message = str(getattr(api_response, "message", "") or "").strip()
-
-        try:
-            code_int = int(api_code) if api_code is not None else 0
-        except (TypeError, ValueError):
-            code_int = 0
-
-        # Per-tx classification using the SDK response shape. The
-        # response.tx_hash list maps 1:1 to submitted transactions;
-        # an absent / null entry marks a tx that the backend
-        # rejected at the API server level (e.g. maker-order margin
-        # check).
-        per_tx = _classify_send_tx_batch_per_tx(
-            client_order_indices=list(client_order_indices),
-            api_response=api_response,
-            envelope_code=code_int,
-            envelope_message=api_message,
-        )
-        response_tx_hashes = [
-            (entry.get("tx_hash") or "") for entry in per_tx
-        ]
-        accepted_count = sum(
-            1 for entry in per_tx
-            if entry.get("status") == _LIGHTER_PER_TX_API_ACCEPTED
-        )
-        rejected_count = sum(
-            1 for entry in per_tx
-            if entry.get("status") == _LIGHTER_PER_TX_API_REJECTED
-        )
-        unknown_count = sum(
-            1 for entry in per_tx
-            if entry.get("status") == _LIGHTER_PER_TX_UNKNOWN
-        )
-
-        # Map per-child client_order_index -> response tx_hash (may be None).
-        child_to_tx_hash: Dict[int, Optional[str]] = {
-            int(entry["client_order_index"]): entry.get("tx_hash")
-            for entry in per_tx
-        }
-
-        # Sanitize the message — strip L1 addresses, etc.
-        sanitized_msg = sanitize_lighter_message(api_message) if api_message else ""
-
-        # Lighter's success code is 200. Anything else is a batch-level
-        # rejection. Roll back nonces in that case.
-        if code_int == 23000:
-            for _ in range(len(nonces)):
-                try:
-                    batch_signer.nonce_manager.acknowledge_failure(api_key_index)
-                except Exception:  # noqa: BLE001
-                    pass
-            return {
-                "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
-                "tx_hashes": response_tx_hashes,
-                "submitted_count": len(children),
-                "accepted_count": 0,
-                "rejected_count": len(children),
-                "unknown_count": 0,
-                "api_code": code_int,
-                "api_message": sanitized_msg or "Too Many Requests",
-                "raw_response": api_response,
-                "nonces": list(nonces),
-                "child_to_tx_hash": child_to_tx_hash,
-                "per_tx": per_tx,
-            }
-        if code_int != 200:
-            # Envelope-level rejection (non-200, non-23000). Nonces
-            # were not consumed. Roll back.
-            for _ in range(len(nonces)):
-                try:
-                    batch_signer.nonce_manager.acknowledge_failure(api_key_index)
-                except Exception:  # noqa: BLE001
-                    pass
-            return {
-                "outcome": _LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED,
-                "tx_hashes": response_tx_hashes,
-                "submitted_count": len(children),
-                "accepted_count": 0,
-                "rejected_count": len(children),
-                "unknown_count": 0,
-                "api_code": code_int,
-                "api_message": sanitized_msg or "Exchange rejected the batch",
-                "raw_response": api_response,
-                "nonces": list(nonces),
-                "child_to_tx_hash": child_to_tx_hash,
-                "per_tx": per_tx,
-            }
-
-        # code_int == 200 — envelope accepted. Inspect per-tx outcomes.
-        #
-        # Definite per-tx rejections (e.g. insufficient margin on a
-        # maker order) cause the ladder to STOP. We do not send the
-        # next batch — the rejected children's reason (e.g. margin
-        # constraint) applies equally to remaining batches.
-        #
-        # Nonce policy on a 200 envelope with mixed outcomes:
-        #   * accepted txs: nonces CONSUMED server-side
-        #   * rejected (maker-API-rejection) txs: nonces NOT consumed
-        #     server-side (per official docs)
-        # We do NOT rollback any nonces. Future operations create a
-        # fresh SignerClient which fetches the current server nonce
-        # via ``_ensure_nonce``. No long-term state corruption.
-        #
-        # Choose the most severe definite outcome to report:
-        #   * any INSUFFICIENT_MARGIN  →  INSUFFICIENT_MARGIN
-        #   * any INVALID_ORDER       →  INVALID_ORDER
-        #   * any PRICE_TOO_FAR        →  PRICE_TOO_FAR_FROM_MARK
-        #   * any other REJECTED        →  EXCHANGE_REJECTED
-        #   * all ACCEPTED              →  SUCCESS
-        if rejected_count > 0:
-            # Pick the most specific outcome. Backend code per-tx is
-            # not in the response, so we map based on the envelope
-            # message body (if present) or fall back to a generic
-            # per-tx rejection (LADDER_BATCH_PARTIAL_PER_TX). The
-            # canonical ladder code is decided in the post-loop
-            # assembly; here we only pick the batch_outcome.
-            envelope_msg_lower = sanitized_msg.lower()
-            if "not enough margin" in envelope_msg_lower or "21739" in envelope_msg_lower:
-                batch_outcome = _LADDER_BATCH_OUTCOME_INSUFFICIENT_MARGIN
-            elif "price" in envelope_msg_lower and "far" in envelope_msg_lower:
-                batch_outcome = _LADDER_BATCH_OUTCOME_PRICE_TOO_FAR
-            elif "invalid" in envelope_msg_lower:
-                batch_outcome = _LADDER_BATCH_OUTCOME_INVALID_ORDER
-            else:
-                # Generic per-tx rejection. Mark this as a partial-per-tx
-                # stop so the ladder halts here; the canonical assembly
-                # will surface LADDER_BATCH_PARTIAL_PER_TX.
-                batch_outcome = _LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED
+        # The client MUST be created on the loop that uses it.  Prefer the
+        # holder: it builds lazily here (on this loop) and caches the
+        # client for every later batch of the same ladder.
+        if holder is not None:
+            batch_signer = holder.client
+        elif signer is not None:
+            batch_signer = signer
         else:
-            batch_outcome = _LADDER_BATCH_OUTCOME_SUCCESS
-
-        return {
-            "outcome": batch_outcome,
-            "tx_hashes": response_tx_hashes,
-            "submitted_count": len(children),
-            "accepted_count": accepted_count,
-            "rejected_count": rejected_count,
-            "unknown_count": unknown_count,
-            "api_code": code_int,
-            "api_message": sanitized_msg,
-            "raw_response": api_response,
-            "nonces": list(nonces),
-            "child_to_tx_hash": child_to_tx_hash,
-            "per_tx": per_tx,
-        }
+            batch_signer = _build_signer_client(credentials)
+        return await _submit_send_tx_batch_async(
+            credentials=credentials,
+            market=market,
+            side=side,
+            children=children,
+            client_order_indices=client_order_indices,
+            signer=batch_signer,
+            size_decimals=size_decimals,
+            price_decimals=price_decimals,
+            ws_session=ws_session,
+            cid=cid,
+        )
 
     # Wrap in the per-L1 sliding-window limiter (1 HTTP slot per
     # send_tx_batch). A 429 inside the envelope propagates through the
@@ -4026,6 +4337,15 @@ def _submit_send_tx_batch(
             "child_to_tx_hash": {},
             "ambiguity_reason": "transport exception",
         }
+
+
+# Remember the STOCK seam so the ladder's holder-loop helper can tell it
+# apart from a MOCKED seam (the upstream regression suite mocks this seam
+# with a plain callable that takes a narrower keyword set).  The check is
+# by identity: a MagicMock manufactures any attribute, so an attribute
+# probe would be truthy for a mock and would bypass the patched seam.
+_LIGHTER_STOCK_SUBMIT_SEND_TX_BATCH = _submit_send_tx_batch
+
 
 
 async def _submit_cancel_tx_batch_async(
@@ -4992,10 +5312,21 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             reason=sanitize_error_message(str(exc))[:120],
         )
 
+    # The SignerClient MUST be built on the event loop that uses it: the
+    # SDK creates an aiohttp.ClientSession in __init__, and aiohttp needs
+    # a live loop at construction AND at use. Building it here — in this
+    # synchronous function — raises "no running event loop" (and, from a
+    # caller that owns a loop, produces a client bound to the wrong loop,
+    # which fails later with "Event loop is closed").
+    #
+    # So the client is NOT built here. A holder is created instead and the
+    # client is built lazily inside the coroutine that signs and submits,
+    # cached there, and reused by every batch of this ladder — one client,
+    # one nonce manager, consecutive nonces across batch boundaries.
     t_sign_client = time.monotonic()
-    ladder_signer = _build_signer_client(credentials)
+    ladder_signer_holder = _LighterSignerHolder(credentials)
     _ladder_log(
-        cid, "signer_ready",
+        cid, "signer_deferred",
         dt_ms=(time.monotonic() - t_sign_client) * 1000.0,
         total_ms=(time.monotonic() - t0) * 1000.0,
         transport=transport,
@@ -5037,236 +5368,276 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     chunk_size = _lighter_ladder_chunk_size(transport, budget)
 
     chunk_starts = list(range(0, len(children), chunk_size))
+
+    # ------------------------------------------------------------------
+    # Batch loop.
+    #
+    # Every batch of this ladder must run on ONE event loop with ONE
+    # SignerClient:
+    #
+    #   * the client owns an aiohttp session, which aiohttp binds to the
+    #     loop that created it, so construction and use must share a loop;
+    #   * the SDK's nonce counter lives on the client, so one client
+    #     across all batches keeps the nonces strictly consecutive.
+    #
+    # The holder owns a dedicated loop in its own worker thread. The
+    # batches are submitted onto that loop one after another, so the
+    # whole ladder shares one loop and one client, and the client is
+    # closed on that same loop when the ladder finishes.
+    #
+    # The submit call itself stays on the established synchronous seam
+    # ``_submit_send_tx_batch`` so that the existing (and upstream)
+    # test/mocking contract of that seam is preserved.
+    # ------------------------------------------------------------------
     try:
-      for batch_index, start in enumerate(chunk_starts):
-        # Preventive pacing — only sleep between batches, not before
-        # the first one and never after the last batch.
-        if batch_index > 0:
-            time.sleep(LIGHTER_SEND_TX_BATCH_PAUSE_SECONDS)
-        chunk_children = children[start:start + chunk_size]
-        chunk_indices = client_order_indices[start:start + chunk_size]
+        for batch_index, start in enumerate(chunk_starts):
+            # Preventive pacing — only sleep between batches, not before
+            # the first one and never after the last batch.
+            #
+            # ``time.sleep`` is safe here: this thread is NOT the loop
+            # that owns the client (the holder's worker thread is), so
+            # blocking it does not stall the client or the WS keepalive.
+            if batch_index > 0:
+                time.sleep(LIGHTER_SEND_TX_BATCH_PAUSE_SECONDS)
+            chunk_children = children[start:start + chunk_size]
+            chunk_indices = client_order_indices[start:start + chunk_size]
 
-        t_batch = time.monotonic()
-        try:
-            outcome = _submit_send_tx_batch(
-                credentials=credentials,
-                market=market,
-                side=requested_side,
-                children=chunk_children,
-                client_order_indices=chunk_indices,
-                signer=ladder_signer,
-                ws_session=ws_session,
-                cid=cid,
+            t_batch = time.monotonic()
+            # Per-L1 sliding-window pacing: ONE HTTP slot per
+            # send_tx_batch.  The slot is acquired HERE, on the ladder
+            # thread, because ``acquire()`` blocks and the holder's
+            # owning loop must stay free to service the client.
+            #
+            # This is the same limiter the stock seam applies; acquiring
+            # it here keeps that pacing while the actual request runs
+            # on the owning loop.
+            _get_lighter_limiter(credentials).acquire()
+            # The submit runs on the holder's owning loop so the client
+            # is constructed, used and closed on the SAME loop.
+            outcome = ladder_signer_holder.run(
+                lambda: _submit_ladder_batch_on_holder_loop(
+                    credentials=credentials,
+                    market=market,
+                    side=requested_side,
+                    children=chunk_children,
+                    client_order_indices=chunk_indices,
+                    signer_holder=ladder_signer_holder,
+                    size_decimals=size_decimals,
+                    price_decimals=price_decimals,
+                    ws_session=ws_session,
+                    cid=cid,
+                ),
             )
-        except TypeError as exc:
-            if "unexpected keyword" not in str(exc):
-                raise
-            outcome = _submit_send_tx_batch(
-                credentials=credentials,
-                market=market,
-                side=requested_side,
-                children=chunk_children,
-                client_order_indices=chunk_indices,
+            batch_dt_ms = (time.monotonic() - t_batch) * 1000.0
+            _ladder_log(
+                cid, "batch_submit",
+                dt_ms=batch_dt_ms,
+                total_ms=(time.monotonic() - t0) * 1000.0,
+                batch_index=batch_index,
+                transport=transport,
+                n=len(chunk_children),
+                outcome=outcome.get("outcome"),
             )
-        batch_dt_ms = (time.monotonic() - t_batch) * 1000.0
-        _ladder_log(
-            cid, "batch_submit",
-            dt_ms=batch_dt_ms,
-            total_ms=(time.monotonic() - t0) * 1000.0,
-            batch_index=batch_index,
-            transport=transport,
-            n=len(chunk_children),
-            outcome=outcome.get("outcome"),
-        )
 
-        # Stamp the batch record with the per-batch trail. The record
-        # carries BOTH the agent's per-tx classification AND the
-        # authoritative reconciliation outcome below.
-        per_tx_outcomes = list(outcome.get("per_tx") or [])
-        accepted_count = int(outcome.get("accepted_count") or 0)
-        rejected_count = int(outcome.get("rejected_count") or 0)
-        unknown_count = int(outcome.get("unknown_count") or 0)
-        batch_records.append({
-            "batch_index": batch_index,
-            "client_order_indices": list(chunk_indices),
-            "nonces": list(outcome.get("nonces") or []),
-            "submitted": len(chunk_children),
-            "requested": len(chunk_children),
-            "accepted": accepted_count,
-            "rejected": rejected_count,
-            "unknown": unknown_count,
-            "tx_hashes": list(outcome.get("tx_hashes") or []),
-            "per_tx": per_tx_outcomes,
-            "api_code": outcome.get("api_code"),
-            "api_message": outcome.get("api_message"),
-            "reason": outcome.get("reason") or outcome.get("api_message") or "",
-            "transport": transport,
-            "timing_ms": {"batch": batch_dt_ms, **(outcome.get("timing_ms") or {})},
-        })
-        rejected_child_count += rejected_count
-        uncertain_child_count += unknown_count
-        outcome_kind = outcome.get("outcome")
-        if outcome_kind == _LADDER_BATCH_OUTCOME_RATE_LIMITED:
-            rejected_child_count += max(0, len(chunk_children) - rejected_count - unknown_count)
-        elif outcome_kind == _LADDER_BATCH_OUTCOME_AMBIGUOUS:
-            uncertain_child_count += max(0, len(chunk_children) - rejected_count - unknown_count)
+            # Stamp the batch record with the per-batch trail. The record
+            # carries BOTH the agent's per-tx classification AND the
+            # authoritative reconciliation outcome below.
+            per_tx_outcomes = list(outcome.get("per_tx") or [])
+            accepted_count = int(outcome.get("accepted_count") or 0)
+            rejected_count = int(outcome.get("rejected_count") or 0)
+            unknown_count = int(outcome.get("unknown_count") or 0)
+            batch_records.append({
+                "batch_index": batch_index,
+                "client_order_indices": list(chunk_indices),
+                "nonces": list(outcome.get("nonces") or []),
+                "submitted": len(chunk_children),
+                "requested": len(chunk_children),
+                "accepted": accepted_count,
+                "rejected": rejected_count,
+                "unknown": unknown_count,
+                "tx_hashes": list(outcome.get("tx_hashes") or []),
+                "per_tx": per_tx_outcomes,
+                "api_code": outcome.get("api_code"),
+                "api_message": outcome.get("api_message"),
+                "reason": outcome.get("reason") or outcome.get("api_message") or "",
+                "transport": transport,
+                "timing_ms": {"batch": batch_dt_ms, **(outcome.get("timing_ms") or {})},
+            })
+            rejected_child_count += rejected_count
+            uncertain_child_count += unknown_count
+            outcome_kind = outcome.get("outcome")
+            if outcome_kind == _LADDER_BATCH_OUTCOME_RATE_LIMITED:
+                rejected_child_count += max(0, len(chunk_children) - rejected_count - unknown_count)
+            elif outcome_kind == _LADDER_BATCH_OUTCOME_AMBIGUOUS:
+                uncertain_child_count += max(0, len(chunk_children) - rejected_count - unknown_count)
 
-        # ------------------------------------------------------------------
-        # Outcome dispatch.
-        #
-        # The agent only continues to the next batch when the current
-        # batch has a SAFE per-tx state — i.e. every submitted child
-        # is API_ACCEPTED. Anything else stops the ladder:
-        #
-        #   SUCCESS / API_ACCEPTED for every child  →  continue.
-        #   SUCCESS with any UNKNOWN child           →  STOP and
-        #                                            reconcile THIS
-        #                                            batch. We have
-        #                                            no native signal
-        #                                            that proves the
-        #                                            child landed; do
-        #                                            not send more
-        #                                            batches whose
-        #                                            fate we cannot
-        #                                            reason about.
-        #   INSUFFICIENT_MARGIN / INVALID_ORDER      →  STOP.
-        #   PRICE_TOO_FAR_FROM_MARK
-        #   EXCHANGE_REJECTED                       →  STOP.
-        #   RATE_LIMITED                            →  STOP.
-        #   AMBIGUOUS (genuine transport)            →  STOP.
-        # ------------------------------------------------------------------
-        # ``ok`` is True if reconciliation should run over this batch
-        # (i.e. any children MIGHT have landed). This is independent
-        # of the outcome dispatch decision.
-        per_tx_outcomes_list = list(outcome.get("per_tx") or [])
-        per_tx_statuses = [p.get("status") for p in per_tx_outcomes_list]
-        api_rejected_count = sum(
-            1 for s in per_tx_statuses
-            if s == _LIGHTER_PER_TX_API_REJECTED
-        )
-        unknown_count = sum(
-            1 for s in per_tx_statuses
-            if s == _LIGHTER_PER_TX_UNKNOWN
-        )
-        # ``ok`` for reconciliation: true if at least one child has a
-        # tx_hash that the API signed off on. UNKNOWN children are also
-        # worth reconciling because they MIGHT have landed.
-        batch_records[-1]["ok"] = (
-            accepted_count > 0
-            or api_rejected_count > 0
-            or unknown_count > 0
-        )
-        # Phase 5.1: children the exchange explicitly REJECTED cannot
-        # land, so they are excluded from the reconciliation expected
-        # set. Including them would make the read-after-write pass wait
-        # out its full deadline for children that will never appear —
-        # turning a definite rejection into a false "pending" verdict.
-        rejected_indices = [
-            int(idx)
-            for idx, status in zip(chunk_indices, per_tx_statuses)
-            if status == _LIGHTER_PER_TX_API_REJECTED
-        ]
-        batch_records[-1]["api_rejected_client_order_indices"] = rejected_indices
-        if rejected_indices:
-            batch_records[-1]["ok"] = False
-        # Always set the batch-level reason to the per-tx outcome
-        # (so the canonical ledger tells the user what happened).
-        batch_records[-1]["reason"] = outcome_kind.upper()
+            # ------------------------------------------------------------------
+            # Outcome dispatch.
+            #
+            # The agent only continues to the next batch when the current
+            # batch has a SAFE per-tx state — i.e. every submitted child
+            # is API_ACCEPTED. Anything else stops the ladder:
+            #
+            #   SUCCESS / API_ACCEPTED for every child  →  continue.
+            #   SUCCESS with any UNKNOWN child           →  STOP and
+            #                                            reconcile THIS
+            #                                            batch. We have
+            #                                            no native signal
+            #                                            that proves the
+            #                                            child landed; do
+            #                                            not send more
+            #                                            batches whose
+            #                                            fate we cannot
+            #                                            reason about.
+            #   INSUFFICIENT_MARGIN / INVALID_ORDER      →  STOP.
+            #   PRICE_TOO_FAR_FROM_MARK
+            #   EXCHANGE_REJECTED                       →  STOP.
+            #   RATE_LIMITED                            →  STOP.
+            #   AMBIGUOUS (genuine transport)            →  STOP.
+            # ------------------------------------------------------------------
+            # ``ok`` is True if reconciliation should run over this batch
+            # (i.e. any children MIGHT have landed). This is independent
+            # of the outcome dispatch decision.
+            per_tx_outcomes_list = list(outcome.get("per_tx") or [])
+            per_tx_statuses = [p.get("status") for p in per_tx_outcomes_list]
+            api_rejected_count = sum(
+                1 for s in per_tx_statuses
+                if s == _LIGHTER_PER_TX_API_REJECTED
+            )
+            unknown_count = sum(
+                1 for s in per_tx_statuses
+                if s == _LIGHTER_PER_TX_UNKNOWN
+            )
+            # ``ok`` for reconciliation: true if at least one child has a
+            # tx_hash that the API signed off on. UNKNOWN children are also
+            # worth reconciling because they MIGHT have landed.
+            batch_records[-1]["ok"] = (
+                accepted_count > 0
+                or api_rejected_count > 0
+                or unknown_count > 0
+            )
+            # Phase 5.1: children the exchange explicitly REJECTED cannot
+            # land, so they are excluded from the reconciliation expected
+            # set. Including them would make the read-after-write pass wait
+            # out its full deadline for children that will never appear —
+            # turning a definite rejection into a false "pending" verdict.
+            rejected_indices = [
+                int(idx)
+                for idx, status in zip(chunk_indices, per_tx_statuses)
+                if status == _LIGHTER_PER_TX_API_REJECTED
+            ]
+            batch_records[-1]["api_rejected_client_order_indices"] = rejected_indices
+            if rejected_indices:
+                batch_records[-1]["ok"] = False
+            # Always set the batch-level reason to the per-tx outcome
+            # (so the canonical ledger tells the user what happened).
+            batch_records[-1]["reason"] = outcome_kind.upper()
 
-        # ------------------------------------------------------------------
-        # Continue / STOP decision
-        # ------------------------------------------------------------------
-        # Continue only when every child has API_ACCEPTED status. Any
-        # UNKNOWN or API_REJECTED status in the batch triggers STOP.
-        all_api_accepted = (
-            accepted_count == len(chunk_children)
-            and api_rejected_count == 0
-            and unknown_count == 0
-        )
+            # ------------------------------------------------------------------
+            # Continue / STOP decision
+            # ------------------------------------------------------------------
+            # Continue only when every child has API_ACCEPTED status. Any
+            # UNKNOWN or API_REJECTED status in the batch triggers STOP.
+            all_api_accepted = (
+                accepted_count == len(chunk_children)
+                and api_rejected_count == 0
+                and unknown_count == 0
+            )
 
-        if outcome_kind == _LADDER_BATCH_OUTCOME_SUCCESS and not all_api_accepted:
-            # The envelope returned 200, but at least one child is
-            # UNKNOWN or API_REJECTED. STOP — sending more batches
-            # whose outcome we cannot reason about compounds risk.
-            # Reconciliation will tell us which children actually
-            # landed.
-            submitted_batch_count += 1
-            if api_rejected_count > 0 and unknown_count == 0:
+            if outcome_kind == _LADDER_BATCH_OUTCOME_SUCCESS and not all_api_accepted:
+                # The envelope returned 200, but at least one child is
+                # UNKNOWN or API-REJECTED. STOP — sending more batches
+                # whose outcome we cannot reason about compounds risk.
+                # Reconciliation will tell us which children actually
+                # landed.
+                submitted_batch_count += 1
+                if api_rejected_count > 0 and unknown_count == 0:
+                    stop_reason = {
+                        "code": "LADDER_BATCH_API_REJECTED",
+                        "outcome": outcome_kind,
+                        "message": (
+                            outcome.get("api_message")
+                            or f"{api_rejected_count} of {len(chunk_children)} children API-rejected"
+                        ),
+                        "raw_code": outcome.get("api_code"),
+                    }
+                else:
+                    stop_reason = {
+                        "code": "LADDER_BATCH_PER_TX_UNKNOWN",
+                        "outcome": outcome_kind,
+                        "message": (
+                            f"{unknown_count} of {len(chunk_children)} children UNKNOWN after envelope 200; "
+                            "stopping for reconciliation"
+                        ),
+                        "raw_code": outcome.get("api_code"),
+                    }
+                break
+            if outcome_kind == _LADDER_BATCH_OUTCOME_SUCCESS:
+                submitted_batch_count += 1
+                # accepted_count is filled in by the reconciliation pass
+                # below — we do NOT trust the response tx_hash list as
+                # proof of on-chain landing.
+                continue
+            if outcome_kind == _LADDER_BATCH_OUTCOME_RATE_LIMITED:
+                submitted_batch_count += 1  # write was attempted
                 stop_reason = {
-                    "code": "LADDER_BATCH_API_REJECTED",
-                    "outcome": outcome_kind,
-                    "message": (
-                        outcome.get("api_message")
-                        or f"{api_rejected_count} of {len(chunk_children)} children API-rejected"
-                    ),
+                    "code": "RATE_LIMITED",
+                    "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
+                    "message": outcome.get("api_message") or "Too Many Requests",
                     "raw_code": outcome.get("api_code"),
                 }
-            else:
+                break
+            if outcome_kind == _LADDER_BATCH_OUTCOME_INSUFFICIENT_MARGIN:
+                submitted_batch_count += 1
+                batch_records[-1]["reason"] = "INSUFFICIENT_MARGIN"
                 stop_reason = {
-                    "code": "LADDER_BATCH_PER_TX_UNKNOWN",
-                    "outcome": outcome_kind,
-                    "message": (
-                        f"{unknown_count} of {len(chunk_children)} children UNKNOWN after envelope 200; "
-                        "stopping for reconciliation"
-                    ),
+                    "code": "INSUFFICIENT_MARGIN",
+                    "outcome": _LADDER_BATCH_OUTCOME_INSUFFICIENT_MARGIN,
+                    "message": outcome.get("api_message") or "not enough margin",
                     "raw_code": outcome.get("api_code"),
                 }
-            break
-        if outcome_kind == _LADDER_BATCH_OUTCOME_SUCCESS:
+                break
+            if outcome_kind in (
+                _LADDER_BATCH_OUTCOME_INVALID_ORDER,
+                _LADDER_BATCH_OUTCOME_PRICE_TOO_FAR,
+                _LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED,
+            ):
+                submitted_batch_count += 1
+                stop_reason = {
+                    "code": outcome_kind.upper(),
+                    "outcome": outcome_kind,
+                    "message": outcome.get("api_message")
+                    or "Exchange rejected the batch",
+                    "raw_code": outcome.get("api_code"),
+                }
+                break
+            # AMBIGUOUS (transport / sign / nonce reservation failure)
             submitted_batch_count += 1
-            # accepted_count is filled in by the reconciliation pass
-            # below — we do NOT trust the response tx_hash list as
-            # proof of on-chain landing.
-            continue
-        if outcome_kind == _LADDER_BATCH_OUTCOME_RATE_LIMITED:
-            submitted_batch_count += 1  # write was attempted
+            batch_records[-1]["ambiguity_reason"] = outcome.get(
+                "ambiguity_reason", "transport exception"
+            )
             stop_reason = {
-                "code": "RATE_LIMITED",
-                "outcome": _LADDER_BATCH_OUTCOME_RATE_LIMITED,
-                "message": outcome.get("api_message") or "Too Many Requests",
-                "raw_code": outcome.get("api_code"),
-            }
-            break
-        if outcome_kind == _LADDER_BATCH_OUTCOME_INSUFFICIENT_MARGIN:
-            submitted_batch_count += 1
-            batch_records[-1]["reason"] = "INSUFFICIENT_MARGIN"
-            stop_reason = {
-                "code": "INSUFFICIENT_MARGIN",
-                "outcome": _LADDER_BATCH_OUTCOME_INSUFFICIENT_MARGIN,
-                "message": outcome.get("api_message") or "not enough margin",
-                "raw_code": outcome.get("api_code"),
-            }
-            break
-        if outcome_kind in (
-            _LADDER_BATCH_OUTCOME_INVALID_ORDER,
-            _LADDER_BATCH_OUTCOME_PRICE_TOO_FAR,
-            _LADDER_BATCH_OUTCOME_EXCHANGE_REJECTED,
-        ):
-            submitted_batch_count += 1
-            stop_reason = {
-                "code": outcome_kind.upper(),
-                "outcome": outcome_kind,
+                "code": "LADDER_BATCH_AMBIGUOUS",
+                "outcome": _LADDER_BATCH_OUTCOME_AMBIGUOUS,
                 "message": outcome.get("api_message")
-                or "Exchange rejected the batch",
+                or outcome.get("ambiguity_reason")
+                or "Ambiguous batch outcome",
                 "raw_code": outcome.get("api_code"),
             }
             break
-        # AMBIGUOUS (transport / sign / nonce reservation failure)
-        submitted_batch_count += 1
-        batch_records[-1]["ambiguity_reason"] = outcome.get(
-            "ambiguity_reason", "transport exception"
-        )
-        stop_reason = {
-            "code": "LADDER_BATCH_AMBIGUOUS",
-            "outcome": _LADDER_BATCH_OUTCOME_AMBIGUOUS,
-            "message": outcome.get("api_message")
-            or outcome.get("ambiguity_reason")
-            or "Ambiguous batch outcome",
-            "raw_code": outcome.get("api_code"),
-        }
-        break
 
     finally:
+        # Close the SignerClient ON the loop that built and used it, then
+        # stop that loop.  The holder owns both, and the close must happen
+        # on the owning loop - closing the aiohttp session from any other
+        # loop would leak it (and raise "Event loop is closed").
+        #
+        # This runs on EVERY exit path: success, a stop condition, and an
+        # exception.
+        try:
+            ladder_signer_holder.close()
+        except Exception:  # noqa: BLE001
+            pass
         if ws_session is not None:
             try:
                 closer = getattr(ws_session, "close", None)
