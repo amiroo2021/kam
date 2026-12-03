@@ -194,3 +194,69 @@ class TestMenuPartition:
         assert kb["ok"], kb.get("error")
         assert set(kb["exchanges"]) == {"lighter", "reya"}
         assert kb.get("keyboard") == "/trade"
+
+class TestRuntimeSyncScope:
+    """An install into an ISOLATED root must not mutate the LIVE trees.
+
+    Regression: ``installer.py`` resolved the live web service roots from
+    the RUNNING services and synced the repo's ``plugins/trade`` into them
+    unconditionally.  Because the live roots are resolved from the running
+    system and not from ``--hermes-root``, a TEST install into a temporary
+    directory overwrote the PRODUCTION agents with whatever the test
+    worktree happened to contain.  Running the installer test suite from a
+    worktree at an older commit silently reverted the deployed agents.
+    """
+
+    def test_live_roots_include_gateway_and_web_trees(self, tmp_path: Path) -> None:
+        """The live-root set is what the guard compares against."""
+        import installer as _pkg  # noqa: PLC0415
+        import importlib
+        INST = importlib.import_module("installer.installer")
+
+        tree = _make_tree(
+            tmp_path / "live",
+            trade_exchanges=["lighter"],
+            spot_exchanges=[],
+        )
+        # The helper is a module-level function so it can be unit-tested
+        # without a live system.
+        live_roots = INST._live_runtime_roots(
+            plugin_root=tree,
+            web_plugin_roots={"webtrade.service": tree},
+        )
+        assert tree.parent.parent.resolve() in live_roots
+
+    def test_isolated_root_is_not_a_live_root(self, tmp_path: Path) -> None:
+        """A temp root is never a live root, so live trees are skipped."""
+        import installer as _pkg  # noqa: PLC0415
+        import importlib
+        INST = importlib.import_module("installer.installer")
+
+        live = tmp_path / "live"
+        isolated = tmp_path / "isolated"
+        live.mkdir(parents=True, exist_ok=True)
+        isolated.mkdir(parents=True, exist_ok=True)
+        live_roots = INST._live_runtime_roots(
+            plugin_root=live / "plugins" / "trade",
+            web_plugin_roots={"webtrade.service": live / "plugins" / "trade"},
+        )
+        assert isolated.resolve() not in live_roots
+        assert live.resolve() in live_roots
+
+    def test_sync_decision(self, tmp_path: Path) -> None:
+        """The decision helper must allow live installs and block others."""
+        import installer as _pkg  # noqa: PLC0415
+        import importlib
+        INST = importlib.import_module("installer.installer")
+
+        live = tmp_path / "live"
+        isolated = tmp_path / "isolated"
+        live.mkdir(parents=True, exist_ok=True)
+        isolated.mkdir(parents=True, exist_ok=True)
+        live_roots = INST._live_runtime_roots(
+            plugin_root=live / "plugins" / "trade",
+            web_plugin_roots={"webtrade.service": live / "plugins" / "trade"},
+        )
+        assert INST._should_sync_live_trees(None, live_roots) is True
+        assert INST._should_sync_live_trees(live, live_roots) is True
+        assert INST._should_sync_live_trees(isolated, live_roots) is False

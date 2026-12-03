@@ -32,7 +32,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Any, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -273,14 +273,41 @@ def cmd_install(args: argparse.Namespace) -> int:
             from runtime_sync import sync_plugin_tree as _sync_plugin_tree
 
             repo_root = Path(__file__).resolve().parent.parent
+            # A LIVE root is any tree the running system actually serves:
+            # the gateway's own plugins/trade tree, or a web service's tree.
+            # An install into an ISOLATED root (a test install, a staging
+            # root) must not write into ANY of them — the live trees are
+            # resolved from the RUNNING services, so syncing them
+            # unconditionally makes a test run overwrite PRODUCTION agents
+            # with whatever the repo happens to contain.
+            live_roots = _live_runtime_roots(
+                plugin_root=effective.plugin_root,
+                web_plugin_roots=effective.web_plugin_roots,
+            )
+            requested_root = Path(hermes_root).resolve() if hermes_root is not None else None
+            sync_live_trees = _should_sync_live_trees(requested_root, live_roots)
             targets = []
             if effective.plugin_root is not None:
-                targets.append(effective.plugin_root.parent.parent)
+                tree = effective.plugin_root.parent.parent
+                if sync_live_trees:
+                    targets.append(tree)
+                else:
+                    print(
+                        f"runtime sync: skipping live gateway tree {tree} "
+                        f"(installing into {requested_root}, which is not a live root)"
+                    )
             for web_root in effective.web_plugin_roots.values():
-                if web_root is not None:
-                    tree = web_root.parent.parent
-                    if tree not in targets:
-                        targets.append(tree)
+                if web_root is None:
+                    continue
+                tree = web_root.parent.parent
+                if not sync_live_trees:
+                    print(
+                        f"runtime sync: skipping live web tree {tree} "
+                        f"(installing into {requested_root}, which is not a live root)"
+                    )
+                    continue
+                if tree not in targets:
+                    targets.append(tree)
             sync_reports = []
             for tree in targets:
                 rep = _sync_plugin_tree(repo_root, tree, dry_run=dry_run)
@@ -574,6 +601,45 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+
+
+def _live_runtime_roots(
+    *,
+    plugin_root: Optional[Path],
+    web_plugin_roots: Dict[str, Optional[Path]],
+) -> Set[Path]:
+    """Return the trees the RUNNING system actually serves.
+
+    A live root is any tree a running process imports ``plugins/trade``
+    from: the gateway's own tree, or a web service's tree.  The live roots
+    are resolved from the RUNNING services, NOT from ``--hermes-root``.
+    """
+    roots: Set[Path] = set()
+    if plugin_root is not None:
+        roots.add(Path(plugin_root).parent.parent.resolve())
+    for web_root in (web_plugin_roots or {}).values():
+        if web_root is not None:
+            roots.add(Path(web_root).parent.parent.resolve())
+    return roots
+
+
+def _should_sync_live_trees(
+    requested_root: Optional[Path],
+    live_roots: Set[Path],
+) -> bool:
+    """Decide whether the live runtime trees may be synced.
+
+    An install into an ISOLATED root (a test install, a staging tree) must
+    never write into a live tree: the live trees are resolved from the
+    running system, so syncing them unconditionally makes a test run
+    overwrite the PRODUCTION agents with whatever the repo happens to
+    contain.  An install with no explicit root targets the live system, and
+    an install whose explicit root IS a live root is a live deploy.
+    """
+    if requested_root is None:
+        return True
+    return Path(requested_root).resolve() in live_roots
+
 
 def main(argv: List[str]) -> int:
     """Dispatch based on the action (install/verify/uninstall)."""
