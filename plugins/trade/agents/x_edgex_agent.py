@@ -78,6 +78,23 @@ _EDGEX_LADDER_RATE_LIMIT_MAX_RETRIES = 3
 # Live EdgeX returns ORDER_MAX_ACTIVE_ORDER_COUNT_LIMIT_EXCEED at 200
 # open orders per account (account-wide, not per symbol).
 _EDGEX_MAX_ACTIVE_ORDERS_PER_ACCOUNT = 200
+# cancelOrderById accepts orderIdList. Official max length is unpublished
+# (SDK wraps a single id). Default 50 is configurable, not a venue guarantee.
+# EDGEX_CANCEL_BATCH_SIZE in the environment overrides the default.
+_EDGEX_CANCEL_BATCH_SIZE_DEFAULT = 50
+_EDGEX_CANCEL_BATCH_PAUSE_S = 0.2
+_EDGEX_CANCEL_RATE_LIMIT_BACKOFF_S = 1.0
+_EDGEX_CANCEL_RATE_LIMIT_MAX_RETRIES = 4
+_EDGEX_CANCEL_REQUEST_TIMEOUT_S = 20.0
+_EDGEX_CANCEL_PATH = "/api/v2/private/order/cancelOrderById"
+_EDGEX_BATCH_SIZE_ERROR_TOKENS = (
+    "batch size",
+    "orderidlist",
+    "list too long",
+    "max size",
+    "too large",
+    "payload too large",
+)
 
 
 def _env() -> Dict[str, str]:
@@ -592,6 +609,375 @@ def _cancel_order_by_id(creds: Mapping[str, str], order_id: str) -> Dict[str, An
         _run_async(client.close())
 
 
+def _row_order_type(row: Mapping[str, Any]) -> str:
+    return str(row.get("type") or row.get("orderType") or row.get("order_type") or "").upper()
+
+
+def _matches_cancel_order_type(row: Mapping[str, Any], wanted: str) -> bool:
+    token = str(wanted or "").strip().upper().replace("%20", " ").replace(" ", "_")
+    if not token:
+        return True
+    actual = _row_order_type(row).replace(" ", "_")
+    if not actual:
+        return token in {"LIMIT", "LIMIT_ORDER"}
+    if token in actual or actual in token:
+        return True
+    if token == "LIMIT" and "LIMIT" in actual and "STOP" not in actual and "TAKE" not in actual:
+        return True
+    return False
+
+
+def _select_cancel_targets(
+    rows: List[Dict[str, Any]],
+    *,
+    contract_id: str,
+    side: str,
+    order_type: str = "",
+) -> List[Dict[str, Any]]:
+    want_side = str(side or "").strip().lower()
+    selected: List[Dict[str, Any]] = []
+    for row in rows:
+        if str(row.get("contractId") or "") != str(contract_id):
+            continue
+        if str(row.get("side") or "").strip().lower() != want_side:
+            continue
+        if not _matches_cancel_order_type(row, order_type):
+            continue
+        oid = str(row.get("id") or "").strip()
+        if not oid:
+            continue
+        selected.append(row)
+    return selected
+
+
+def _edgex_cancel_success(raw: Any) -> bool:
+    if not isinstance(raw, Mapping):
+        return False
+    code = raw.get("code")
+    return code in (None, "SUCCESS", "success", 0, "0")
+
+
+def _cancel_batch_size() -> int:
+    raw = str(_env().get("EDGEX_CANCEL_BATCH_SIZE") or "").strip()
+    try:
+        value = int(raw) if raw else _EDGEX_CANCEL_BATCH_SIZE_DEFAULT
+    except (TypeError, ValueError):
+        value = _EDGEX_CANCEL_BATCH_SIZE_DEFAULT
+    return max(1, min(value, _EDGEX_MAX_ACTIVE_ORDERS_PER_ACCOUNT))
+
+
+def _is_batch_size_error(exc: BaseException) -> bool:
+    text = str(exc or "").lower()
+    return any(token in text for token in _EDGEX_BATCH_SIZE_ERROR_TOKENS)
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    text = str(exc or "").lower()
+    return "timeout" in text or "timed out" in text
+
+
+def _extract_acked_ids(raw: Any, submitted: List[str]) -> List[str]:
+    """IDs the venue acknowledged as cancelled. Empty if the payload is opaque."""
+    if not _edgex_cancel_success(raw):
+        return []
+    if not isinstance(raw, Mapping):
+        return []
+    data = raw.get("data") if isinstance(raw.get("data"), Mapping) else raw
+    collected: List[str] = []
+    if isinstance(data, Mapping):
+        for key in ("orderIdList", "successOrderIdList", "cancelledOrderIdList", "orderIds"):
+            value = data.get(key)
+            if isinstance(value, list):
+                collected.extend(str(x).strip() for x in value if str(x).strip())
+        single = data.get("orderId") or data.get("id")
+        if single:
+            collected.append(str(single).strip())
+    # SUCCESS with no per-id list: treat the submitted chunk as API-acked.
+    if not collected:
+        return list(submitted)
+    submitted_set = set(submitted)
+    return [oid for oid in collected if oid in submitted_set]
+
+
+async def _cancel_id_batch(client: Any, account_id: str, order_ids: List[str]) -> Any:
+    """POST cancelOrderById with orderIdList. Never cancelAllOrder."""
+    return await asyncio.wait_for(
+        client.async_client.make_authenticated_request(
+            method="POST",
+            path=_EDGEX_CANCEL_PATH,
+            data={"accountId": str(account_id), "orderIdList": list(order_ids)},
+        ),
+        timeout=_EDGEX_CANCEL_REQUEST_TIMEOUT_S,
+    )
+
+
+async def _cancel_ids_on_client(
+    client: Any,
+    account_id: str,
+    order_ids: List[str],
+    on_progress: Any = None,
+    *,
+    still_open: Any = None,
+    batch_size: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Cancel ids in configurable chunks with split-on-reject and timeout reconcile."""
+    batches: List[Dict[str, Any]] = []
+    pending = [oid for oid in order_ids if oid]
+    total = len(pending)
+    processed = 0
+    size = max(1, int(batch_size or _cancel_batch_size()))
+
+    def _emit(done: int) -> None:
+        if callable(on_progress):
+            try:
+                on_progress({"done": min(done, total), "total": total, "batch_index": max(0, len(batches) - 1)})
+            except Exception:
+                pass
+
+    async def _submit_chunk(chunk: List[str], current_size: int) -> None:
+        nonlocal processed
+        if not chunk:
+            return
+        if len(chunk) > current_size:
+            for i in range(0, len(chunk), current_size):
+                await _submit_chunk(chunk[i : i + current_size], current_size)
+            return
+        attempt = 0
+        while True:
+            try:
+                raw = await _cancel_id_batch(client, account_id, chunk)
+                if not _edgex_cancel_success(raw):
+                    msg = ""
+                    if isinstance(raw, Mapping):
+                        msg = str(raw.get("msg") or raw.get("code") or "cancel failed")
+                    raise RuntimeError(msg or "cancel failed")
+                acked = _extract_acked_ids(raw, chunk)
+                batches.append(
+                    {
+                        "batch_index": len(batches),
+                        "submitted": len(chunk),
+                        "accepted": len(acked),
+                        "ok": True,
+                        "order_ids": list(chunk),
+                        "acked_ids": acked,
+                        "error": None,
+                        "rate_limited": False,
+                    }
+                )
+                processed += len(chunk)
+                _emit(processed)
+                return
+            except Exception as exc:  # noqa: BLE001
+                if _is_batch_size_error(exc) and len(chunk) > 1:
+                    mid = max(1, len(chunk) // 2)
+                    await _submit_chunk(chunk[:mid], mid)
+                    await _submit_chunk(chunk[mid:], mid)
+                    return
+                if _is_timeout_error(exc) and callable(still_open):
+                    try:
+                        open_now = list(still_open(chunk) or [])
+                    except Exception:
+                        open_now = list(chunk)
+                    gone = [oid for oid in chunk if oid not in set(open_now)]
+                    batches.append(
+                        {
+                            "batch_index": len(batches),
+                            "submitted": len(chunk),
+                            "accepted": 0,
+                            "ok": False,
+                            "order_ids": list(chunk),
+                            "acked_ids": [],
+                            "absent_unacked_ids": gone,
+                            "error": sanitize_error_message(str(exc)),
+                            "rate_limited": False,
+                            "timeout": True,
+                        }
+                    )
+                    processed += len(chunk) - len(open_now)
+                    _emit(processed)
+                    if open_now and open_now != chunk:
+                        await _submit_chunk(open_now, current_size)
+                    elif open_now and attempt < _EDGEX_CANCEL_RATE_LIMIT_MAX_RETRIES:
+                        attempt += 1
+                        await asyncio.sleep(_EDGEX_CANCEL_RATE_LIMIT_BACKOFF_S * attempt)
+                        continue
+                    return
+                if _edgex_is_rate_limited(exc) and attempt < _EDGEX_CANCEL_RATE_LIMIT_MAX_RETRIES:
+                    attempt += 1
+                    await asyncio.sleep(_EDGEX_CANCEL_RATE_LIMIT_BACKOFF_S * attempt)
+                    continue
+                batches.append(
+                    {
+                        "batch_index": len(batches),
+                        "submitted": len(chunk),
+                        "accepted": 0,
+                        "ok": False,
+                        "order_ids": list(chunk),
+                        "acked_ids": [],
+                        "error": sanitize_error_message(str(exc)),
+                        "rate_limited": _edgex_is_rate_limited(exc),
+                    }
+                )
+                processed += len(chunk)
+                _emit(processed)
+                return
+
+    index = 0
+    while index < len(pending):
+        chunk = pending[index : index + size]
+        await _submit_chunk(chunk, size)
+        index += size
+        if index < len(pending):
+            await asyncio.sleep(_EDGEX_CANCEL_BATCH_PAUSE_S)
+    return batches
+
+
+def _cancel_group(request: Dict[str, Any]) -> CanonicalResponse:
+    account = str(request.get("account") or "")
+    creds = _credentials(account)
+    if not creds:
+        return make_failure(
+            operation="cancel_order_group", exchange=name, account=account,
+            code="ACCOUNT_NOT_FOUND",
+            message="Set EDGEX_<account>_ACCOUNTID, APIKEY, APISECRET and APIPASSPHRASE.",
+        )
+    side = str(request.get("side") or "").lower()
+    if side not in {"buy", "sell"}:
+        return make_failure(
+            operation="cancel_order_group", exchange=name, account=account,
+            code="INVALID_SIDE",
+            message="Side must be 'buy' or 'sell'.",
+        )
+    try:
+        resolved = _resolve_contract(request.get("symbol"))
+    except ValueError as exc:
+        if str(exc) == "INSTRUMENT_AMBIGUOUS":
+            return make_failure(
+                operation="cancel_order_group", exchange=name, account=account,
+                code="INSTRUMENT_AMBIGUOUS",
+                message=f"EdgeX instrument '{request.get('symbol')}' is ambiguous.",
+            )
+        raise
+    except RuntimeError as exc:
+        if str(exc) == "METADATA_UNAVAILABLE":
+            return make_failure(
+                operation="cancel_order_group", exchange=name, account=account,
+                code="METADATA_UNAVAILABLE",
+                message="EdgeX market metadata is unavailable.",
+            )
+        raise
+    if not resolved:
+        return make_failure(
+            operation="cancel_order_group", exchange=name, account=account,
+            code="INSTRUMENT_NOT_FOUND",
+            message=f"Unknown EdgeX instrument '{request.get('symbol')}'.",
+        )
+    cid, symbol = resolved
+    order_type = str(request.get("order_type") or "").strip()
+    on_progress = request.get("on_progress")
+    try:
+        live = _active_orders(creds)
+        targets = _select_cancel_targets(live, contract_id=cid, side=side, order_type=order_type)
+        target_ids = [str(row.get("id")).strip() for row in targets if str(row.get("id") or "").strip()]
+        batches: List[Dict[str, Any]] = []
+        if target_ids:
+            def still_open(chunk: List[str]) -> List[str]:
+                live_now = _select_cancel_targets(
+                    _active_orders(creds), contract_id=cid, side=side, order_type=order_type
+                )
+                open_set = {str(row.get("id") or "").strip() for row in live_now}
+                return [oid for oid in chunk if oid in open_set]
+
+            client = _build_client(creds)
+            try:
+                batches = _run_async(
+                    _cancel_ids_on_client(
+                        client,
+                        str(creds["account_id"]),
+                        target_ids,
+                        on_progress,
+                        still_open=still_open,
+                    )
+                ) or []
+            finally:
+                _run_async(client.close())
+        remaining_rows = _select_cancel_targets(
+            _active_orders(creds), contract_id=cid, side=side, order_type=order_type
+        )
+        remaining_ids = {
+            str(row.get("id")).strip()
+            for row in remaining_rows
+            if str(row.get("id") or "").strip() in set(target_ids)
+        }
+        target_set = set(target_ids)
+        acked_ids: set[str] = set()
+        for batch in batches:
+            acked_ids.update(str(x) for x in (batch.get("acked_ids") or []) if str(x).strip())
+        confirmed_absent_ids = sorted(target_set - remaining_ids)
+        # API-acked AND gone from the book = cancelled. Gone without an ack
+        # (timeout, fill, or silent drop) is uncertain — do not call it cancelled.
+        cancelled_ids = sorted(acked_ids - remaining_ids)
+        uncertain_ids = sorted((target_set - remaining_ids) - acked_ids)
+        unresolved_ids = sorted(remaining_ids)
+        remaining_target = len(remaining_ids)
+        confirmed_absent = len(confirmed_absent_ids)
+        cancelled_count = len(cancelled_ids)
+        rate_limited = any(bool(b.get("rate_limited")) for b in batches)
+        reasons = [str(b.get("error")) for b in batches if b.get("error")]
+        verified = remaining_target == 0 and not uncertain_ids
+        partial = (cancelled_count > 0 or confirmed_absent > 0) and (remaining_target > 0 or bool(uncertain_ids))
+        if verified and target_ids:
+            status = "success"
+        elif cancelled_count or confirmed_absent:
+            status = "partial"
+        else:
+            status = "failed"
+        result = CanonicalCancelGroupResult(
+            symbol=symbol, side=side,
+            targeted_order_count=len(target_ids),
+            cancelled_order_count=cancelled_count,
+            confirmed_absent_count=confirmed_absent,
+            remaining_target_count=remaining_target,
+            verified=verified,
+            partial=partial,
+            status=status,
+            batch_count=len(batches),
+            batches=batches or None,
+            requested_cancel_count=len(target_ids),
+            verified_cancel_count=cancelled_count,
+            rate_limited=rate_limited or None,
+            exchange_reason=(reasons[-1] if reasons else None),
+        )
+        data = {
+            "target_ids": target_ids,
+            "cancelled_ids": cancelled_ids,
+            "confirmed_absent_ids": confirmed_absent_ids,
+            "uncertain_ids": uncertain_ids,
+            "remaining_ids": sorted(remaining_ids),
+            "unresolved_ids": unresolved_ids,
+            "failed": [{"ticket": oid, "error": "still open"} for oid in unresolved_ids],
+        }
+        if verified or confirmed_absent:
+            return make_success(
+                operation="cancel_order_group", exchange=name, account=creds["account"],
+                cancel_group=result, data=data,
+            )
+        return make_failure(
+            operation="cancel_order_group", exchange=name, account=account,
+            code="CANCEL_FAILED",
+            message=reasons[-1] if reasons else "No matching open orders were cancelled.",
+            cancel_group=result,
+            data=data,
+        )
+    except Exception as exc:
+        return make_failure(
+            operation="cancel_order_group", exchange=name, account=account,
+            code="CANCEL_FAILED", message=sanitize_error_message(str(exc)),
+        )
+
+
 def _create_trigger_order(creds: Mapping[str, str], contract_id: str, size: str, side: str,
                           price: str, kind: str) -> Dict[str, Any]:
     """kind is 'tp' (Take-Profit) or 'sl' (Stop-Loss)."""
@@ -655,77 +1041,6 @@ def _new_order(request: Dict[str, Any]) -> CanonicalResponse:
         return make_failure(
             operation="new_order", exchange=name, account=creds["account"],
             code="ORDER_FAILED", message=sanitize_error_message(str(exc)),
-        )
-
-
-def _cancel_group(request: Dict[str, Any]) -> CanonicalResponse:
-    account = str(request.get("account") or "")
-    creds = _credentials(account)
-    if not creds:
-        return make_failure(
-            operation="cancel_order_group", exchange=name, account=account,
-            code="ACCOUNT_NOT_FOUND",
-            message="Set EDGEX_<account>_ACCOUNTID, APIKEY, APISECRET and APIPASSPHRASE.",
-        )
-    side = str(request.get("side") or "").lower()
-    if side not in {"buy", "sell"}:
-        return make_failure(
-            operation="cancel_order_group", exchange=name, account=account,
-            code="INVALID_SIDE",
-            message="Side must be 'buy' or 'sell'.",
-        )
-    try:
-        resolved = _resolve_contract(request.get("symbol"))
-    except ValueError as exc:
-        if str(exc) == "INSTRUMENT_AMBIGUOUS":
-            return make_failure(
-                operation="cancel_order_group", exchange=name, account=account,
-                code="INSTRUMENT_AMBIGUOUS",
-                message=f"EdgeX instrument '{request.get('symbol')}' is ambiguous.",
-            )
-        raise
-    except RuntimeError as exc:
-        if str(exc) == "METADATA_UNAVAILABLE":
-            return make_failure(
-                operation="cancel_order_group", exchange=name, account=account,
-                code="METADATA_UNAVAILABLE",
-                message="EdgeX market metadata is unavailable.",
-            )
-        raise
-    if not resolved:
-        return make_failure(
-            operation="cancel_order_group", exchange=name, account=account,
-            code="INSTRUMENT_NOT_FOUND",
-            message=f"Unknown EdgeX instrument '{request.get('symbol')}'.",
-        )
-    cid, symbol = resolved
-    try:
-        targets = [o for o in _active_orders(creds)
-                   if str(o.get("contractId")) == cid
-                   and str(o.get("side") or "").lower() == side]
-        for order in targets:
-            _cancel_order_by_id(creds, str(order.get("id")))
-        remaining = [o for o in _active_orders(creds)
-                     if str(o.get("contractId")) == cid
-                     and str(o.get("side") or "").lower() == side]
-        result = CanonicalCancelGroupResult(
-            symbol=symbol, side=side,
-            targeted_order_count=len(targets),
-            cancelled_order_count=len(targets),
-            confirmed_absent_count=len(targets) - len(remaining),
-            remaining_target_count=len(remaining),
-            verified=not remaining,
-            partial=bool(remaining),
-            batch_count=len(targets),
-        )
-        return make_success(
-            operation="cancel_order_group", exchange=name, account=creds["account"],
-            cancel_group=result,
-        )
-    except Exception as exc:
-        return make_failure(
-            operation="cancel_order_group", exchange=name, account=account,
-            code="CANCEL_FAILED", message=sanitize_error_message(str(exc)),
         )
 
 

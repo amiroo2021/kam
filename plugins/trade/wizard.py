@@ -3004,6 +3004,7 @@ class TradeWizard:
             f"{_direction_emoji(side)} {symbol} {side}",
         ]
         if group is not None:
+            state.cancel["order_count"] = int(getattr(group, "order_count", 0) or 0)
             lines.extend([
                 "",
                 f"Orders: {getattr(group, 'order_count', 0)}",
@@ -3257,6 +3258,9 @@ class TradeWizard:
         tickets = list(state.cancel.get("tickets") or [])
         if tickets:
             request["tickets"] = tickets
+        progress = state.cancel.get("on_progress")
+        if callable(progress):
+            request["on_progress"] = progress
         self._invalidate_list_screens(chat_key)
         response: CanonicalResponse = self._desk.execute(request)
         state.state = "cancel_result"
@@ -3306,6 +3310,12 @@ class TradeWizard:
                         lines.append(str(row))
             if result.exchange_reason:
                 lines.append(f"Reason: {result.exchange_reason}")
+            unresolved = (data or {}).get("unresolved_ids") or []
+            if isinstance(unresolved, list) and unresolved:
+                lines.append(f"Unresolved: {len(unresolved)}")
+            uncertain = (data or {}).get("uncertain_ids") or []
+            if isinstance(uncertain, list) and uncertain:
+                lines.append(f"Uncertain (absent, not API-acked): {len(uncertain)}")
         else:
             error = response.error
             lines.extend(_render_error_lines(error, "Cancellation failed."))
@@ -5048,6 +5058,132 @@ async def _dispatch_summative_progressively(
     )
 
 
+_CANCEL_PROGRESS_MIN_INTERVAL_S = 1.5
+
+
+def _cancel_progress_text(state: WizardState, *, done: Optional[int] = None, total: Optional[int] = None) -> str:
+    symbol = str(state.cancel.get("symbol") or "").strip() or "orders"
+    side = str(state.cancel.get("side") or "").strip().lower()
+    side_label = "BUY" if side == "buy" else "SELL" if side == "sell" else side.upper()
+    group = None
+    try:
+        # order_count may live on the cached group details
+        count = total
+        if count is None:
+            count = int(state.cancel.get("order_count") or 0)
+        if not count:
+            count = len(list(state.cancel.get("tickets") or []))
+    except Exception:
+        count = total or 0
+    if done is None:
+        return f"⏳ Cancelling {count} {symbol} {side_label} orders…\nOther chats stay usable."
+    return (
+        f"⏳ Cancelling {count} {symbol} {side_label} orders…\n"
+        f"{done}/{count} submitted"
+    )
+
+
+async def _edit_query_text(query: Any, text: str, keyboard: Any = None) -> None:
+    try:
+        await query.edit_message_text(text=text, reply_markup=keyboard)
+    except Exception:
+        pass
+
+
+async def _dispatch_cancel_group_in_background(adapter: Any, query: Any, chat_key: Tuple[Any, ...]) -> None:
+    """Ack + ⏳ immediately; run cancel off the Telegram update path."""
+    state = _WIZARD._state_for(chat_key)
+    if state.cancel.get("in_flight"):
+        await _edit_query_text(query, "⏳ Cancellation already in progress…")
+        return
+    count = 0
+    try:
+        count = int(state.cancel.get("order_count") or 0)
+    except Exception:
+        count = 0
+    if not count:
+        count = len(list(state.cancel.get("tickets") or []))
+    if not count:
+        group = _WIZARD._cancel_group_details(chat_key)
+        count = int(getattr(group, "order_count", 0) or 0) if group is not None else 0
+    state.cancel["order_count"] = count
+    state.cancel["in_flight"] = True
+    await _edit_query_text(query, _cancel_progress_text(state, total=count), None)
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    def on_progress(info: Any) -> None:
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, dict(info or {}))
+        except Exception:
+            pass
+
+    state.cancel["on_progress"] = on_progress
+
+    async def _job() -> None:
+        last = 0.0
+        pump_done = asyncio.Event()
+
+        async def _pump() -> None:
+            nonlocal last
+            while True:
+                info = await queue.get()
+                if info is None:
+                    pump_done.set()
+                    return
+                now = time.monotonic()
+                done = info.get("done")
+                total = info.get("total") or count
+                if now - last < _CANCEL_PROGRESS_MIN_INTERVAL_S and done not in (None, total):
+                    continue
+                last = now
+                await _edit_query_text(query, _cancel_progress_text(state, done=done, total=total))
+
+        pump_task = asyncio.create_task(_pump())
+        screen: Optional[Screen] = None
+        try:
+            screen = await asyncio.to_thread(_WIZARD.handle_callback, chat_key, "confirm")
+        except Exception:
+            logger.exception("trade wizard: background cancel failed")
+        finally:
+            try:
+                await queue.put(None)
+                await asyncio.wait_for(pump_task, timeout=2)
+            except Exception:
+                pump_task.cancel()
+            state.cancel["in_flight"] = False
+            state.cancel.pop("on_progress", None)
+        if screen is None:
+            await _edit_query_text(query, "❌ Cancellation failed.")
+            return
+        from plugins.platforms.telegram.adapter import InlineKeyboardButton, InlineKeyboardMarkup
+        rows = []
+        for row in screen.buttons:
+            button_row = []
+            for btn in row:
+                if not isinstance(btn, dict):
+                    continue
+                label = str(btn.get("text", ""))
+                suffix_data = str(btn.get("callback_data", ""))
+                if not label or not suffix_data:
+                    continue
+                button_row.append(InlineKeyboardButton(label, callback_data=f"trade:{suffix_data}"))
+            if button_row:
+                rows.append(button_row)
+        keyboard = InlineKeyboardMarkup(rows) if rows else None
+        try:
+            await query.edit_message_text(text=screen.text, reply_markup=keyboard)
+        except Exception:
+            query_message = getattr(query, "message", None)
+            chat_id = _chat_id_from_message(query_message)
+            if chat_id is not None:
+                metadata = _metadata_from_message(query_message)
+                await _send_screen(adapter, str(chat_id), screen, metadata=metadata)
+
+    asyncio.create_task(_job())
+
+
 async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
     """Handle a ``trade:`` prefixed callback query.
 
@@ -5103,6 +5239,9 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
                         ),
                         reply_markup=None,
                     )
+                elif getattr(state, "state", None) == "cancel_group_confirm":
+                    await _dispatch_cancel_group_in_background(adapter, query, chat_key)
+                    return
             except Exception:
                 pass
 
