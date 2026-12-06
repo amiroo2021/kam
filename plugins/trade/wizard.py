@@ -538,6 +538,14 @@ class TradeWizard:
             if suffix.startswith(summative_protection_ui.PROT_PREFIX + ":"):
                 return self._handle_summative_protection(chat_key, suffix)
             return self._handle_summative_report(chat_key, suffix)
+        if state.state == "summative_protection_price":
+            # The wizard is waiting for the typed price.  A button press here
+            # (Back, Home, or a report navigation) must leave the pending
+            # input state instead of falling through to "unknown state",
+            # which would restart the wizard and lose the flow.
+            return self._handle_summative_protection_price_callback(
+                chat_key, suffix
+            )
         if state.state == "positions_orders":
             return self._handle_positions_orders(chat_key, suffix)
         if state.state == "positions_management":
@@ -4580,6 +4588,68 @@ class TradeWizard:
         elif action == "confirm":
             state.state = "summative_report"
 
+        view = summative_report_ui.handle(self._desk, state, suffix)
+
+        # The direction screen routes to the price prompt for a SET operation.
+        # That prompt is answered by free text, so the wizard must register
+        # its pending numeric-input state here — otherwise the typed price
+        # is never consumed and is forwarded to the conversational AI.
+        # A removal never asks for a price, so it must stay unregistered.
+        if action == "dir" and self._protection_awaits_price(state):
+            state.state = "summative_protection_price"
+            return Screen(
+                text=view.text, buttons=view.buttons,
+                state="summative_protection_price",
+            )
+
+        return Screen(text=view.text, buttons=view.buttons, state="summative_report")
+
+    @staticmethod
+    def _protection_awaits_price(state: Any) -> bool:
+        """True when the pending protection operation needs a typed price."""
+        operation = state.report.get(summative_protection_ui.OPERATION_KEY) or "set_tp"
+        return not protection.is_removal(operation)
+
+    def _handle_summative_protection_price_callback(
+        self, chat_key: Tuple[Any, ...], suffix: str
+    ) -> Screen:
+        """Handle a button press while the wizard awaits the typed price.
+
+        The pending numeric-input state must be released here, otherwise a
+        later free-text message would still be swallowed as a price.
+        """
+        state = self._state_for(chat_key)
+        prefix = summative_protection_ui.PROT_PREFIX + ":"
+        action = ""
+        is_protection = suffix.startswith(prefix)
+        if is_protection:
+            action = suffix[len(prefix):].split(":")[0]
+
+        if action == "back":
+            # Leave the price prompt and drop the pending state.
+            state.state = "summative_report"
+            state.report.pop(summative_protection_ui.PRICE_KEY, None)
+            view = summative_report_ui.handle(self._desk, state, suffix)
+            return Screen(text=view.text, buttons=view.buttons, state="summative_report")
+
+        if is_protection and action in {"", "confirm", "preview", "acct", "price"}:
+            # Re-entering the protection flow from the prompt keeps the
+            # pending state (the user is still on their way to a price).
+            view = summative_report_ui.handle(self._desk, state, suffix)
+            if action in {"", "price"} and self._protection_awaits_price(state):
+                state.state = "summative_protection_price"
+                return Screen(
+                    text=view.text, buttons=view.buttons,
+                    state="summative_protection_price",
+                )
+            state.state = "summative_report"
+            return Screen(text=view.text, buttons=view.buttons, state="summative_report")
+
+        # Any other button (Back to report, Home, Refresh, a report
+        # navigation) leaves the protection flow: clear the pending price
+        # input so the next free-text message is not swallowed.
+        state.state = "summative_report"
+        state.report.pop(summative_protection_ui.PRICE_KEY, None)
         view = summative_report_ui.handle(self._desk, state, suffix)
         return Screen(text=view.text, buttons=view.buttons, state="summative_report")
 
