@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from . import portfolio_report as portfolio
+from . import summative_protection as protection
+from . import summative_protection_ui as summative_protection_ui
 
 logger = logging.getLogger(__name__)
 
@@ -751,13 +753,20 @@ def _net_position_detail(state: Any, index_text: str) -> ReportView:
 
     lines += [
         "",
-        "Future action buttons (read-only stub):",
+        "Protection:",
     ]
+
+    # Remember the instrument so the protection flow targets exactly this one.
+    state.report[summative_protection_ui.INSTRUMENT_KEY] = instrument
 
     buttons: List[List[Dict[str, str]]] = [
         [
             _b("Set TP", "sr:atp"),
             _b("Set SL", "sr:asl"),
+        ],
+        [
+            _b("Remove TP", "sr:rtp"),
+            _b("Remove SL", "sr:rsl"),
         ],
         [
             _b("Close 50%", "sr:c50"),
@@ -1087,6 +1096,100 @@ def _set_settings(state: Any, *, sort: Optional[str] = None, filter_kind: Option
     return _net_positions_view(None, state)
 
 
+def _protection_start(state: Any, operation: str) -> ReportView:
+    """Begin the aggregate protection flow for the selected instrument.
+
+    The instrument is taken from the report state that the instrument-detail
+    screen already established.  Nothing is written here — the flow always
+    goes through direction, price, account selection, preview and confirm.
+    """
+    state.report[summative_protection_ui.OPERATION_KEY] = operation
+    state.report.pop(summative_protection_ui.PLAN_KEY, None)
+    state.report.pop(summative_protection_ui.ACCOUNTS_KEY, None)
+    state.report.pop(summative_protection_ui.DIRECTION_KEY, None)
+    state.report.pop(summative_protection_ui.PRICE_KEY, None)
+    view = summative_protection_ui.direction_screen(state)
+    return ReportView(view.text, view.buttons)
+
+
+def _protection_route(state: Any, suffix: str, desk: Any = None) -> ReportView:
+    """Route a ``sr:prot:`` callback through the protection flow."""
+    prefix = summative_protection_ui.PROT_PREFIX + ":"
+    parts = suffix[len(prefix):].split(":")
+    action = parts[0] if parts else ""
+    rest = parts[1:]
+
+    if action == "dir":
+        direction = rest[0] if rest else protection.DIRECTION_LONG
+        if protection.normalize_direction(direction) is None:
+            return _protection_start(state, state.report.get(summative_protection_ui.OPERATION_KEY) or "set_tp")
+        state.report[summative_protection_ui.DIRECTION_KEY] = direction
+        view = summative_protection_ui.price_screen(state)
+        return ReportView(view.text, view.buttons)
+
+    if action == "price":
+        operation = state.report.get(summative_protection_ui.OPERATION_KEY) or "set_tp"
+        if protection.is_removal(operation):
+            # A removal needs no price: the leg that is currently set is
+            # simply cancelled.  Go straight to the account selection.
+            view = summative_protection_ui.accounts_screen(state)
+            return ReportView(view.text, view.buttons)
+        # The price itself arrives as free text; this screen only prompts.
+        view = summative_protection_ui.price_screen(state)
+        return ReportView(view.text, view.buttons)
+
+    if action == "acct":
+        if rest and rest[0] == "all":
+            state.report[summative_protection_ui.ACCOUNTS_KEY] = None
+        elif rest:
+            try:
+                index = int(rest[0])
+            except (TypeError, ValueError):
+                index = -1
+            keys = _protection_account_keys(state)
+            if 0 <= index < len(keys):
+                chosen = set(state.report.get(summative_protection_ui.ACCOUNTS_KEY) or [])
+                chosen.add(keys[index])
+                state.report[summative_protection_ui.ACCOUNTS_KEY] = sorted(chosen)
+        view = summative_protection_ui.accounts_screen(state)
+        return ReportView(view.text, view.buttons)
+
+    if action == "preview":
+        view = summative_protection_ui.preview_screen(state, desk)
+        return ReportView(view.text, view.buttons)
+
+    if action == "back":
+        target = rest[0] if rest else "dir"
+        if target == "dir":
+            view = summative_protection_ui.direction_screen(state)
+        elif target == "price":
+            view = summative_protection_ui.price_screen(state)
+        else:
+            view = summative_protection_ui.accounts_screen(state)
+        return ReportView(view.text, view.buttons)
+
+    if action == "confirm":
+        # The confirm step only renders the plan.  The actual write happens
+        # in the background job dispatched by the wizard.
+        view = summative_protection_ui.preview_screen(state, desk)
+        return ReportView(view.text, view.buttons)
+
+    return _protection_start(state, state.report.get(summative_protection_ui.OPERATION_KEY) or "set_tp")
+
+
+def _protection_account_keys(state: Any) -> List[str]:
+    """The account keys offered on the account-selection screen."""
+    direction = state.report.get(summative_protection_ui.DIRECTION_KEY) or protection.DIRECTION_LONG
+    keys: List[str] = []
+    seen = set()
+    for target in summative_protection_ui.candidates_for(state, direction):
+        key = f"{target.exchange}/{target.account}"
+        if key not in seen:
+            seen.add(key)
+            keys.append(key)
+    return sorted(keys)
+
+
 def _action_stub(state: Any, action: str) -> ReportView:
     """Read-only stubs for the future Set TP / Set SL / Close 50% / Close 100% buttons."""
     lines = [
@@ -1193,9 +1296,15 @@ def handle(desk: Any, state: Any, suffix: str) -> ReportView:
     if suffix == "sr:spnl":
         return _set_settings(state, sort="pnl")
     if suffix == "sr:atp":
-        return _action_stub(state, "Set TP")
+        return _protection_start(state, "set_tp")
     if suffix == "sr:asl":
-        return _action_stub(state, "Set SL")
+        return _protection_start(state, "set_sl")
+    if suffix == "sr:rtp":
+        return _protection_start(state, "remove_tp")
+    if suffix == "sr:rsl":
+        return _protection_start(state, "remove_sl")
+    if suffix.startswith(summative_protection_ui.PROT_PREFIX + ":"):
+        return _protection_route(state, suffix, desk)
     if suffix == "sr:c50":
         return _action_stub(state, "Close 50%")
     if suffix == "sr:c100":

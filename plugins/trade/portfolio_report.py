@@ -232,6 +232,18 @@ class OpenPositionRow:
     # Also marks a row whose native unit could not be verified, so it is
     # never summed with a token-denominated row.
     raw_lots: Optional[Decimal] = None
+    # === Protection (additive, default None = unknown) ======================
+    # Reported by the venue on the position itself.  ``None`` means "the
+    # provider did not report it" and must never be read as "no protection".
+    tp: Optional[Decimal] = None
+    tp_count: Optional[int] = None
+    sl: Optional[Decimal] = None
+    sl_count: Optional[int] = None
+    # Native position identifiers.  ``ticket`` is the single native id;
+    # ``position_tickets`` holds every ticket of a multi-ticket position so a
+    # write can address each one exactly.
+    ticket: Optional[str] = None
+    position_tickets: Optional[List[str]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -259,6 +271,14 @@ class OpenPositionRow:
             ),
             "contract_spec": self.contract_spec,
             "raw_lots": None if self.raw_lots is None else format(self.raw_lots, "f"),
+            "tp": None if self.tp is None else format(self.tp, "f"),
+            "tp_count": self.tp_count,
+            "sl": None if self.sl is None else format(self.sl, "f"),
+            "sl_count": self.sl_count,
+            "ticket": self.ticket,
+            "position_tickets": (
+                list(self.position_tickets) if self.position_tickets else None
+            ),
         }
 
 
@@ -690,6 +710,22 @@ def _extract_account_snapshot(
                 continue
             seen_pos.add(pid)
 
+            # Protection and native identifiers, as reported by the venue.
+            # ``None`` means "not reported" and is never read as "absent".
+            tp_value = _d(getattr(position, "tp", None))
+            sl_value = _d(getattr(position, "sl", None))
+            tp_count = getattr(position, "tp_count", None)
+            sl_count = getattr(position, "sl_count", None)
+            ticket_value = getattr(position, "ticket", None)
+            pos_tickets = getattr(position, "tickets", None)
+            if isinstance(pos_tickets, (list, tuple)):
+                pos_ticket_list = [str(t) for t in pos_tickets if t not in (None, "")]
+            else:
+                pos_ticket_list = []
+            if ticket_value in (None, ""):
+                # A single-ticket position can still be addressed exactly.
+                ticket_value = pos_ticket_list[0] if len(pos_ticket_list) == 1 else None
+
             row = OpenPositionRow(
                 exchange=exchange,
                 account=account,
@@ -711,6 +747,12 @@ def _extract_account_snapshot(
                 # positions feed exposes no market_type / quantity_unit /
                 # multiplier, so these remain "unknown" for live positions and
                 # must never be inferred from the ticker.
+                tp=tp_value,
+                tp_count=int(tp_count) if isinstance(tp_count, int) else None,
+                sl=sl_value,
+                sl_count=int(sl_count) if isinstance(sl_count, int) else None,
+                ticket=str(ticket_value) if ticket_value not in (None, "") else None,
+                position_tickets=pos_ticket_list or None,
             )
             positions.append(row)
             if pnl is not None:

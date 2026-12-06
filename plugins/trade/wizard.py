@@ -52,6 +52,9 @@ from .canonical import (
     CanonicalResponse,
 )
 from . import portfolio_report as portfolio
+from . import summative_protection as protection
+from . import summative_protection_exec as protection_exec
+from . import summative_protection_ui as summative_protection_ui
 from . import summative_report_ui
 from .tradedesk import TradeDesk, get_tradedesk
 
@@ -482,6 +485,8 @@ class TradeWizard:
             "awaiting_ladder_end_price",
         }:
             return self._handle_awaiting_text(chat_key, text)
+        if state.state == "summative_protection_price":
+            return self._handle_summative_protection_price(chat_key, text)
         return None
 
     def handle_callback(
@@ -530,6 +535,8 @@ class TradeWizard:
         if state.state == "balance":
             return self._handle_balance(chat_key, suffix)
         if state.state == "summative_report":
+            if suffix.startswith(summative_protection_ui.PROT_PREFIX + ":"):
+                return self._handle_summative_protection(chat_key, suffix)
             return self._handle_summative_report(chat_key, suffix)
         if state.state == "positions_orders":
             return self._handle_positions_orders(chat_key, suffix)
@@ -2386,6 +2393,8 @@ class TradeWizard:
             return self._handle_new_order_text(chat_key, text)
         if state.state in {"awaiting_tp_price", "awaiting_sl_price"}:
             return self._handle_position_price_text(chat_key, text)
+        if state.state == "summative_protection_price":
+            return self._handle_summative_protection_price(chat_key, text)
         return self._render_new_order(chat_key)
 
     def _render_ladder(self, chat_key: Tuple[Any, ...]) -> Screen:
@@ -4511,6 +4520,69 @@ class TradeWizard:
         view = summative_report_ui.handle(self._desk, state, suffix)
         return Screen(text=view.text, buttons=view.buttons, state="summative_report")
 
+    # -- aggregate TP/SL protection (Summative Report) --------------------
+
+    def _render_summative_protection_price(
+        self, chat_key: Tuple[Any, ...]
+    ) -> Screen:
+        """Render the protection price prompt and wait for free text."""
+        state = self._state_for(chat_key)
+        state.state = "summative_protection_price"
+        view = summative_protection_ui.price_screen(state)
+        return Screen(text=view.text, buttons=view.buttons, state="summative_protection_price")
+
+    def _handle_summative_protection_price(
+        self, chat_key: Tuple[Any, ...], text: str
+    ) -> Screen:
+        """Consume the entered protection price and move to account select."""
+        state = self._state_for(chat_key)
+        operation = state.report.get(summative_protection_ui.OPERATION_KEY) or "set_tp"
+        state.report[summative_protection_ui.PRICE_KEY] = str(text).strip()
+        if not protection.is_removal(operation):
+            parsed = protection.parse_price(text)
+            if parsed is None or parsed <= 0:
+                state.state = "summative_protection_price"
+                view = summative_protection_ui.price_screen(state)
+                text_out = (
+                    "⚠ That is not a valid price. Enter a positive number, "
+                    "or press Back.\n\n" + view.text
+                )
+                return Screen(
+                    text=text_out, buttons=view.buttons,
+                    state="summative_protection_price",
+                )
+        state.state = "summative_report"
+        view = summative_protection_ui.accounts_screen(state)
+        return Screen(text=view.text, buttons=view.buttons, state="summative_report")
+
+    def _handle_summative_protection(
+        self, chat_key: Tuple[Any, ...], suffix: str
+    ) -> Screen:
+        """Route a ``sr:prot:`` callback inside the wizard."""
+        state = self._state_for(chat_key)
+        prefix = summative_protection_ui.PROT_PREFIX + ":"
+        parts = suffix[len(prefix):].split(":")
+        action = parts[0] if parts else ""
+
+        if action == "dir":
+            state.state = "summative_report"
+        elif action == "price":
+            operation = state.report.get(summative_protection_ui.OPERATION_KEY) or "set_tp"
+            if protection.is_removal(operation):
+                # A removal needs no price — go straight to the accounts.
+                state.state = "summative_report"
+                view = summative_protection_ui.accounts_screen(state)
+                return Screen(
+                    text=view.text, buttons=view.buttons, state="summative_report"
+                )
+            # The price arrives as free text — show the prompt and wait.
+            return self._render_summative_protection_price(chat_key)
+        elif action == "confirm":
+            state.state = "summative_report"
+
+        view = summative_report_ui.handle(self._desk, state, suffix)
+        return Screen(text=view.text, buttons=view.buttons, state="summative_report")
+
 
 # ---------------------------------------------------------------------------
 # Direct-dispatch helpers — invoked by the Telegram adapter
@@ -5060,6 +5132,168 @@ async def _dispatch_summative_progressively(
 
 _CANCEL_PROGRESS_MIN_INTERVAL_S = 1.5
 
+#: Minimum interval between protection progress frames.
+_PROTECTION_PROGRESS_MIN_INTERVAL_S = 1.5
+
+
+def _protection_progress_text(
+    state: WizardState,
+    *,
+    phase: str = "",
+    done: Optional[int] = None,
+    total: Optional[int] = None,
+    current: Optional[str] = None,
+) -> str:
+    """Render the progress line for an aggregate protection job."""
+    operation = str(
+        (state.report or {}).get(summative_protection_ui.OPERATION_KEY) or "set_tp"
+    )
+    label = summative_protection_ui.operation_label(operation)
+    if phase == "read":
+        head = f"⏳ {label} — re-reading live positions…"
+    elif phase == "write":
+        head = f"⏳ {label} — applying…"
+    elif phase == "verify":
+        head = f"⏳ {label} — verifying on the exchange…"
+    else:
+        head = f"⏳ {label}…"
+    parts = [head, "Other chats stay usable."]
+    if total:
+        parts.append(f"{done or 0}/{total} processed")
+    if current:
+        parts.append(f"current: {current}")
+    return "\n".join(parts)
+
+
+async def _dispatch_protection_in_background(
+    adapter: Any, query: Any, chat_key: Tuple[Any, ...]
+) -> None:
+    """Ack + ⏳ immediately; run the aggregate protection job off the update path.
+
+    Mirrors :func:`_dispatch_cancel_group_in_background`: the Telegram
+    callback is acknowledged straight away, the job runs in a worker thread
+    so the event loop stays responsive, progress frames are pushed into the
+    same message, and the final screen replaces it.
+    """
+    state = _WIZARD._state_for(chat_key)
+    report = state.report or {}
+    if report.get("protection_in_flight"):
+        await _edit_query_text(query, "⏳ A protection job is already running in this chat.")
+        return
+
+    plan = report.get(summative_protection_ui.PLAN_KEY)
+    if plan is None:
+        await _edit_query_text(query, "❌ No protection plan to execute.")
+        return
+
+    job_id = str(report.get(summative_protection_ui.JOB_KEY) or "")
+    if not job_id:
+        job_id = f"{chat_key!r}:{id(plan)}"
+        report[summative_protection_ui.JOB_KEY] = job_id
+
+    report["protection_in_flight"] = True
+    await _edit_query_text(query, _protection_progress_text(state, total=plan.position_count), None)
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    def on_progress(info: Any) -> None:
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, dict(info or {}))
+        except Exception:
+            pass
+
+    report["protection_on_progress"] = on_progress
+
+    async def _job() -> None:
+        last = 0.0
+        pump_done = asyncio.Event()
+
+        async def _pump() -> None:
+            nonlocal last
+            while True:
+                info = await queue.get()
+                if info is None:
+                    pump_done.set()
+                    return
+                now = time.monotonic()
+                done = info.get("done")
+                total = info.get("total") or plan.position_count
+                if (
+                    now - last < _PROTECTION_PROGRESS_MIN_INTERVAL_S
+                    and done not in (None, total)
+                ):
+                    continue
+                last = now
+                await _edit_query_text(
+                    query,
+                    _protection_progress_text(
+                        state,
+                        phase=str(info.get("phase") or ""),
+                        done=done,
+                        total=total,
+                        current=info.get("current"),
+                    ),
+                )
+
+        pump_task = asyncio.create_task(_pump())
+        view = None
+        try:
+            result = await asyncio.to_thread(
+                protection_exec.run_protection_job,
+                _WIZARD._desk,
+                plan,
+                job_id=job_id,
+                progress=on_progress,
+            )
+            view = summative_protection_ui.result_screen(
+                plan, result.outcomes, result.exclusions, result.errors
+            )
+            report["protection_last_result"] = result
+        except Exception:
+            logger.exception("trade wizard: background protection job failed")
+        finally:
+            try:
+                await queue.put(None)
+                await asyncio.wait_for(pump_task, timeout=2)
+            except Exception:
+                pump_task.cancel()
+            report["protection_in_flight"] = False
+            report.pop("protection_on_progress", None)
+
+        if view is None:
+            await _edit_query_text(query, "❌ Protection job failed.")
+            return
+
+        from plugins.platforms.telegram.adapter import InlineKeyboardButton, InlineKeyboardMarkup
+
+        rows = []
+        for row in view.buttons:
+            button_row = []
+            for btn in row:
+                if not isinstance(btn, dict):
+                    continue
+                label = str(btn.get("text", ""))
+                suffix_data = str(btn.get("callback_data", ""))
+                if not label or not suffix_data:
+                    continue
+                button_row.append(
+                    InlineKeyboardButton(label, callback_data=f"trade:{suffix_data}")
+                )
+            if button_row:
+                rows.append(button_row)
+        keyboard = InlineKeyboardMarkup(rows) if rows else None
+        try:
+            await query.edit_message_text(text=view.text, reply_markup=keyboard)
+        except Exception:
+            query_message = getattr(query, "message", None)
+            chat_id = _chat_id_from_message(query_message)
+            if chat_id is not None:
+                metadata = _metadata_from_message(query_message)
+                await _send_screen(adapter, str(chat_id), view, metadata=metadata)
+
+    asyncio.create_task(_job())
+
 
 def _cancel_progress_text(state: WizardState, *, done: Optional[int] = None, total: Optional[int] = None) -> str:
     symbol = str(state.cancel.get("symbol") or "").strip() or "orders"
@@ -5224,6 +5458,15 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
         # standard sync path.
         if _is_summative_entry(suffix):
             await _dispatch_summative_progressively(adapter, query, chat_key, suffix)
+            return
+
+        # Aggregate protection confirm → run the job off the update path so
+        # the event loop stays responsive (same pattern as the group cancel).
+        if suffix == f"{summative_protection_ui.PROT_PREFIX}:confirm":
+            try:
+                await _dispatch_protection_in_background(adapter, query, chat_key)
+            except Exception:
+                logger.exception("trade wizard: background protection dispatch failed")
             return
 
         # ladder_confirm + confirm → show progress before the long write.
