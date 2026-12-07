@@ -255,6 +255,7 @@ def capabilities() -> List[str]:
         "close_position",
         "set_tp",
         "set_sl",
+        "market_order",
     ]
 
 

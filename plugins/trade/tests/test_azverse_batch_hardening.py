@@ -351,5 +351,51 @@ class AzverseHardeningTests(unittest.TestCase):
                 self.assertIsNone(code, n)
 
 
+class AzverseWizardMarketTests(unittest.TestCase):
+    def test_azverse_offers_market_type_then_skips_price(self) -> None:
+        from plugins.trade.wizard import TradeWizard
+
+        desk = mock.Mock()
+        desk.capabilities.return_value = ["new_order", "market_order"]
+        desk.list_exchanges.return_value = ["azverse"]
+        desk.list_accounts.return_value = ["amiroo"]
+        wizard = TradeWizard(tradedesk=desk)
+        key = ("az",)
+        state = wizard._state_for(key)
+        state.exchange = "azverse"
+        state.account = "amiroo"
+        state.symbol = "BTC"
+        state.order["symbol"] = "BTC"
+        screen = wizard._handle_new_order_side(key, "side:buy")
+        self.assertEqual(screen.state, "new_order_type")
+        self.assertTrue(any("Market" in (b.get("text") or "") for row in screen.buttons for b in row))
+        screen = wizard._handle_new_order_type(key, "otype:market")
+        self.assertEqual(screen.state, "awaiting_volume")
+        state.state = "awaiting_volume"
+        screen = wizard._handle_new_order_text(key, "0.01")
+        self.assertEqual(screen.state, "new_order_confirm")
+        self.assertIn("Price: Market", screen.text)
+        desk.execute.return_value = mock.Mock(success=True, order=mock.Mock(status="dry_run", verified=False))
+        wizard._handle_new_order_confirm(key, "confirm")
+        req = desk.execute.call_args[0][0]
+        self.assertEqual(req["order_type"], "market")
+        self.assertNotIn("price", req)
+
+    def test_other_exchange_skips_market_type(self) -> None:
+        from plugins.trade.wizard import TradeWizard
+
+        desk = mock.Mock()
+        desk.capabilities.return_value = ["new_order"]
+        wizard = TradeWizard(tradedesk=desk)
+        key = ("x",)
+        state = wizard._state_for(key)
+        state.exchange = "edgex"
+        state.account = "amiroo"
+        state.symbol = "BTC"
+        screen = wizard._handle_new_order_side(key, "side:buy")
+        self.assertEqual(screen.state, "awaiting_volume")
+        self.assertEqual(state.order.get("order_type"), "limit")
+
+
 if __name__ == "__main__":
     unittest.main()

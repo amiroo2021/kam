@@ -86,6 +86,8 @@ BUTTON_SYMBOL_SOL = ("SOL", "symbol:SOL")
 BUTTON_OTHER_SYMBOL = ("Other...", "symbol:other")
 BUTTON_NEW_ORDER_BUY = ("🔵 Buy", "side:buy")
 BUTTON_NEW_ORDER_SELL = ("🔴 Sell", "side:sell")
+BUTTON_ORDER_LIMIT = ("Limit", "otype:limit")
+BUTTON_ORDER_MARKET = ("Market", "otype:market")
 BUTTON_CONFIRM_ORDER = ("✅ Confirm Order", "confirm")
 BUTTON_LADDER_HALF_GAUSSIAN = ("Half Gaussian", "distribution:half_gaussian")
 BUTTON_LADDER_UNIFORM = ("Uniform", "distribution:uniform")
@@ -576,6 +578,8 @@ class TradeWizard:
             return self._handle_new_order(chat_key, suffix)
         if state.state == "new_order_side":
             return self._handle_new_order_side(chat_key, suffix)
+        if state.state == "new_order_type":
+            return self._handle_new_order_type(chat_key, suffix)
         if state.state == "new_order_confirm":
             return self._handle_new_order_confirm(chat_key, suffix)
         if state.state == "new_order_result":
@@ -842,6 +846,9 @@ class TradeWizard:
 
     def _agent_supports_list_instruments(self, exchange: Optional[str]) -> bool:
         return "list_instruments" in self._agent_capabilities(exchange)
+
+    def _agent_supports_market_order(self, exchange: Optional[str]) -> bool:
+        return "market_order" in self._agent_capabilities(exchange)
 
     def _agent_supports_market_price(self, exchange: Optional[str]) -> bool:
         return "market_price" in self._agent_capabilities(exchange)
@@ -2198,12 +2205,15 @@ class TradeWizard:
         symbol = self._new_order_symbol_line(state)
         side = str(state.order.get("side") or "").strip().lower()
         side_label = "🔵 Buy" if side == "buy" else "🔴 Sell" if side == "sell" else side.title()
+        otype = str(state.order.get("order_type") or "limit").strip().lower()
+        type_line = f"Type: {'Market' if otype == 'market' else 'Limit'}\n" if otype else ""
         header = (
             "New Order\n\n"
             f"Exchange: {self._exchange_display(state.exchange)}\n"
             f"Account: {state.account}\n"
             f"Symbol: {symbol}\n"
-            f"Side: {side_label}\n\n"
+            f"Side: {side_label}\n"
+            f"{type_line}\n"
         )
         return Screen(
             text=header + "Enter Volume:",
@@ -2261,7 +2271,12 @@ class TradeWizard:
         ]
         lines.extend(self._format_order_volume_confirm_lines(state))
         lines.extend(self._mt5_live_quote_lines(state))
-        lines.append(f"Price: {price}")
+        otype = str(state.order.get("order_type") or "limit").strip().lower()
+        lines.append(f"Type: {'Market' if otype == 'market' else 'Limit'}")
+        if otype == "market":
+            lines.append("Price: Market")
+        else:
+            lines.append(f"Price: {price}")
         state.state = "new_order_confirm"
         return Screen(
             text="\n".join(lines).rstrip(),
@@ -2318,6 +2333,44 @@ class TradeWizard:
             state="awaiting_volume" if field == "volume" else "awaiting_price",
         )
 
+    def _render_new_order_type(self, chat_key: Tuple[Any, ...]) -> Screen:
+        state = self._state_for(chat_key)
+        state.state = "new_order_type"
+        symbol = self._new_order_symbol_line(state)
+        side = str(state.order.get("side") or "").strip().lower()
+        side_label = "🔵 Buy" if side == "buy" else "🔴 Sell" if side == "sell" else side.title()
+        return Screen(
+            text=(
+                "New Order\n\n"
+                f"Exchange: {self._exchange_display(state.exchange)}\n"
+                f"Account: {state.account}\n"
+                f"Symbol: {symbol}\n"
+                f"Side: {side_label}\n\n"
+                "Select Type:"
+            ),
+            buttons=[
+                [_button_row(*BUTTON_ORDER_LIMIT), _button_row(*BUTTON_ORDER_MARKET)],
+                [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)],
+            ],
+            state="new_order_type",
+        )
+
+    def _handle_new_order_type(self, chat_key: Tuple[Any, ...], suffix: str) -> Screen:
+        state = self._state_for(chat_key)
+        if suffix == "back":
+            return self._render_new_order_side(chat_key)
+        if suffix == "exit":
+            self.reset(chat_key)
+            return Screen(text="Trade closed.", buttons=[], state="closed")
+        if suffix == "otype:limit":
+            state.order["order_type"] = "limit"
+            return self._render_new_order_volume(chat_key)
+        if suffix == "otype:market":
+            state.order["order_type"] = "market"
+            state.order.pop("price", None)
+            return self._render_new_order_volume(chat_key)
+        return self._render_new_order_type(chat_key)
+
     def _handle_new_order_side(self, chat_key: Tuple[Any, ...], suffix: str) -> Screen:
         state = self._state_for(chat_key)
         if suffix == "back":
@@ -2327,9 +2380,15 @@ class TradeWizard:
             return Screen(text="Trade closed.", buttons=[], state="closed")
         if suffix == "side:buy":
             state.order["side"] = "buy"
+            if self._agent_supports_market_order(state.exchange):
+                return self._render_new_order_type(chat_key)
+            state.order["order_type"] = "limit"
             return self._render_new_order_volume(chat_key)
         if suffix == "side:sell":
             state.order["side"] = "sell"
+            if self._agent_supports_market_order(state.exchange):
+                return self._render_new_order_type(chat_key)
+            state.order["order_type"] = "limit"
             return self._render_new_order_volume(chat_key)
         return self._render_new_order_side(chat_key)
 
@@ -2341,6 +2400,8 @@ class TradeWizard:
             return self._render_new_order_text_error(chat_key, field, "Please enter a positive numeric value.")
         if state.state == "awaiting_volume":
             state.order["volume"] = value
+            if str(state.order.get("order_type") or "limit").strip().lower() == "market":
+                return self._render_new_order_confirm(chat_key)
             return self._render_new_order_price(chat_key)
         if state.state == "awaiting_price":
             if self._is_mt5(state):
@@ -2374,22 +2435,26 @@ class TradeWizard:
     def _handle_new_order_confirm(self, chat_key: Tuple[Any, ...], suffix: str) -> Screen:
         state = self._state_for(chat_key)
         if suffix == "back":
+            if str(state.order.get("order_type") or "limit").strip().lower() == "market":
+                return self._render_new_order_volume(chat_key)
             return self._render_new_order_price(chat_key)
         if suffix == "exit":
             self.reset(chat_key)
             return Screen(text="Trade closed.", buttons=[], state="closed")
         if suffix != "confirm":
             return self._render_new_order_confirm(chat_key)
+        otype = str(state.order.get("order_type") or "limit").strip().lower() or "limit"
         request = {
             "operation": "new_order",
             "exchange": state.exchange or "",
             "account": state.account or "",
             "symbol": state.order.get("symbol") or state.symbol or "",
             "side": state.order.get("side") or "",
-            "order_type": "limit",
+            "order_type": otype,
             "volume": state.order.get("volume") or "",
-            "price": state.order.get("price") or "",
         }
+        if otype != "market":
+            request["price"] = state.order.get("price") or ""
         self._invalidate_list_screens(chat_key)
         response: CanonicalResponse = self._desk.execute(request)
         return self._render_new_order_result(chat_key, response)
@@ -2433,8 +2498,11 @@ class TradeWizard:
         )
 
     def _handle_new_order_text_callback(self, chat_key: Tuple[Any, ...], suffix: str, field: str) -> Screen:
+        state = self._state_for(chat_key)
         if suffix == "back":
             if field == "volume":
+                if self._agent_supports_market_order(state.exchange):
+                    return self._render_new_order_type(chat_key)
                 return self._render_new_order_side(chat_key)
             return self._render_new_order_volume(chat_key)
         if suffix == "exit":
