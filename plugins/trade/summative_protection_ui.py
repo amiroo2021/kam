@@ -59,6 +59,11 @@ PROT_PREFIX = "sr:prot"
 #: Key under which the pending plan is stored on ``state.report``.
 PLAN_KEY = "protection_plan"
 
+#: Key under which the chosen protection leg is stored ("tp" or "sl").
+#: The centralized workflow asks for the leg directly, so the user never has
+#: to choose the operation first.
+LEG_KEY = "protection_leg"
+
 #: Key under which the pending operation is stored on ``state.report``.
 OPERATION_KEY = "protection_operation"
 
@@ -255,7 +260,10 @@ def build_plan(state: Any, desk: Any = None) -> ProtectionPlan:
     operation = state.report.get(OPERATION_KEY) or OP_SET_TP
     instrument = state.report.get(INSTRUMENT_KEY) or ""
     direction = state.report.get(DIRECTION_KEY) or DIRECTION_LONG
-    price = state.report.get(PRICE_KEY)
+    raw_price = state.report.get(PRICE_KEY)
+    # The stored price is the raw user input (a string).  It must be parsed
+    # into a Decimal before the plan builder can round it to the venue tick.
+    price = protection.parse_price(raw_price) if raw_price is not None else None
     selected = state.report.get(ACCOUNTS_KEY)
 
     candidates = candidates_for(state, direction)
@@ -361,6 +369,126 @@ def _apply_venue_ticks(desk: Any, plan: ProtectionPlan) -> None:
 # ---------------------------------------------------------------------------
 
 
+def instrument_direction_entries(state: Any) -> List[Dict[str, Any]]:
+    """Every instrument/direction combination that has open positions.
+
+    The list is derived from the cached Summative Report snapshot, so it
+    covers every instrument and every exchange/account — never just the top
+    few.  Canonical instrument grouping is preserved because the snapshot's
+    own ``instrument_key`` is used as the group key.
+    """
+    snapshot = state.report.get("snapshot")
+    if snapshot is None:
+        return []
+    scoped = snapshot.filtered(
+        state.report.get("filter_exchange"), state.report.get("filter_account")
+    )
+    groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for pos in scoped.positions:
+        side = protection.normalize_position_side(getattr(pos, "side", None))
+        if side is None:
+            continue
+        key = (str(getattr(pos, "instrument_key", "") or ""), side)
+        entry = groups.get(key)
+        if entry is None:
+            entry = {
+                "instrument_key": key[0],
+                "side": side,
+                "volume": Decimal("0"),
+                "volume_any": False,
+                "accounts": set(),
+                "positions": 0,
+                "native_symbols": set(),
+            }
+            groups[key] = entry
+        entry["positions"] += 1
+        size = getattr(pos, "size", None)
+        if size is not None:
+            entry["volume"] += size
+            entry["volume_any"] = True
+        entry["accounts"].add(
+            (str(getattr(pos, "exchange", "") or ""),
+             str(getattr(pos, "account", "") or ""))
+        )
+        native = str(getattr(pos, "exchange_instrument", "") or "").strip()
+        if native:
+            entry["native_symbols"].add(native)
+
+    entries = list(groups.values())
+    # Long before short, then by instrument: a stable, predictable order.
+    entries.sort(
+        key=lambda e: (
+            0 if e["side"] == DIRECTION_LONG else 1,
+            e["instrument_key"].lower(),
+        )
+    )
+    return entries
+
+
+def _direction_icon(side: str) -> str:
+    """Blue for BUY/LONG, red for SELL/SHORT."""
+    return "🔵" if side == DIRECTION_LONG else "🔴"
+
+
+def instrument_menu_screen(state: Any) -> ProtectionView:
+    """The per-instrument protection menu.
+
+    The direction is already known — the picker button determined it — so the
+    user is never asked again.  The menu offers the two protection legs and
+    states the default scope.
+    """
+    instrument = state.report.get(INSTRUMENT_KEY) or "?"
+    direction = state.report.get(DIRECTION_KEY) or DIRECTION_LONG
+    candidates = candidates_for(state, direction)
+    accounts = {
+        f"{t.exchange}/{t.account}" for t in candidates
+    }
+    lines = [
+        f"{_direction_icon(direction)} {instrument} — "
+        f"{protection.position_side_label(direction)}",
+        "",
+        "Scope: All exchanges and accounts",
+        f"Accounts with matching positions: {len(accounts)}",
+        f"Positions: {len(candidates)}",
+        "",
+        "Choose the protection to change:",
+        "",
+        "Both legs can be changed; each change preserves the other.",
+    ]
+    buttons = [
+        [_b("Change TP", f"{PROT_PREFIX}:leg:tp")],
+        [_b("Change SL", f"{PROT_PREFIX}:leg:sl")],
+        [_b("◀ Back", "sr:a"), _b("🏠 Home", "sr:h")],
+    ]
+    return ProtectionView("\n".join(lines), buttons)
+
+
+def leg_price_screen(state: Any) -> ProtectionView:
+    """The price prompt for one protection leg.
+
+    The prompt names the instrument and the direction, and says that 0
+    removes the protection.
+    """
+    leg = state.report.get(LEG_KEY) or "tp"
+    instrument = state.report.get(INSTRUMENT_KEY) or "?"
+    direction = state.report.get(DIRECTION_KEY) or DIRECTION_LONG
+    side_text = protection.position_side_label(direction)
+    lines = [
+        f"🛡 Change {leg.upper()} — {instrument} {side_text}",
+        "",
+        f"Enter desired {leg.upper()} price for all {instrument} {side_text} "
+        "positions across all exchanges and accounts.",
+        f"Enter 0 to remove {leg.upper()}.",
+        "",
+        "The opposite protection leg is preserved on every position.",
+    ]
+    buttons = [
+        [_b("◀ Back", f"{PROT_PREFIX}:back:menu"), _b("🏠 Home", "sr:h"),
+         _b("✕ Cancel", f"{PROT_PREFIX}:cancel")],
+    ]
+    return ProtectionView("\n".join(lines), buttons)
+
+
 def direction_screen(state: Any) -> ProtectionView:
     """The BUY / SELL screen.
 
@@ -394,6 +522,7 @@ def direction_screen(state: Any) -> ProtectionView:
     buttons = [
         [_b("🟢 BUY (long)", f"{PROT_PREFIX}:dir:{DIRECTION_LONG}")],
         [_b("🔴 SELL (short)", f"{PROT_PREFIX}:dir:{DIRECTION_SHORT}")],
+        [_b("◀ Back", "sr:a"), _b("🏠 Home", "sr:h")],
     ]
     return ProtectionView("\n".join(lines), buttons)
 
@@ -426,7 +555,9 @@ def price_screen(state: Any) -> ProtectionView:
             f"The existing {other_leg_label(operation)} is preserved.",
         ]
     buttons = [
-        [_b("◀ Back", f"{PROT_PREFIX}:back:dir")],
+        [_b("◀ Back", f"{PROT_PREFIX}:back:dir"),
+         _b("🏠 Home", "sr:h"),
+         _b("✕ Cancel", f"{PROT_PREFIX}:cancel")],
     ]
     return ProtectionView("\n".join(lines), buttons)
 
@@ -470,7 +601,9 @@ def accounts_screen(state: Any) -> ProtectionView:
         rows.append(row)
     if rows:
         buttons.extend(rows)
-    buttons.append([_b("◀ Back", f"{PROT_PREFIX}:back:price")])
+    buttons.append([_b("◀ Back", f"{PROT_PREFIX}:back:price"),
+                     _b("🏠 Home", "sr:h"),
+                     _b("✕ Cancel", f"{PROT_PREFIX}:cancel")])
     return ProtectionView("\n".join(lines), buttons)
 
 
@@ -580,7 +713,9 @@ def preview_screen(state: Any, desk: Any = None) -> ProtectionView:
 
     buttons = [
         [_b("✅ Confirm", f"{PROT_PREFIX}:confirm")],
-        [_b("◀ Back", f"{PROT_PREFIX}:back:acct")],
+        [_b("◀ Back", f"{PROT_PREFIX}:back:acct"),
+         _b("🏠 Home", "sr:h"),
+         _b("✕ Cancel", f"{PROT_PREFIX}:cancel")],
     ]
     return ProtectionView("\n".join(lines), buttons)
 

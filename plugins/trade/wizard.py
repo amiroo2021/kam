@@ -486,6 +486,12 @@ class TradeWizard:
         }:
             return self._handle_awaiting_text(chat_key, text)
         if state.state == "summative_protection_price":
+            # An explicit command is NEVER a price.  "/start", "/trade" and
+            # friends must fall through to normal command dispatch instead
+            # of being swallowed as a protection price.
+            stripped = str(text or "").strip()
+            if stripped.startswith("/"):
+                return None
             return self._handle_summative_protection_price(chat_key, text)
         return None
 
@@ -4542,13 +4548,46 @@ class TradeWizard:
     def _handle_summative_protection_price(
         self, chat_key: Tuple[Any, ...], text: str
     ) -> Screen:
-        """Consume the entered protection price and move to account select."""
+        """Consume the entered protection price and move to the preview.
+
+        A price of zero removes the selected protection, so it is a valid
+        answer.  A negative or non-numeric answer is an explicit validation
+        error and the prompt is repeated, so the user can re-enter.
+        """
         state = self._state_for(chat_key)
         operation = state.report.get(summative_protection_ui.OPERATION_KEY) or "set_tp"
-        state.report[summative_protection_ui.PRICE_KEY] = str(text).strip()
+        leg = state.report.get(summative_protection_ui.LEG_KEY)
+        raw = str(text).strip()
+        state.report[summative_protection_ui.PRICE_KEY] = raw
+
         if not protection.is_removal(operation):
-            parsed = protection.parse_price(text)
-            if parsed is None or parsed <= 0:
+            parsed = protection.parse_price(raw)
+            if parsed is None or parsed < 0:
+                state.state = "summative_protection_price"
+                view = (
+                    summative_protection_ui.leg_price_screen(state)
+                    if leg else summative_protection_ui.price_screen(state)
+                )
+                text_out = (
+                    "⚠ That is not a valid price. Enter a positive number, "
+                    "or 0 to remove the protection.\n\n" + view.text
+                )
+                return Screen(
+                    text=text_out, buttons=view.buttons,
+                    state="summative_protection_price",
+                )
+            if parsed == 0 and leg:
+                # Zero removes the selected leg instead of setting it.  This
+                # applies to the centralized leg flow only: the legacy
+                # direction-then-price flow keeps its own rule that a
+                # non-positive price is invalid.
+                state.report[summative_protection_ui.OPERATION_KEY] = (
+                    protection.OP_REMOVE_TP if leg == "tp"
+                    else protection.OP_REMOVE_SL
+                )
+                state.report.pop(summative_protection_ui.PRICE_KEY, None)
+            elif parsed == 0:
+                # Legacy flow: a non-positive price is invalid.
                 state.state = "summative_protection_price"
                 view = summative_protection_ui.price_screen(state)
                 text_out = (
@@ -4559,7 +4598,16 @@ class TradeWizard:
                     text=text_out, buttons=view.buttons,
                     state="summative_protection_price",
                 )
+
         state.state = "summative_report"
+        if leg:
+            # The centralized workflow defaults to ALL eligible accounts, so
+            # there is no separate account-selection step.  Go straight to
+            # the preview, which shows every targeted account.
+            view = summative_protection_ui.preview_screen(state, self._desk)
+            return Screen(
+                text=view.text, buttons=view.buttons, state="summative_report"
+            )
         view = summative_protection_ui.accounts_screen(state)
         return Screen(text=view.text, buttons=view.buttons, state="summative_report")
 
@@ -4572,7 +4620,34 @@ class TradeWizard:
         parts = suffix[len(prefix):].split(":")
         action = parts[0] if parts else ""
 
-        if action == "dir":
+        if action == "pick":
+            # The picker sets the instrument and the direction; the wizard
+            # must not wait for free text on this screen.
+            state.state = "summative_report"
+        elif action == "leg":
+            # The leg price prompt awaits numeric input.
+            state.state = "summative_protection_price"
+            view = summative_report_ui.handle(self._desk, state, suffix)
+            return Screen(
+                text=view.text, buttons=view.buttons,
+                state="summative_protection_price",
+            )
+        elif action == "price-set":
+            # The price was carried by the callback.  It goes through exactly
+            # the same validation and the same plan builder as the free-text
+            # path, so a typed price and a submitted price cannot diverge.
+            value = suffix[len(prefix) + len("price-set"):].lstrip(":")
+            state.state = "summative_report"
+            return self._handle_summative_protection_price(chat_key, value)
+        elif action == "cancel":
+            # Cancelling must release the pending numeric-input state.
+            state.state = "summative_report"
+            state.report.pop(summative_protection_ui.PRICE_KEY, None)
+            state.report.pop(summative_protection_ui.PLAN_KEY, None)
+            state.report.pop(summative_protection_ui.LEG_KEY, None)
+            view = summative_report_ui.handle(self._desk, state, suffix)
+            return Screen(text=view.text, buttons=view.buttons, state="summative_report")
+        elif action == "dir":
             state.state = "summative_report"
         elif action == "price":
             operation = state.report.get(summative_protection_ui.OPERATION_KEY) or "set_tp"
@@ -4631,6 +4706,32 @@ class TradeWizard:
             state.report.pop(summative_protection_ui.PRICE_KEY, None)
             view = summative_report_ui.handle(self._desk, state, suffix)
             return Screen(text=view.text, buttons=view.buttons, state="summative_report")
+
+        if action == "cancel":
+            # Cancelling abandons the pending operation entirely.
+            state.state = "summative_report"
+            state.report.pop(summative_protection_ui.PRICE_KEY, None)
+            state.report.pop(summative_protection_ui.PLAN_KEY, None)
+            state.report.pop(summative_protection_ui.LEG_KEY, None)
+            view = summative_report_ui.handle(self._desk, state, suffix)
+            return Screen(text=view.text, buttons=view.buttons, state="summative_report")
+
+        if action in ("leg", "pick"):
+            # The user navigated within the protection flow while the
+            # pending-input state was still set.  Re-enter the flow with the
+            # pending state released.
+            state.state = "summative_report"
+            state.report.pop(summative_protection_ui.PRICE_KEY, None)
+            view = summative_report_ui.handle(self._desk, state, suffix)
+            return Screen(text=view.text, buttons=view.buttons, state="summative_report")
+
+        if action == "price-set":
+            # The price was carried by the callback.  It goes through exactly
+            # the same validation and the same plan builder as the free-text
+            # path, so a typed price and a submitted price cannot diverge.
+            value = suffix[len(prefix) + len("price-set"):].lstrip(":")
+            state.state = "summative_report"
+            return self._handle_summative_protection_price(chat_key, value)
 
         if is_protection and action in {"", "confirm", "preview", "acct", "price"}:
             # Re-entering the protection flow from the prompt keeps the

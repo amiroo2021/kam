@@ -790,24 +790,50 @@ def _paginate_lines(
     if not body:
         return [header + footer]
 
+    pages: List[List[str]] = []
+    for start, end in _paginate_ranges(header, body, footer, limit=limit):
+        pages.append(header + list(body[start:end]) + footer)
+    return pages or [header + footer]
+
+
+def _paginate_ranges(
+    header: List[str],
+    body: List[str],
+    footer: List[str],
+    *,
+    limit: int = _DETAIL_MESSAGE_LIMIT,
+) -> List[Tuple[int, int]]:
+    """Split ``body`` into page ranges that fit Telegram's limit.
+
+    Returns a list of ``(start, end)`` index pairs into ``body``.  The body
+    is never truncated: every entry lands on exactly one page.
+
+    This is the shared pagination primitive.  :func:`_paginate_lines` uses
+    it to build message pages; a screen that needs one button per entry
+    uses it to know which entries belong to the current page.
+    """
+    if not body:
+        return []
+
     def _chars(lines: List[str]) -> int:
-        # Every line is joined with "\\n", so the count includes the
+        # Every line is joined with "\n", so the count includes the
         # separators between the lines.
         return sum(len(str(line)) for line in lines) + max(0, len(lines) - 1)
 
-    pages: List[List[str]] = []
+    ranges: List[Tuple[int, int]] = []
+    start = 0
     current: List[str] = []
     overhead = _chars(header) + _chars(footer) + 2  # +2 for the joining newlines
-    for entry in body:
+    for index, entry in enumerate(body):
         candidate = current + [entry]
         if current and overhead + _chars(candidate) > limit:
-            pages.append(header + current + footer)
+            ranges.append((start, index))
+            start = index
             current = [entry]
         else:
             current = candidate
-    if current:
-        pages.append(header + current + footer)
-    return pages or [header + footer]
+    ranges.append((start, len(body)))
+    return ranges
 
 
 def _enforce_message_limit(lines: List[str], limit: int = _DETAIL_MESSAGE_LIMIT) -> List[str]:
@@ -975,6 +1001,78 @@ def _net_position_detail(state: Any, index_text: str) -> ReportView:
     )
 
 
+def _protection_picker_view(state: Any) -> ReportView:
+    """The instrument + direction picker, paginated.
+
+    The picker reuses the SHARED pagination mechanism.  One line and one
+    button per instrument/direction combination; the header carries the
+    total count so every page states it; Prev/Next rebuild the page from
+    the cached snapshot without issuing a new exchange query.
+    """
+    state.report["view"] = "protection_picker"
+    entries = summative_protection_ui.instrument_direction_entries(state)
+
+    header: List[str] = [
+        "🛡 Set TP and SL",
+        "",
+        "Select an instrument and direction to manage.",
+        "",
+        "Every position of the chosen direction is included; the opposite",
+        "direction is never modified.",
+        "",
+        f"Instrument / direction combinations: {len(entries)} total",
+        "",
+    ]
+
+    body: List[str] = []
+    for entry in entries:
+        side = entry["side"]
+        icon = summative_protection_ui._direction_icon(side)
+        direction_text = protection.position_side_label(side)
+        volume = (
+            summative_protection_ui._fmt_qty(entry["volume"])
+            if entry["volume_any"] else "—"
+        )
+        body.append(
+            f"{icon} {entry['instrument_key']}  ·  {direction_text}"
+            f"  ·  qty {volume}"
+            f"  ·  {len(entry['accounts'])} acct"
+            f"  ·  {entry['positions']} pos"
+        )
+
+    footer: List[str] = [
+        "",
+        "Blue = BUY (long)   ·   Red = SELL (short)",
+    ]
+
+    ranges = _paginate_ranges(header, body, footer)
+    page = max(0, int(state.report.get("picker_page", 0)))
+    page = min(page, len(ranges) - 1) if ranges else 0
+    state.report["picker_page"] = page
+    start, end = ranges[page] if ranges else (0, 0)
+
+    # One button per entry on this page, in the same order as the text.
+    rows: List[List[Dict[str, str]]] = []
+    for offset in range(start, end):
+        entry = entries[offset]
+        icon = summative_protection_ui._direction_icon(entry["side"])
+        label = f"{icon} {entry['instrument_key']}  ({entry['positions']} pos)"
+        rows.append([_b(label, f"{summative_protection_ui.PROT_PREFIX}:pick:{offset}")])
+
+    if len(ranges) > 1:
+        nav: List[Dict[str, str]] = []
+        if page > 0:
+            nav.append(_b("◀ Prev", "sr:atlp"))
+        nav.append(_b(f"{page + 1}/{len(ranges)}", "sr:atlpage"))
+        if page + 1 < len(ranges):
+            nav.append(_b("Next ▶", "sr:atln"))
+        rows.append(nav)
+
+    rows.append(_standard_nav(back="sr:a"))
+    lines = _enforce_message_limit(header + body[start:end] + footer)
+    return ReportView("\n".join(lines), rows)
+
+
 def _actions_menu(desk: Any, state: Any) -> ReportView:
     state.report["view"] = "actions"
     snapshot = _scope(state, _report_snapshot(desk, state))
@@ -984,9 +1082,14 @@ def _actions_menu(desk: Any, state: Any) -> ReportView:
         _freshness(snapshot),
         "",
         "Bulk future operations — read-only stubs.",
-        "These buttons do NOT submit, cancel, transfer, or modify accounts.",
+        "Manage protection across every exchange and account, or open a",
+        "read-only stub for a future operation.",
         "",
-        "When enabled, this menu will offer:",
+        "🛡️ Set TP and SL — manage Take Profit and Stop Loss for every",
+        "instrument and direction that has open positions.",
+        "",
+        "The buttons below are READ-ONLY STUBS.  They do NOT submit, cancel,",
+        "transfer, or modify accounts:",
         "• Close all positions on a symbol across all exchanges",
         "• Close all positions on an exchange",
         "• Cancel all open orders on an exchange",
@@ -994,6 +1097,7 @@ def _actions_menu(desk: Any, state: Any) -> ReportView:
         "Every action requires an explicit confirmation step before submitting.",
     ]
     buttons: List[List[Dict[str, str]]] = [
+        [_b("🛡️ Set TP and SL", "sr:atsl")],
         [_b("Close symbol — choose", "sr:asym")],
         [_b("Close exchange — choose", "sr:aex")],
         [_b("Cancel all orders — confirm", "sr:acancel")],
@@ -1475,6 +1579,66 @@ def _protection_route(state: Any, suffix: str, desk: Any = None) -> ReportView:
     action = parts[0] if parts else ""
     rest = parts[1:]
 
+    if action == "pick":
+        # The picker button already encodes the instrument AND the direction,
+        # so the user is never asked for the direction again.
+        entries = summative_protection_ui.instrument_direction_entries(state)
+        try:
+            index = int(rest[0]) if rest else -1
+        except (TypeError, ValueError):
+            index = -1
+        if not (0 <= index < len(entries)):
+            # An out-of-range index falls back to the picker itself.
+            return _protection_picker_view(state)
+        entry = entries[index]
+        state.report[summative_protection_ui.INSTRUMENT_KEY] = entry["instrument_key"]
+        state.report[summative_protection_ui.DIRECTION_KEY] = entry["side"]
+        # Default scope: ALL eligible exchanges and accounts.  No separate
+        # account-selection step is required.
+        state.report[summative_protection_ui.ACCOUNTS_KEY] = None
+        state.report.pop(summative_protection_ui.PRICE_KEY, None)
+        state.report.pop(summative_protection_ui.PLAN_KEY, None)
+        view = summative_protection_ui.instrument_menu_screen(state)
+        return ReportView(view.text, view.buttons)
+
+    if action == "leg":
+        # The user chose which protection leg to change on a known
+        # instrument/direction.  The operation follows from the leg.
+        leg = (rest[0] if rest else "tp").lower()
+        if leg not in ("tp", "sl"):
+            leg = "tp"
+        state.report[summative_protection_ui.LEG_KEY] = leg
+        operation = {
+            "tp": protection.OP_SET_TP,
+            "sl": protection.OP_SET_SL,
+        }[leg]
+        state.report[summative_protection_ui.OPERATION_KEY] = operation
+        state.report.pop(summative_protection_ui.PRICE_KEY, None)
+        state.report.pop(summative_protection_ui.PLAN_KEY, None)
+        view = summative_protection_ui.leg_price_screen(state)
+        return ReportView(view.text, view.buttons)
+
+    if action == "cancel":
+        # Cancelling abandons the pending operation entirely and clears the
+        # stored price, so a stale confirmation can never be used.
+        state.report.pop(summative_protection_ui.PRICE_KEY, None)
+        state.report.pop(summative_protection_ui.PLAN_KEY, None)
+        state.report.pop(summative_protection_ui.LEG_KEY, None)
+        return _actions_menu(desk, state)
+
+    if action == "price-set":
+        # The price was carried by the callback.  The wizard intercepts this
+        # route and validates the price before it reaches here, so the
+        # preview is rendered directly.
+        view = summative_protection_ui.preview_screen(state, desk)
+        return ReportView(view.text, view.buttons)
+
+    if action == "back" and rest and rest[0] == "menu":
+        # Back from the leg price prompt returns to the instrument menu.
+        state.report.pop(summative_protection_ui.PRICE_KEY, None)
+        view = summative_protection_ui.instrument_menu_screen(state)
+        return ReportView(view.text, view.buttons)
+
     if action == "dir":
         direction = rest[0] if rest else protection.DIRECTION_LONG
         if protection.normalize_direction(direction) is None:
@@ -1557,7 +1721,7 @@ def _action_stub(state: Any, action: str) -> ReportView:
         "",
         "No exchange writes were performed.",
     ]
-    return ReportView("\n".join(lines), _standard_nav(back="sr:nd:0"))
+    return ReportView("\n".join(lines), _standard_nav(back="sr:a"))
 
 
 def handle(desk: Any, state: Any, suffix: str) -> ReportView:
@@ -1570,6 +1734,18 @@ def handle(desk: Any, state: Any, suffix: str) -> ReportView:
         return _net_positions_view(desk, state)
     if suffix == "sr:a":
         return _actions_menu(desk, state)
+    if suffix in ("sr:atsl", "sr:atlp", "sr:atln"):
+        # The centralized aggregate TP/SL workflow.  The picker is built from
+        # the cached snapshot, so it needs no new exchange query.
+        if suffix == "sr:atlp":
+            state.report["picker_page"] = max(
+                0, int(state.report.get("picker_page", 0)) - 1
+            )
+        elif suffix == "sr:atln":
+            state.report["picker_page"] = (
+                int(state.report.get("picker_page", 0)) + 1
+            )
+        return _protection_picker_view(state)
     if suffix == "sr:s":
         return _settings_menu(desk, state)
     if suffix == "sr:p":
