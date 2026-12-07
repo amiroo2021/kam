@@ -177,11 +177,20 @@ def candidates_for(state: Any, direction: str) -> List[ProtectionTarget]:
         side = protection.normalize_position_side(getattr(position, "side", None))
         if wanted is None or side != wanted:
             continue
-        native_symbol = str(
-            getattr(position, "exchange_instrument", None)
-            or getattr(position, "symbol", "")
-            or ""
-        ).strip()
+        # The native symbol and the side come from the shared helpers, so
+        # the plan describes a position exactly the way the fresh read and
+        # the verification read do.
+        native_symbol = protection.normalize_native_symbol(
+            getattr(position, "exchange_instrument", None),
+            getattr(position, "symbol", None),
+        )
+        if not native_symbol:
+            continue
+        # The symbol the venue's write operation expects.  Venues that map
+        # the symbol to their own native market internally accept the
+        # display symbol they published; the identity comparison still uses
+        # the native symbol above.
+        write_symbol = str(getattr(position, "symbol", "") or "").strip() or None
         tickets = getattr(position, "position_tickets", None) or []
         ticket = getattr(position, "ticket", None)
         if ticket in (None, "") and len(tickets) == 1:
@@ -196,6 +205,7 @@ def candidates_for(state: Any, direction: str) -> List[ProtectionTarget]:
                     or ""
                 ),
                 native_symbol=native_symbol,
+                write_symbol=write_symbol,
                 instrument_key=str(getattr(position, "instrument_key", "") or ""),
                 side=side or "",
                 ticket=str(ticket) if ticket not in (None, "") else None,
@@ -731,6 +741,25 @@ def result_screen(
     Every bucket is reported separately: confirmed, failed, skipped,
     unsupported and uncertain.  Nothing that was not verified is shown as
     confirmed.
+
+    A skipped target is reported ONCE.  It used to appear both as a skipped
+    outcome and again in the excluded list, which double-counted every
+    position the fresh read could not match.  The excluded list now only
+    carries the targets that never became an outcome at all.
+
+    The outcome kinds are distinct:
+      ``confirmed``   the protection was written and independently verified
+      ``failed``      the venue rejected the write
+      ``uncertain``   the write could not be proven
+      ``skipped``     the target was deliberately not written (changed,
+                     ambiguous, duplicate protection, ...)
+      ``identity_mismatch``  the report and the live position describe the
+                     position differently - the position was NOT proven
+                     closed and was NOT modified
+      ``closed``      a successful read proved the position is no longer open
+      ``read_failed`` the position could not be read at all - never
+                     interpreted as a closure
+      ``unsupported`` the venue does not support the operation
     """
     from plugins.trade.summative_protection_exec import ProtectionJobResult
 
@@ -740,14 +769,26 @@ def result_screen(
     for outcome in outcomes:
         counts[outcome.outcome] = counts.get(outcome.outcome, 0) + 1
 
+    confirmed = counts.get(protection.OUTCOME_CONFIRMED, 0)
+    failed = counts.get(protection.OUTCOME_FAILED, 0)
+    skipped = counts.get(protection.OUTCOME_SKIPPED, 0)
+    unsupported = counts.get(protection.OUTCOME_UNSUPPORTED, 0)
+    uncertain = counts.get(protection.OUTCOME_UNCERTAIN, 0)
+    mismatch = counts.get(protection.OUTCOME_IDENTITY_MISMATCH, 0)
+    closed = counts.get(protection.OUTCOME_CLOSED, 0)
+    read_failed = counts.get(protection.OUTCOME_READ_FAILED, 0)
+
     lines = [
-        f"🛡 {operation_label(plan.operation)} — {plan.instrument_key}",
+        f"\U0001f6e1 {operation_label(plan.operation)} - {plan.instrument_key}",
         "",
-        f"✅ Confirmed: {counts['confirmed']}",
-        f"❌ Failed: {counts['failed']}",
-        f"⏭ Skipped: {counts['skipped']}",
-        f"⛔ Unsupported: {counts['unsupported']}",
-        f"❓ Uncertain: {counts['uncertain']}",
+        f"\u2705 Confirmed: {confirmed}",
+        f"\u274c Failed: {failed}",
+        f"\u23ed Skipped: {skipped}",
+        f"\U0001f500 Identity mismatch (not modified): {mismatch}",
+        f"\U0001f6aa No longer open: {closed}",
+        f"\U0001f4e1 Unreadable position: {read_failed}",
+        f"\u26d4 Unsupported: {unsupported}",
+        f"\u2753 Uncertain: {uncertain}",
         "",
     ]
 
@@ -757,35 +798,71 @@ def result_screen(
             return
         lines.append(title)
         for outcome in rows:
-            ticket = f" · {outcome.ticket}" if outcome.ticket else ""
+            ticket = f" \u00b7 {outcome.ticket}" if outcome.ticket else ""
             lines.append(
-                f"• {outcome.exchange}/{outcome.account} {outcome.native_symbol}{ticket}"
+                f"\u2022 {outcome.exchange}/{outcome.account} "
+                f"{outcome.native_symbol}{ticket}"
             )
             if outcome.message:
                 lines.append(f"   {outcome.message}")
         lines.append("")
 
-    _section("Confirmed:", "confirmed")
-    _section("Failed:", "failed")
-    _section("Uncertain (state must be reconciled):", "uncertain")
-    _section("Skipped:", "skipped")
-    _section("Unsupported:", "unsupported")
+    _section("Confirmed:", protection.OUTCOME_CONFIRMED)
+    _section("Failed:", protection.OUTCOME_FAILED)
+    _section("Uncertain (state must be reconciled):", protection.OUTCOME_UNCERTAIN)
+    _section("Identity mismatch (the position was NOT modified):",
+              protection.OUTCOME_IDENTITY_MISMATCH)
+    _section("No longer open:", protection.OUTCOME_CLOSED)
+    _section("Unreadable position (NOT treated as closed):",
+              protection.OUTCOME_READ_FAILED)
+    _section("Skipped:", protection.OUTCOME_SKIPPED)
+    _section("Unsupported:", protection.OUTCOME_UNSUPPORTED)
 
-    if exclusions:
+    # A target that produced an outcome is already reported above.  Only the
+    # exclusions that never became an outcome are listed here, so no target
+    # is reported twice.
+    reported = {
+        (o.exchange, o.account, o.native_symbol) for o in outcomes
+    }
+    remaining = [
+        e for e in exclusions
+        if (e.exchange, e.account, e.native_symbol) not in reported
+    ]
+    if remaining:
         lines.append("Excluded:")
-        for exclusion in exclusions:
+        for exclusion in remaining:
             lines.append(
-                f"• {exclusion.exchange}/{exclusion.account} "
-                f"{exclusion.native_symbol or ''} — {exclusion.reason}"
+                f"\u2022 {exclusion.exchange}/{exclusion.account} "
+                f"{exclusion.native_symbol or ''} - {exclusion.reason}"
             )
         lines.append("")
 
     if errors:
         lines.append("Errors:")
         for error in errors:
-            lines.append(f"• {error}")
+            lines.append(f"\u2022 {error}")
         lines.append("")
 
-    lines.append("Opposite-leg preservation was verified on every confirmed position.")
-    buttons = [[_b("◀ Back to report", "sr:m")]]
+    # The opposite-leg claim is only made when at least one position was
+    # actually verified.  Claiming it for zero confirmed positions was
+    # false: nothing was verified.
+    if confirmed:
+        lines.append(
+            "Opposite-leg preservation was verified on every confirmed position."
+        )
+    else:
+        lines.append(
+            "No opposite-leg verification was performed because no position "
+            "was confirmed."
+        )
+
+    # State plainly whether anything was changed.
+    wrote = confirmed + failed + uncertain
+    if wrote == 0:
+        lines.append("No positions were modified.")
+    elif confirmed == 0:
+        lines.append(
+            "No modifications confirmed; exchange state may have changed."
+        )
+    buttons = [[_b("\u25c0 Back to report", "sr:m")]]
     return ProtectionView("\n".join(lines), buttons)

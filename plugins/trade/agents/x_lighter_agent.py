@@ -27,9 +27,9 @@ import re
 import threading
 import time
 from collections import deque
-from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import requests
 
@@ -7328,6 +7328,56 @@ _LIGHTER_URL_ROBINHOOD = "https://robinhood.zklighter.elliot.ai"
 _LIGHTER_DEFAULT_BASE_URL = _LIGHTER_URL_ARBITRUM
 
 
+def _lighter_price_increment(market: Mapping[str, Any]) -> Optional[str]:
+    """The authoritative price increment for a Lighter market.
+
+    Lighter's market catalog does NOT publish a ``tick_size`` field.  It
+    publishes ``price_decimals`` (and ``supported_price_decimals``), which
+    is the number of decimal places a price may carry.  The price increment
+    is therefore ``10 ** -price_decimals``.
+
+    The decimals are read with an explicit "is it present" test, never a
+    truthiness test: ``price_decimals=0`` is a REAL value meaning whole
+    prices, and ``0 or 4`` would silently replace it with 4.
+
+    The two decimal fields must agree.  When they disagree the metadata is
+    conflicting and this returns ``None`` so the caller fails closed rather
+    than writing a price the venue would round differently.
+
+    Returns the increment as a plain decimal string, or ``None`` when the
+    metadata is missing or malformed.
+    """
+    raw = market.get("price_decimals")
+    if raw is None:
+        raw = market.get("supported_price_decimals")
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    try:
+        decimals = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if decimals < 0:
+        return None
+
+    # When both fields are present they must agree, otherwise the metadata
+    # is contradictory and must not be trusted.
+    other = market.get("supported_price_decimals")
+    if other is not None and not isinstance(other, bool):
+        try:
+            if int(str(other).strip()) != decimals:
+                return None
+        except (TypeError, ValueError):
+            return None
+
+    try:
+        increment = Decimal(1).scaleb(-decimals)
+    except (InvalidOperation, ValueError):
+        return None
+    return format(increment, "f")
+
+
 def _execute_resolve_instrument(request: Dict[str, Any]) -> CanonicalResponse:
     """Resolve a symbol to its market metadata (size/price decimals)."""
     account_name = str(request.get("account") or "").strip()
@@ -7364,7 +7414,7 @@ def _execute_resolve_instrument(request: Dict[str, Any]) -> CanonicalResponse:
         "size_decimals": int(market.get("size_decimals") or 0),
         "price_decimals": int(market.get("price_decimals") or 0),
         "min_base_amount": str(market.get("min_base_amount") or ""),
-        "tick_size": str(market.get("tick_size") or ""),
+        "tick_size": _lighter_price_increment(market) or "",
     }
     instrument_obj = CanonicalInstrument(
         requested_symbol=requested_symbol,
@@ -7423,7 +7473,7 @@ def _execute_market_constraints(request: Dict[str, Any]) -> CanonicalResponse:
         "price_decimals": int(market.get("price_decimals") or market.get("supported_price_decimals") or 0),
         "min_base_amount": str(market.get("min_base_amount") or ""),
         "min_quote_amount": str(market.get("min_quote_amount") or ""),
-        "tick_size": str(market.get("tick_size") or ""),
+        "tick_size": _lighter_price_increment(market) or "",
     }
     return make_success(
         operation="market_constraints",

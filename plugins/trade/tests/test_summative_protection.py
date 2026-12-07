@@ -19,8 +19,11 @@ from plugins.trade.canonical import (
 from plugins.trade.summative_protection import (
     ELIGIBLE_EXCHANGES,
     EXCLUDED_EXCHANGES,
+    OUTCOME_CLOSED,
     OUTCOME_CONFIRMED,
     OUTCOME_FAILED,
+    OUTCOME_IDENTITY_MISMATCH,
+    OUTCOME_READ_FAILED,
     OUTCOME_SKIPPED,
     OUTCOME_UNCERTAIN,
     OUTCOME_UNSUPPORTED,
@@ -669,10 +672,15 @@ class TestJobExecution(unittest.TestCase):
         self.assertNotIn("set_tp", [c["operation"] for c in desk.calls])
 
     def test_position_vanished_after_confirmation_is_skipped(self) -> None:
+        # A successful read that proves the position is gone is reported as
+        # a CLOSED position, not as a generic skip: the operator must be
+        # able to tell a genuine closure apart from an identity mismatch.
         desk = FakeDesk(positions={"bulk/main": []})
         plan = self._plan(targets=[target(exchange="bulk", account="main")])
         result = run_protection_job(desk, plan, job_id="job-3")
-        self.assertEqual(result.counts()[OUTCOME_SKIPPED], 1)
+        self.assertEqual(result.counts()[OUTCOME_CLOSED], 1)
+        self.assertEqual(result.counts()[OUTCOME_SKIPPED], 0)
+        self.assertEqual(result.counts()[OUTCOME_IDENTITY_MISMATCH], 0)
         self.assertNotIn("set_tp", [c["operation"] for c in desk.calls])
 
     def test_new_position_not_in_the_plan_is_never_written(self) -> None:
@@ -725,10 +733,14 @@ class TestJobExecution(unittest.TestCase):
         self.assertEqual(counts[OUTCOME_CONFIRMED], 0)
 
     def test_read_failure_before_write_is_uncertain(self) -> None:
+        # A failed read is NEVER evidence that a position closed.  It is
+        # reported as its own kind so it cannot be mistaken for a closure.
         desk = FakeDesk(read_error="Too Many Requests")
         plan = self._plan(targets=[target(exchange="bulk", account="main")])
         result = run_protection_job(desk, plan, job_id="job-7")
-        self.assertEqual(result.counts()[OUTCOME_UNCERTAIN], 1)
+        self.assertEqual(result.counts()[OUTCOME_READ_FAILED], 1)
+        self.assertEqual(result.counts()[OUTCOME_CLOSED], 0)
+        self.assertEqual(result.counts()[OUTCOME_UNCERTAIN], 0)
         self.assertNotIn("set_tp", [c["operation"] for c in desk.calls])
 
     def test_write_failure_is_reported_as_failed(self) -> None:

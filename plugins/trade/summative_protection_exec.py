@@ -20,13 +20,17 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
+from collections import Counter
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from plugins.trade.summative_protection import (
     ELIGIBLE_EXCHANGES,
+    OUTCOME_CLOSED,
     OUTCOME_CONFIRMED,
     OUTCOME_FAILED,
+    OUTCOME_IDENTITY_MISMATCH,
+    OUTCOME_READ_FAILED,
     OUTCOME_SKIPPED,
     OUTCOME_UNCERTAIN,
     OUTCOME_UNSUPPORTED,
@@ -41,6 +45,8 @@ from plugins.trade.summative_protection import (
     effective_price,
     is_removal,
     match_fresh,
+    normalize_identity_side,
+    normalize_native_symbol,
     operation_leg,
     other_leg_intact,
     round_to_tick,
@@ -173,10 +179,23 @@ def read_positions(
 
     targets: List[ProtectionTarget] = []
     for position in list(getattr(response, "positions", None) or []):
-        symbol = str(getattr(position, "symbol", "") or "").strip()
-        if not symbol:
+        # The native symbol and the side MUST be derived exactly the way the
+        # plan derives them, otherwise the identity comparison fails for
+        # every position and the job writes nothing.  The shared helpers are
+        # the single definition used by candidate construction, plan
+        # construction, fresh-position validation, execution target
+        # resolution and post-write verification.
+        native_symbol = normalize_native_symbol(
+            getattr(position, "exchange_instrument", None),
+            getattr(position, "symbol", None),
+        )
+        if not native_symbol:
             continue
-        side = str(getattr(position, "side", "") or "").strip().lower()
+        # The symbol the venue's write operation expects.  It is the
+        # display symbol the venue published; the venue maps it to its own
+        # native market internally where the two differ.
+        write_symbol = str(getattr(position, "symbol", "") or "").strip() or None
+        side = normalize_identity_side(getattr(position, "side", None))
         size = _decimal(getattr(position, "size", None))
         if size is None:
             continue
@@ -195,7 +214,8 @@ def read_positions(
             exchange=exchange,
             account=account,
             account_label=account,
-            native_symbol=symbol,
+            native_symbol=native_symbol,
+            write_symbol=write_symbol,
             side=side,
             ticket=str(ticket) if ticket not in (None, "") else None,
             tickets=ticket_list or None,
@@ -302,7 +322,11 @@ def build_request(
         "operation": operation,
         "exchange": target.exchange,
         "account": target.account,
-        "symbol": target.native_symbol,
+        # The WRITE symbol is the one the venue's set_tp/set_sl handler
+        # parses.  It is deliberately NOT the identity symbol: the native
+        # symbol identifies the market for the exact-match comparison, while
+        # the venue resolves its own market from the symbol it published.
+        "symbol": target.symbol_for_write,
         "side": target.side,
     }
     if is_removal(plan.operation):
@@ -568,7 +592,10 @@ def run_protection_job(
         result.errors.append(f"{key}: {error}")
         result.outcomes.append(
             ProtectionOutcome(
-                outcome=OUTCOME_UNCERTAIN,
+                # A failed read is NOT evidence that a position closed.  It is
+                # reported as its own kind so it can never be mistaken for a
+                # closure.
+                outcome=OUTCOME_READ_FAILED,
                 exchange=key.split("/", 1)[0],
                 account=key.split("/", 1)[1] if "/" in key else key,
                 operation=plan.operation,
@@ -596,6 +623,11 @@ def run_protection_job(
         current, miss_reason = match_fresh(planned, fresh[key])
         if current is None:
             reason = miss_reason or "position no longer exists"
+            # A miss is NOT automatically a closure.  Only a reason that
+            # proves the position is gone counts as closed; an identity
+            # mismatch means the report and the live position describe the
+            # position differently and the position was NOT modified.
+            kind = _classify_miss(reason)
             result.exclusions.append(
                 Exclusion(
                     planned.exchange, planned.account, planned.account_label,
@@ -604,7 +636,7 @@ def run_protection_job(
             )
             result.outcomes.append(
                 ProtectionOutcome(
-                    outcome=OUTCOME_SKIPPED,
+                    outcome=kind,
                     exchange=planned.exchange,
                     account=planned.account,
                     account_label=planned.account_label,
@@ -659,7 +691,23 @@ def run_protection_job(
         safe.append(current)
 
     if not safe:
-        result.errors.append("every planned position changed before execution")
+        # Say WHY nothing was written.  "changed" was wrong for a position
+        # that was merely described differently, and it hid the fact that no
+        # write was dispatched at all.
+        reasons = Counter(
+            _classify_miss(o.message) for o in result.outcomes
+            if o.outcome in (
+                OUTCOME_SKIPPED, OUTCOME_CLOSED, OUTCOME_IDENTITY_MISMATCH,
+            )
+        )
+        detail = ", ".join(
+            "%s: %d" % (bucket, count)
+            for bucket, count in sorted(reasons.items())
+        ) or "no target could be matched"
+        result.errors.append(
+            "no position could be safely matched before execution "
+            "(%s); nothing was written" % detail
+        )
         return result
 
     # --- 3. overlap guard -------------------------------------------------
@@ -723,6 +771,36 @@ def run_protection_job(
         reg.release(job_id)
 
     return result
+
+
+def _classify_miss(reason: str) -> str:
+    """Classify a fresh-read miss into a distinct outcome kind.
+
+    The distinction matters operationally:
+
+    * ``position no longer exists`` is the ONLY reason that proves the
+      position closed, so it maps to ``OUTCOME_CLOSED``.
+    * a symbol, side or ticket mismatch means the report and the live
+      position describe the position differently.  The position is NOT known
+      to have closed and was NOT modified, so it maps to
+      ``OUTCOME_IDENTITY_MISMATCH``.
+    * an ambiguous match means the identity could not be resolved safely.
+
+    Every other reason is a deliberate skip.
+    """
+    text = str(reason or "").strip().lower()
+    if not text:
+        return OUTCOME_IDENTITY_MISMATCH
+    if text.startswith("position no longer exists"):
+        return OUTCOME_CLOSED
+    if (
+        "native symbol differs" in text
+        or "direction differs" in text
+        or "ticket is no longer reported" in text
+        or "several live positions match" in text
+    ):
+        return OUTCOME_IDENTITY_MISMATCH
+    return OUTCOME_SKIPPED
 
 
 def _changed_reason(planned: ProtectionTarget, current: ProtectionTarget) -> Optional[str]:

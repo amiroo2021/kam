@@ -204,6 +204,85 @@ def normalize_position_side(value: Any) -> Optional[str]:
     return None
 
 
+# ------------------------------------------------------------------
+# Shared position identity
+# ------------------------------------------------------------------
+#
+# A position is identified by (exchange, account, native symbol, side,
+# ticket).  The SAME position must be described the SAME way by every
+# producer: the report snapshot, the confirmed plan, the fresh read and
+# the post-write verification.  When two producers disagree about the
+# symbol or the side, the identity comparison silently fails and every
+# target is reported as "position no longer exists" even though the
+# position is still open.
+#
+# Two conventions exist in the codebase and both are normalized here:
+#
+#   * symbol  — the venue's native instrument (``exchange_instrument``)
+#                when the venue reports one, otherwise the display symbol.
+#   * side    — ``buy``/``sell``, with ``long``/``short`` and any casing
+#                collapsed onto them.
+
+
+def normalize_native_symbol(
+    exchange_instrument: Any = None,
+    symbol: Any = None,
+) -> str:
+    """The venue-native symbol for a position.
+
+    ``exchange_instrument`` is authoritative when present because it is the
+    identifier the venue itself uses for the market.  ``symbol`` is the
+    fallback for venues that do not report a separate native instrument.
+
+    The comparison is EXACT: no alias table, no prefix matching and no
+    case-folding of the venue's own identifier beyond stripping surrounding
+    whitespace.  Two different native symbols are two different markets.
+    """
+    native = str(exchange_instrument or "").strip()
+    if native:
+        return native
+    return str(symbol or "").strip()
+
+
+def normalize_identity_side(value: Any) -> str:
+    """The canonical side of a position: ``buy`` or ``sell``.
+
+    ``long``/``short``/``buy``/``sell`` in any casing collapse onto
+    ``buy``/``sell``.  An unknown side is returned lower-cased and
+    unchanged, so it can never accidentally compare equal to a known one.
+    """
+    normalized = normalize_position_side(value)
+    if normalized is not None:
+        return normalized
+    return str(value or "").strip().lower()
+
+
+def position_identity_key(
+    exchange: Any,
+    account: Any,
+    exchange_instrument: Any = None,
+    symbol: Any = None,
+    side: Any = None,
+    ticket: Any = None,
+) -> str:
+    """The exact identity key of one position.
+
+    This is the single definition used by candidate construction, plan
+    construction, fresh-position validation, execution target resolution
+    and post-write verification.  Two producers describe the same position
+    if and only if this key is equal.
+    """
+    return "|".join(
+        (
+            str(exchange or "").strip(),
+            str(account or "").strip(),
+            normalize_native_symbol(exchange_instrument, symbol),
+            normalize_identity_side(side),
+            str(ticket or "").strip(),
+        )
+    )
+
+
 def direction_matches(direction: str, position_side: Any) -> bool:
     """True when ``position_side`` is the direction the user asked for."""
     wanted = normalize_direction(direction)
@@ -341,6 +420,13 @@ class ProtectionTarget:
     #: The price this target will actually receive, after tick rounding for
     #: *this* venue's tick size.  ``None`` means "use the plan price".
     rounded_price: Optional[Decimal] = None
+    #: The symbol the venue's ``set_tp``/``set_sl`` operation expects.
+    #: This is NOT always the same as ``native_symbol``: the native symbol
+    #: identifies the market for the identity comparison, while the write
+    #: symbol is what the venue's own handler parses.  Venues that map the
+    #: symbol internally accept either; venues that do not need the exact
+    #: one they published.  ``None`` means "use native_symbol".
+    write_symbol: Optional[str] = None
 
     @property
     def identity(self) -> str:
@@ -351,15 +437,18 @@ class ProtectionTarget:
         no ticket is available the key falls back to the
         exchange/account/symbol/side tuple, which is exactly as precise as
         the venue's own position lookup.
+
+        The symbol and side are normalized by the shared helpers so that the
+        report, the plan, the fresh read and the verification read all
+        produce the SAME key for the SAME position.
         """
-        return "|".join(
-            (
-                self.exchange,
-                self.account,
-                self.native_symbol,
-                self.side,
-                self.ticket or "",
-            )
+        return position_identity_key(
+            self.exchange,
+            self.account,
+            exchange_instrument=self.native_symbol,
+            symbol=self.native_symbol,
+            side=self.side,
+            ticket=self.ticket,
         )
 
     @property
@@ -371,8 +460,18 @@ class ProtectionTarget:
         write target.
         """
         return "|".join(
-            (self.exchange, self.account, self.native_symbol, self.side)
+            (
+                str(self.exchange or "").strip(),
+                str(self.account or "").strip(),
+                normalize_native_symbol(self.native_symbol, self.native_symbol),
+                normalize_identity_side(self.side),
+            )
         )
+
+    @property
+    def symbol_for_write(self) -> str:
+        """The symbol this target's write request must carry."""
+        return str(self.write_symbol or self.native_symbol or "").strip()
 
 
 @dataclass
@@ -622,9 +721,11 @@ def changed_since_confirmation(
 
     ``None`` means the position is unchanged and safe to write.
     """
-    if planned.native_symbol != current.native_symbol:
+    if normalize_native_symbol(
+        planned.native_symbol, planned.native_symbol
+    ) != normalize_native_symbol(current.native_symbol, current.native_symbol):
         return "native symbol changed"
-    if normalize_position_side(planned.side) != normalize_position_side(current.side):
+    if normalize_identity_side(planned.side) != normalize_identity_side(current.side):
         return "position direction changed"
     if planned.ticket != current.ticket:
         return "position ticket changed"
@@ -675,13 +776,22 @@ def match_fresh(
     """Find the fresh-read position that corresponds to ``planned``.
 
     Returns ``(match, reason)``.  ``match`` is ``None`` when the position
-    cannot be addressed safely; ``reason`` then says why.
+    cannot be addressed safely; ``reason`` then says exactly WHY.
 
     A ticket is the exact match when both sides have one.  When the venue
     does not expose a ticket, the exchange/account/symbol/side lane is used
     — which is precisely as precise as the venue's own position lookup.  A
     lane that matches more than one live position is ambiguous and is
     refused rather than guessed.
+
+    The miss reasons are DISTINCT so the operator can tell a genuinely
+    closed position apart from an identity mismatch:
+
+    ``native symbol differs``   the venue reports a different market
+    ``position direction differs`` the side changed
+    ``position no longer exists`` the position really is gone
+    ``several live positions match the confirmed one``  ambiguous
+    ``position ticket is no longer reported``  the venue stopped reporting it
     """
     if planned.ticket:
         for candidate in fresh:
@@ -690,17 +800,63 @@ def match_fresh(
             # A multi-ticket position reports the ticket inside its list.
             if candidate.tickets and planned.ticket in candidate.tickets:
                 return candidate, None
+        # An EMPTY fresh read is a successful read that proves the account
+        # holds no positions at all, so the confirmed position is gone.
+        if not fresh:
+            return None, "position no longer exists"
         # The confirmed position had a ticket and the fresh read does not:
         # the venue stopped reporting it, so the position cannot be
         # addressed exactly and must not be written blindly.
         return None, "position ticket is no longer reported"
-    matches = [
-        candidate for candidate in fresh if candidate.lane_key == planned.lane_key
-    ]
-    if len(matches) == 1:
-        return matches[0], None
-    if len(matches) > 1:
+
+    planned_symbol = normalize_native_symbol(planned.native_symbol,
+                                              planned.native_symbol)
+    planned_side = normalize_identity_side(planned.side)
+
+    # A live position on the SAME market and side is the candidate, even when
+    # the venue published the market under a different alias.  The alias
+    # difference is reported, not silently accepted.
+    same_market: List[ProtectionTarget] = []
+    for candidate in fresh:
+        candidate_symbol = normalize_native_symbol(candidate.native_symbol,
+                                                   candidate.native_symbol)
+        if candidate_symbol != planned_symbol:
+            continue
+        if normalize_identity_side(candidate.side) != planned_side:
+            continue
+        same_market.append(candidate)
+
+    if len(same_market) == 1:
+        return same_market[0], None
+    if len(same_market) > 1:
         return None, "several live positions match the confirmed one"
+
+    # No exact match.  Establish WHY, without ever claiming the position
+    # closed when the read only proved that the identity did not line up.
+    same_side_other_symbol = [
+        c for c in fresh
+        if normalize_identity_side(c.side) == planned_side
+    ]
+    same_symbol_other_side = [
+        c for c in fresh
+        if normalize_native_symbol(c.native_symbol, c.native_symbol)
+        == planned_symbol
+    ]
+    if same_symbol_other_side:
+        live_side = normalize_identity_side(same_symbol_other_side[0].side)
+        return None, (
+            "position direction differs "
+            "(confirmed %s, live %s)" % (planned_side, live_side)
+        )
+    if same_side_other_symbol:
+        live_symbol = normalize_native_symbol(
+            same_side_other_symbol[0].native_symbol,
+            same_side_other_symbol[0].native_symbol,
+        )
+        return None, (
+            "native symbol differs "
+            "(confirmed %s, live %s)" % (planned_symbol, live_symbol)
+        )
     return None, "position no longer exists"
 
 
@@ -708,11 +864,26 @@ def match_fresh(
 # Outcomes
 # ---------------------------------------------------------------------------
 
+
 OUTCOME_CONFIRMED = "confirmed"
 OUTCOME_FAILED = "failed"
 OUTCOME_SKIPPED = "skipped"
 OUTCOME_UNSUPPORTED = "unsupported"
 OUTCOME_UNCERTAIN = "uncertain"
+
+#: The position could not be addressed because the report and the live
+#: position describe it differently (symbol, side or ticket).  The position
+#: is NOT known to have closed, so it is reported separately from a genuine
+#: closure and never counted as a modification.
+OUTCOME_IDENTITY_MISMATCH = "identity_mismatch"
+
+#: The position was verified as no longer open by a successful read.
+OUTCOME_CLOSED = "closed"
+
+#: The position could not be read before or after the write.  A failed read
+#: is never evidence that a position closed.
+OUTCOME_READ_FAILED = "read_failed"
+
 
 OUTCOMES = (
     OUTCOME_CONFIRMED,
@@ -720,6 +891,9 @@ OUTCOMES = (
     OUTCOME_SKIPPED,
     OUTCOME_UNSUPPORTED,
     OUTCOME_UNCERTAIN,
+    OUTCOME_IDENTITY_MISMATCH,
+    OUTCOME_CLOSED,
+    OUTCOME_READ_FAILED,
 )
 
 
