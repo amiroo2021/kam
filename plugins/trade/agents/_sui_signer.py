@@ -19,21 +19,97 @@ from typing import Tuple
 import nacl.signing
 from nacl.encoding import RawEncoder
 
-try:  # Use Sui's reference decoder when available to avoid bech32 drift.
-    import pysui_fastcrypto as _pfc
-
-    def _decode_sui_keystring(secret: str) -> Tuple[int, bytes, bytes]:
-        return _pfc.decode_bech32(secret, "suiprivkey")
-
-except Exception:  # pragma: no cover - fallback only when pysui is missing.
-    _pfc = None
-
-    def _decode_sui_keystring(secret: str) -> Tuple[int, bytes, bytes]:  # type: ignore[no-redef]
-        raise RuntimeError("pysui_fastcrypto is required to decode suiprivkey strings")
-
-
 _AFTERMATH_SUIPRIVKEY_HRP = "suiprivkey"
 _ED25519_FLAG = b"\x00"
+_BECH32_ALPHABET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_BECH32_MAP = {ch: idx for idx, ch in enumerate(_BECH32_ALPHABET)}
+
+
+def _bech32_polymod(values):
+    chk = 1
+    for value in values:
+        top = chk >> 25
+        chk = ((chk & 0x1FFFFFF) << 5) ^ value
+        for i, generator in enumerate((0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)):
+            if (top >> i) & 1:
+                chk ^= generator
+    return chk
+
+
+def _bech32_hrp_expand(hrp: str):
+    return [ord(ch) >> 5 for ch in hrp] + [0] + [ord(ch) & 31 for ch in hrp]
+
+
+def _bech32_decode_local(bech: str):
+    text = str(bech or "").strip()
+    if not text:
+        raise ValueError("empty bech32 string")
+    if text.lower() != text and text.upper() != text:
+        raise ValueError("mixed-case bech32 string")
+    text = text.lower()
+    pos = text.rfind("1")
+    if pos < 1 or pos + 7 > len(text):
+        raise ValueError("invalid bech32 separator")
+    hrp = text[:pos]
+    data = text[pos + 1 :]
+    values = []
+    for ch in data:
+        if ch not in _BECH32_MAP:
+            raise ValueError(f"invalid bech32 character {ch!r}")
+        values.append(_BECH32_MAP[ch])
+    if _bech32_polymod(_bech32_hrp_expand(hrp) + values) != 1:
+        raise ValueError("invalid bech32 checksum")
+    return hrp, values[:-6]
+
+
+def _convertbits(data, frombits: int, tobits: int, pad: bool = False) -> bytes:
+    acc = 0
+    bits = 0
+    out = bytearray()
+    maxv = (1 << tobits) - 1
+    max_acc = (1 << (frombits + tobits - 1)) - 1
+    for value in data:
+        if value < 0 or value >> frombits:
+            raise ValueError("invalid bech32 data")
+        acc = ((acc << frombits) | value) & max_acc
+        bits += frombits
+        while bits >= tobits:
+            bits -= tobits
+            out.append((acc >> bits) & maxv)
+    if pad:
+        if bits:
+            out.append((acc << (tobits - bits)) & maxv)
+    elif bits >= frombits or ((acc << (tobits - bits)) & maxv):
+        raise ValueError("invalid bech32 padding")
+    return bytes(out)
+
+
+def _fallback_decode_bech32(secret: str, expected_hrp: str) -> Tuple[int, bytes, bytes]:
+    hrp, data = _bech32_decode_local(secret)
+    if hrp != expected_hrp:
+        raise ValueError(f"unexpected hrp {hrp!r}; expected {expected_hrp!r}")
+    raw = _convertbits(data, 5, 8, False)
+    if len(raw) != 33:
+        raise ValueError(f"unexpected suiprivkey payload length {len(raw)}")
+    scheme = raw[0]
+    prv = bytes(raw[1:])
+    pub = bytes(nacl.signing.SigningKey(prv, encoder=RawEncoder).verify_key)
+    return scheme, pub, prv
+
+
+try:  # Use Sui's reference decoder when available to avoid bech32 drift.
+    import pysui_fastcrypto as _pfc
+except Exception:  # pragma: no cover - fallback when pysui is missing.
+    _pfc = None
+
+
+def _decode_sui_keystring(secret: str) -> Tuple[int, bytes, bytes]:
+    if _pfc is not None:
+        try:
+            return _pfc.decode_bech32(secret, _AFTERMATH_SUIPRIVKEY_HRP)
+        except Exception:
+            pass
+    return _fallback_decode_bech32(secret, _AFTERMATH_SUIPRIVKEY_HRP)
 
 
 class SuiSigningError(Exception):
