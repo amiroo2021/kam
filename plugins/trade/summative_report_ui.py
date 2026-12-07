@@ -23,6 +23,11 @@ logger = logging.getLogger(__name__)
 _PAGE_SIZE = 6
 _NET_PAGE_SIZE = 6
 
+#: Telegram caps a message at 4096 UTF-16 code units.  The report view is
+#: edited in place, so an over-long edit would be rejected outright.  Keep a
+#: safety margin for markdown escaping and wrapping.
+_DETAIL_MESSAGE_LIMIT = 3800
+
 
 @dataclass(frozen=True)
 class ReportView:
@@ -706,6 +711,96 @@ def _net_positions_view(desk: Any, state: Any, *, refresh: bool = False) -> Repo
     return ReportView("\n".join(lines), buttons)
 
 
+def _position_line(pos: Any) -> str:
+    """Render one contributing position with every required field.
+
+    Exchange, account, native symbol, direction, size and floating PnL with
+    its currency unit.  The native symbol is shown when the venue reported
+    one; the display symbol is always shown so the row stays readable.
+    """
+    pnl_str = (
+        f"{portfolio.format_money(pos.pnl, signed=True)} {pos.pnl_unit}"
+        if pos.pnl is not None
+        else "—"
+    )
+    size_str = format(pos.size, "f") if pos.size is not None else "—"
+    native = str(pos.exchange_instrument or "").strip()
+    symbol = native or str(pos.symbol or "").strip()
+    if native and native != str(pos.symbol or "").strip():
+        symbol = f"{pos.symbol} ({native})"
+    return (
+        f"• {pos.exchange}/{pos.account_label}: {symbol} {pos.side} "
+        f"size {size_str} · PnL {pnl_str}"
+    )
+
+
+def _paginate_lines(
+    header: List[str],
+    body: List[str],
+    footer: List[str],
+    *,
+    limit: int = _DETAIL_MESSAGE_LIMIT,
+) -> List[List[str]]:
+    """Split header + body + footer into pages that fit Telegram's limit.
+
+    The body is never truncated: every entry is placed on exactly one page.
+    The header and footer are repeated on every page so each page stays
+    self-describing.
+
+    The budget is measured in CHARACTERS (Telegram counts UTF-16 code
+    units), not lines.  A single position row can be long, so a line count
+    would let a page overshoot the cap.
+    """
+    if not body:
+        return [header + footer]
+
+    def _chars(lines: List[str]) -> int:
+        # Every line is joined with "\\n", so the count includes the
+        # separators between the lines.
+        return sum(len(str(line)) for line in lines) + max(0, len(lines) - 1)
+
+    pages: List[List[str]] = []
+    current: List[str] = []
+    overhead = _chars(header) + _chars(footer) + 2  # +2 for the joining newlines
+    for entry in body:
+        candidate = current + [entry]
+        if current and overhead + _chars(candidate) > limit:
+            pages.append(header + current + footer)
+            current = [entry]
+        else:
+            current = candidate
+    if current:
+        pages.append(header + current + footer)
+    return pages or [header + footer]
+
+
+def _enforce_message_limit(lines: List[str], limit: int = _DETAIL_MESSAGE_LIMIT) -> List[str]:
+    """Guarantee a page never exceeds the message limit.
+
+    Pagination already keeps every page within the budget, but a single
+    pathological entry (e.g. an absurdly long native symbol) can exceed it
+    on its own.  Such an entry is shortened rather than dropped, because the
+    requirement is that no position is ever omitted.
+    """
+    def _chars(items: List[str]) -> int:
+        return sum(len(str(item)) for item in items) + max(0, len(items) - 1)
+
+    if _chars(lines) <= limit:
+        return lines
+    out: List[str] = []
+    budget = limit
+    for item in lines:
+        text = str(item)
+        if len(text) > budget:
+            # Keep as much of the row as fits, marking that it was shortened.
+            keep = max(0, budget - 1)
+            text = text[:keep] + "…"
+            budget = 0
+        else:
+            budget -= len(text) + 1
+        out.append(text)
+    return out
+
 def _net_position_detail(state: Any, index_text: str) -> ReportView:
     rows = state.report.get("net_rows") or []
     try:
@@ -732,32 +827,48 @@ def _net_position_detail(state: Any, index_text: str) -> ReportView:
             if pos.instrument_key != instrument:
                 continue
             contributors.append(pos)
+
+    # Sort by exchange, then account, so the order is stable and predictable
+    # across pages.  Ties fall back to the native symbol and side.
+    contributors.sort(
+        key=lambda p: (
+            str(p.exchange or "").lower(),
+            str(p.account_label or "").lower(),
+            str(p.exchange_instrument or ""),
+            str(p.side or ""),
+        )
+    )
+
     if not contributors:
         lines.append("No contributing positions cached.")
 
+    header: List[str] = list(lines)
+    body: List[str] = []
     if contributors:
-        lines.append("Open positions:")
-        for pos in contributors[:12]:
-            pnl_str = (
-                f"{portfolio.format_money(pos.pnl, signed=True)} {pos.pnl_unit}"
-                if pos.pnl is not None
-                else "—"
-            )
-            size_str = format(pos.size, "f") if pos.size is not None else "—"
-            lines.append(
-                f"• {pos.exchange}/{pos.account_label}: {pos.symbol} {pos.side} "
-                f"size {size_str} · PnL {pnl_str}"
-            )
-        if len(contributors) > 12:
-            lines.append(f"• …and {len(contributors) - 12} more")
+        # The count belongs to the HEADER so every page states the full
+        # total, not just page 1.
+        header.append(f"Open positions ({len(contributors)} total):")
+        header.append("")
+        for pos in contributors:
+            body.append(_position_line(pos))
 
-    lines += [
+    footer: List[str] = [
         "",
         "Protection:",
     ]
 
     # Remember the instrument so the protection flow targets exactly this one.
     state.report[summative_protection_ui.INSTRUMENT_KEY] = instrument
+
+    # Paginate against the cached snapshot — no new fetch per page.
+    # The instrument index is remembered so the Prev/Next buttons can rebuild
+    # this exact screen from the cached report state.
+    state.report["detail_index"] = str(index_text)
+    page = max(0, int(state.report.get("detail_page", 0)))
+    pages = _paginate_lines(header, body, footer)
+    page = min(page, len(pages) - 1)
+    state.report["detail_page"] = page
+    lines = _enforce_message_limit(list(pages[page]))
 
     buttons: List[List[Dict[str, str]]] = [
         [
@@ -773,6 +884,14 @@ def _net_position_detail(state: Any, index_text: str) -> ReportView:
             _b("Close 100%", "sr:c100"),
         ],
     ]
+    if len(pages) > 1:
+        nav: List[Dict[str, str]] = []
+        if page > 0:
+            nav.append(_b("◀ Prev", "sr:dp"))
+        nav.append(_b(f"{page + 1}/{len(pages)}", "sr:dpage"))
+        if page + 1 < len(pages):
+            nav.append(_b("Next ▶", "sr:dn"))
+        buttons.append(nav)
     buttons.append(_standard_nav(back="sr:n"))
     return ReportView("\n".join(lines), buttons)
 
@@ -1070,20 +1189,50 @@ def _position_detail(state: Any, index_text: str) -> ReportView:
         group = groups[int(index_text)]
     except (ValueError, IndexError, TypeError):
         return _positions(None, state)  # snapshot is cached; desk not used
-    lines = [f"📊 {group.display_symbol} {group.side}", ""]
-    lines.append(f"Aggregated volume: {format(group.volume, 'f')}")
-    lines.append("Aggregated floating PnL (unconverted):")
-    _native_lines(lines, "  PnL", group.units, signed=True)
-    lines += ["", "Contributing open positions:"]
-    for pos in group.contributors[:12]:
-        pnl = f"{portfolio.format_money(pos.pnl, signed=True)} {pos.pnl_unit}" if pos.pnl is not None else "—"
-        lines.append(
-            f"• {pos.exchange}/{pos.account_label}: {pos.symbol} {pos.side} "
-            f"size {format(pos.size, 'f') if pos.size is not None else '—'} · PnL {pnl}"
-        )
-    if len(group.contributors) > 12:
-        lines.append(f"• …and {len(group.contributors) - 12} more")
-    return ReportView("\n".join(lines), _footer(back="sr:p"))
+
+    header: List[str] = [
+        f"📊 {group.display_symbol} {group.side}",
+        "",
+        f"Aggregated volume: {format(group.volume, 'f')}",
+        "Aggregated floating PnL (unconverted):",
+    ]
+    _native_lines(header, "  PnL", group.units, signed=True)
+
+    # Every contributing position is listed — never a truncated subset.
+    contributors = sorted(
+        group.contributors,
+        key=lambda p: (
+            str(p.exchange or "").lower(),
+            str(p.account_label or "").lower(),
+            str(p.exchange_instrument or ""),
+            str(p.side or ""),
+        ),
+    )
+    # The count belongs to the HEADER so every page states the full total.
+    header.append("")
+    header.append(f"Contributing open positions ({len(contributors)} total):")
+    body: List[str] = []
+    for pos in contributors:
+        body.append(_position_line(pos))
+
+    footer: List[str] = []
+    pages = _paginate_lines(header, body, footer)
+    page = max(0, int(state.report.get("position_detail_page", 0)))
+    page = min(page, len(pages) - 1)
+    state.report["position_detail_page"] = page
+    state.report["position_detail_index"] = str(index_text)
+    lines = _enforce_message_limit(list(pages[page]))
+
+    extra: List[List[Dict[str, str]]] = []
+    if len(pages) > 1:
+        nav: List[Dict[str, str]] = []
+        if page > 0:
+            nav.append(_b("◀ Prev", "sr:dp2"))
+        nav.append(_b(f"{page + 1}/{len(pages)}", "sr:d2page"))
+        if page + 1 < len(pages):
+            nav.append(_b("Next ▶", "sr:dn2"))
+        extra.append(nav)
+    return ReportView("\n".join(lines), _footer(back="sr:p", extra=extra))
 
 
 def _set_settings(state: Any, *, sort: Optional[str] = None, filter_kind: Optional[str] = None) -> ReportView:
@@ -1279,9 +1428,44 @@ def handle(desk: Any, state: Any, suffix: str) -> ReportView:
     if suffix == "sr:nn":
         state.report["net_page"] = int(state.report.get("net_page", 0)) + 1
         return _net_positions_view(desk, state)
+    if suffix == "sr:dpage":
+        # The page indicator re-renders the current detail page.  It must not
+        # reuse a route prefix ("sr:nd" is the instrument route), or pressing
+        # it would navigate away instead of staying put.
+        return _net_position_detail(state, str(state.report.get("detail_index", 0)))
+    if suffix == "sr:d2page":
+        return _position_detail(
+            state, str(state.report.get("position_detail_index", 0))
+        )
+    if suffix == "sr:dp":
+        state.report["detail_page"] = max(0, int(state.report.get("detail_page", 0)) - 1)
+        return _net_position_detail(state, str(state.report.get("detail_index", 0)))
+    if suffix == "sr:dn":
+        state.report["detail_page"] = int(state.report.get("detail_page", 0)) + 1
+        return _net_position_detail(state, str(state.report.get("detail_index", 0)))
+    if suffix == "sr:dp2":
+        state.report["position_detail_page"] = max(
+            0, int(state.report.get("position_detail_page", 0)) - 1
+        )
+        return _position_detail(
+            state, str(state.report.get("position_detail_index", 0))
+        )
+    if suffix == "sr:dn2":
+        state.report["position_detail_page"] = (
+            int(state.report.get("position_detail_page", 0)) + 1
+        )
+        return _position_detail(
+            state, str(state.report.get("position_detail_index", 0))
+        )
     if suffix.startswith("sr:d:"):
+        # Entering a symbol-side detail starts at its first page.
+        state.report["position_detail_page"] = 0
         return _position_detail(state, suffix.rsplit(":", 1)[-1])
     if suffix.startswith("sr:nd:"):
+        # Entering an instrument detail starts at its first page.  The page
+        # counter is only preserved when the SAME instrument is re-rendered
+        # (e.g. by the Prev/Next buttons, which use sr:dp / sr:dn).
+        state.report["detail_page"] = 0
         return _net_position_detail(state, suffix.rsplit(":", 1)[-1])
     if suffix == "sr:long":
         return _set_settings(state, filter_kind="long")
