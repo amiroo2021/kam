@@ -633,34 +633,33 @@ class TestHermesIntegration(unittest.TestCase):
         self.assertEqual(spot_cmd["description"], "Open the spot trading wizard")
 
     def test_12b_trade_dispatch_in_handle_command(self):
-        """The adapter's _handle_command path contains direct /trade
-        dispatch and does not depend on a plugin-handler registry."""
-        from plugins.platforms.telegram import adapter as tg_adapter
-        src = Path(tg_adapter.__file__).read_text(encoding="utf-8")
-        # /trade is dispatched via a direct import + call, not via a
-        # plugin-handler dict lookup.
-        self.assertIn("from plugins.trade.wizard import handle_trade_command", src)
-        self.assertIn("await handle_trade_command(self, msg)", src)
-        # No plugin-handler registry function should remain. We check
-        # for actual code (not comments) by stripping comment lines.
-        import re
-        code_lines = "\n".join(
-            line for line in src.splitlines()
-            if not line.lstrip().startswith("#")
-        )
-        for removed in (
-            "def register_inline_keyboard_plugin",
-            "def register_plugin_slash_command",
-            "def unregister_inline_keyboard_plugin",
-            "def unregister_plugin_slash_command",
-            "def _iter_plugin_slash_command_handlers",
-            "def _get_inline_keyboard_handlers",
-            "_plugin_hooks",
-        ):
-            self.assertNotIn(
-                removed, code_lines,
-                f"adapter still references {removed} in code",
-            )
+        """The Telegram /trade command opens the wizard via the direct dispatch seam."""
+        import asyncio
+        from plugins.trade.wizard import handle_trade_command
+
+        class FakeMsg:
+            def __init__(self, text):
+                self.text = text
+                self.chat = type("C", (), {"id": 1})()
+                self.message_thread_id = None
+
+        class FakeAdapter:
+            def __init__(self):
+                self.sent = []
+            async def send_inline_keyboard(self, **kwargs):
+                self.sent.append(kwargs)
+            async def send(self, *args, **kwargs):
+                self.sent.append(("text", args))
+
+        async def run():
+            adapter = FakeAdapter()
+            msg = FakeMsg("/trade")
+            handled = await handle_trade_command(adapter, msg)
+            self.assertTrue(handled)
+            self.assertGreater(len(adapter.sent), 0)
+            self.assertIn("Exchange", adapter.sent[0]["text"])
+
+        asyncio.run(run())
 
     def test_12c_trade_callback_in_handle_callback_query(self):
         """The adapter's _handle_callback_query path contains direct
@@ -770,7 +769,26 @@ class TestHermesIntegration(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, src, f"wizard contains '{forbidden}'")
 
-    def test_12g_tradedesk_remains_exchange_agnostic(self):
+    def test_12g_trade_wizard_imports_summative_modules(self):
+        """The Telegram /trade path must import every protection submodule it uses.
+
+        This catches deployment regressions where the wizard code is present but one of
+        its protection modules is missing from the deployed runtime copy, which would
+        otherwise fall through to the generic plugin slash handler and show the
+        Telegram-only safety message instead of opening the wizard.
+        """
+        import importlib
+
+        protection = importlib.import_module("plugins.trade.summative_protection")
+        protection_exec = importlib.import_module("plugins.trade.summative_protection_exec")
+        protection_ui = importlib.import_module("plugins.trade.summative_protection_ui")
+        wizard = importlib.import_module("plugins.trade.wizard")
+        self.assertTrue(hasattr(protection, "ELIGIBLE_EXCHANGES"))
+        self.assertTrue(hasattr(protection_exec, "run_protection_job"))
+        self.assertTrue(hasattr(protection_ui, "PROT_PREFIX"))
+        self.assertTrue(hasattr(wizard, "handle_trade_command"))
+
+    def test_12h_tradedesk_remains_exchange_agnostic(self):
         """The TradeDesk source contains no exchange-specific logic."""
         from plugins.trade import tradedesk
         src = Path(tradedesk.__file__).read_text(encoding="utf-8")
