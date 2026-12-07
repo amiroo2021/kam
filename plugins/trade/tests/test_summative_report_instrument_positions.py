@@ -569,7 +569,7 @@ class PageHeaderRepeatsTheTotalTest(unittest.TestCase):
         while pages < 50:
             pages += 1
             self.assertIn(
-                "Open positions (100 total)",
+                "Open positions: 100 total",
                 current.text,
                 "page %d does not state the total" % pages,
             )
@@ -597,7 +597,7 @@ class PageHeaderRepeatsTheTotalTest(unittest.TestCase):
         while pages < 50:
             pages += 1
             self.assertIn(
-                "Contributing open positions (100 total)",
+                "Contributing open positions: 100 total",
                 current.text,
                 "page %d does not state the total" % pages,
             )

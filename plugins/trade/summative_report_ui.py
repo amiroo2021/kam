@@ -12,7 +12,7 @@ import logging
 import threading
 import weakref
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import portfolio_report as portfolio
 from . import summative_protection as protection
@@ -404,16 +404,41 @@ def _native_lines(
             lines.append(f"{label} ({unit}): {value} {unit}")
 
 
-def _coverage_lines(lines: List[str], snapshot: Any) -> None:
+def _coverage_section(snapshot: Any) -> Tuple[List[str], List[str]]:
+    """Build the coverage-diagnostics section.
+
+    Returns ``(header, body)``.  The body holds EVERY failed, excluded or
+    unavailable account with its reason — there is no truncation and no
+    "…and N more" line.  The shared paginator spreads the body across
+    pages when it does not fit.
+    """
+    header: List[str] = []
+    body: List[str] = []
     if not snapshot.positions_incomplete:
-        return
-    lines.append("Positions coverage is PARTIAL; unavailable accounts are excluded, not zeroed.")
-    lines.append("Excluded position accounts:")
-    for account in snapshot.position_failures[:6]:
-        reason = next((item.split(": ", 1)[-1] for item in account.errors if "positions" in item), "positions unavailable")
-        lines.append(f"• {account.exchange}/{account.account_label}: {reason}")
-    if len(snapshot.position_failures) > 6:
-        lines.append(f"• …and {len(snapshot.position_failures) - 6} more")
+        return header, body
+    failures = list(snapshot.position_failures or [])
+    header.append(
+        "Positions coverage is PARTIAL; unavailable accounts are excluded, not zeroed."
+    )
+    header.append(f"Excluded position accounts: {len(failures)} total")
+    for account in failures:
+        reason = next(
+            (item.split(": ", 1)[-1] for item in account.errors if "positions" in item),
+            "positions unavailable",
+        )
+        body.append(f"• {account.exchange}/{account.account_label}: {reason}")
+    return header, body
+
+
+def _coverage_lines(lines: List[str], snapshot: Any) -> None:
+    """Append the coverage section inline (no pagination).
+
+    Retained for the screens whose own body is already paginated by
+    ``_paginate_lines``; ``_coverage_section`` is the paginating variant.
+    """
+    header, body = _coverage_section(snapshot)
+    lines.extend(header)
+    lines.extend(body)
 
 
 def _standard_nav(*, back: str = "sr:m", show_home: bool = True) -> List[Dict[str, str]]:
@@ -608,11 +633,9 @@ def _menu(desk: Any, state: Any, *, refresh: bool = False) -> ReportView:
     partials = scope.partial_accounts
     if partials:
         lines += ["", f"⚠️ Partial venue coverage ({len(partials)} account(s) — totals may be low):"]
-        for a in partials[:6]:
+        for a in partials:
             for detail in (getattr(a, "partial_detail", None) or ["partial coverage"]):
                 lines.append(f"   • {detail}")
-        if len(partials) > 6:
-            lines.append(f"   … and {len(partials) - 6} more")
 
     # Open orders are a different question from positions: exposure is still
     # known here, so this is reported on its own and never lowers the
@@ -620,11 +643,9 @@ def _menu(desk: Any, state: Any, *, refresh: bool = False) -> ReportView:
     orders_partial = scope.orders_partial_accounts
     if orders_partial:
         lines += ["", f"ℹ️ Open-order data incomplete ({len(orders_partial)} account(s) — positions unaffected):"]
-        for a in orders_partial[:6]:
+        for a in orders_partial:
             for detail in (getattr(a, "orders_partial_detail", None) or ["open orders unavailable"]):
                 lines.append(f"   • {detail}")
-        if len(orders_partial) > 6:
-            lines.append(f"   … and {len(orders_partial) - 6} more")
 
     buttons: List[List[Dict[str, str]]] = [
         [_b("📈 Net Positions", "sr:n"), _b("🏛 By Exchange", "sr:e")],
@@ -687,7 +708,7 @@ def _net_positions_view(desk: Any, state: Any, *, refresh: bool = False) -> Repo
             f"uPnL {pnl_text}   "
             f"({row['accounts']} acct)"
         )
-    _coverage_lines(lines, snapshot)
+    cov_header, cov_body = _coverage_section(snapshot)
 
     buttons: List[List[Dict[str, str]]] = [
         [_b("Long only", "sr:long"), _b("Short only", "sr:short")],
@@ -707,6 +728,21 @@ def _net_positions_view(desk: Any, state: Any, *, refresh: bool = False) -> Repo
         if page + 1 < page_count:
             nav.append(_b("Next ▶", "sr:nn"))
         buttons.append(nav)
+    if cov_body:
+        # The coverage list is paginated independently of the instrument rows.
+        cov_pages = _paginate_lines(cov_header, cov_body, [])
+        cov_page = max(0, int(state.report.get("net_coverage_page", 0)))
+        cov_page = min(cov_page, len(cov_pages) - 1)
+        state.report["net_coverage_page"] = cov_page
+        lines = lines + [""] + _enforce_message_limit(list(cov_pages[cov_page]))
+        if len(cov_pages) > 1:
+            cov_nav: List[Dict[str, str]] = []
+            if cov_page > 0:
+                cov_nav.append(_b("◀ Prev", "sr:ncp"))
+            cov_nav.append(_b(f"{cov_page + 1}/{len(cov_pages)}", "sr:ncpage"))
+            if cov_page + 1 < len(cov_pages):
+                cov_nav.append(_b("Next ▶", "sr:ncn"))
+            buttons.append(cov_nav)
     buttons.append(_standard_nav(back="sr:m"))
     return ReportView("\n".join(lines), buttons)
 
@@ -801,6 +837,53 @@ def _enforce_message_limit(lines: List[str], limit: int = _DETAIL_MESSAGE_LIMIT)
         out.append(text)
     return out
 
+def _paginated_view(
+    state: Any,
+    *,
+    header: List[str],
+    body: List[str],
+    footer: List[str],
+    page_key: str,
+    prev_cb: str,
+    next_cb: str,
+    indicator_cb: str,
+    back: str,
+    refresh: bool = True,
+    extra: Optional[List[List[Dict[str, str]]]] = None,
+) -> ReportView:
+    """Render a section that may need more than one Telegram message.
+
+    The body is never truncated: every entry lands on exactly one page.
+    The header and footer are repeated on every page so each page stays
+    self-describing, and the item count is part of the header.
+
+    ``page_key`` names the counter in ``state.report`` so the Prev/Next
+    buttons can rebuild this exact screen from the cached snapshot — no new
+    exchange query is issued while paging.
+    """
+    pages = _paginate_lines(header, body, footer)
+    page = max(0, int(state.report.get(page_key, 0)))
+    page = min(page, len(pages) - 1)
+    state.report[page_key] = page
+    lines = _enforce_message_limit(list(pages[page]))
+
+    # The caller-supplied action rows come FIRST (they belong to the screen),
+    # then the pagination row, then the standard navigation.  That keeps the
+    # button order identical to the pre-pagination screens.
+    nav_extra: List[List[Dict[str, str]]] = []
+    if extra:
+        nav_extra.extend(extra)
+    if len(pages) > 1:
+        nav: List[Dict[str, str]] = []
+        if page > 0:
+            nav.append(_b("◀ Prev", prev_cb))
+        nav.append(_b(f"{page + 1}/{len(pages)}", indicator_cb))
+        if page + 1 < len(pages):
+            nav.append(_b("Next ▶", next_cb))
+        nav_extra.append(nav)
+    return ReportView("\n".join(lines), _footer(back=back, refresh=refresh, extra=nav_extra))
+
+
 def _net_position_detail(state: Any, index_text: str) -> ReportView:
     rows = state.report.get("net_rows") or []
     try:
@@ -847,7 +930,7 @@ def _net_position_detail(state: Any, index_text: str) -> ReportView:
     if contributors:
         # The count belongs to the HEADER so every page states the full
         # total, not just page 1.
-        header.append(f"Open positions ({len(contributors)} total):")
+        header.append(f"Open positions: {len(contributors)} total")
         header.append("")
         for pos in contributors:
             body.append(_position_line(pos))
@@ -864,13 +947,7 @@ def _net_position_detail(state: Any, index_text: str) -> ReportView:
     # The instrument index is remembered so the Prev/Next buttons can rebuild
     # this exact screen from the cached report state.
     state.report["detail_index"] = str(index_text)
-    page = max(0, int(state.report.get("detail_page", 0)))
-    pages = _paginate_lines(header, body, footer)
-    page = min(page, len(pages) - 1)
-    state.report["detail_page"] = page
-    lines = _enforce_message_limit(list(pages[page]))
-
-    buttons: List[List[Dict[str, str]]] = [
+    actions: List[List[Dict[str, str]]] = [
         [
             _b("Set TP", "sr:atp"),
             _b("Set SL", "sr:asl"),
@@ -884,16 +961,18 @@ def _net_position_detail(state: Any, index_text: str) -> ReportView:
             _b("Close 100%", "sr:c100"),
         ],
     ]
-    if len(pages) > 1:
-        nav: List[Dict[str, str]] = []
-        if page > 0:
-            nav.append(_b("◀ Prev", "sr:dp"))
-        nav.append(_b(f"{page + 1}/{len(pages)}", "sr:dpage"))
-        if page + 1 < len(pages):
-            nav.append(_b("Next ▶", "sr:dn"))
-        buttons.append(nav)
-    buttons.append(_standard_nav(back="sr:n"))
-    return ReportView("\n".join(lines), buttons)
+    return _paginated_view(
+        state,
+        header=header,
+        body=body,
+        footer=footer,
+        page_key="detail_page",
+        prev_cb="sr:dp",
+        next_cb="sr:dn",
+        indicator_cb="sr:dpage",
+        back="sr:n",
+        extra=actions,
+    )
 
 
 def _actions_menu(desk: Any, state: Any) -> ReportView:
@@ -976,7 +1055,34 @@ def _filter_accounts(desk: Any, state: Any) -> ReportView:
     return ReportView("\n".join(lines), buttons)
 
 
+def _account_by_key(state: Any) -> Any:
+    """Resolve the account currently shown by the account-detail screen.
+
+    The account lives in one of the cached account lists, depending on how
+    the user navigated there.  Pagination routes need it back so they can
+    rebuild the same screen from the cached snapshot.
+    """
+    exchange = state.report.get("filter_exchange")
+    account_name = state.report.get("filter_account")
+    for key in ("filter_accounts", "exchange_accounts"):
+        for account in state.report.get(key) or []:
+            if not exchange or not account_name:
+                continue
+            if (
+                getattr(account, "exchange", None) == exchange
+                and getattr(account, "account", None) == account_name
+            ):
+                return account
+    for key in ("filter_accounts", "exchange_accounts"):
+        accounts = state.report.get(key) or []
+        if accounts:
+            return accounts[0]
+    return None
+
+
 def _account_detail(desk: Any, state: Any, account: Any) -> ReportView:
+    if account is None:
+        return _filter_accounts(desk, state)
     snapshot = _report_snapshot(desk, state)
     state.report["filter_exchange"] = account.exchange
     state.report["filter_account"] = account.account
@@ -990,15 +1096,48 @@ def _account_detail(desk: Any, state: Any, account: Any) -> ReportView:
         lines.append(f"Equity ({unit}): {portfolio.format_money(value)} {unit}")
     for unit, value in sorted(equity["margin_units"].items()):
         lines.append(f"Margin used ({unit}): {portfolio.format_money(value)} {unit}")
-    lines += ["", "Open positions:"]
-    if not scoped.positions:
-        lines.append("• None")
-    for pos in scoped.positions[:8]:
-        pnl_text = f"{portfolio.format_money(pos.pnl, signed=True)} {pos.pnl_unit}" if pos.pnl is not None else "—"
-        lines.append(f"• {pos.symbol} {pos.side} size {format(pos.size, 'f') if pos.size is not None else '—'} · PnL {pnl_text}")
-    if len(scoped.positions) > 8:
-        lines.append(f"• …and {len(scoped.positions) - 8} more; open Positions by Symbol for pagination.")
-    return ReportView("\n".join(lines), _footer(back="sr:f", refresh=True))
+    header: List[str] = [
+        f"💼 {account.exchange} / {account.account_label}",
+        "",
+        _freshness(scoped),
+        "",
+        "Floating PnL (unconverted):",
+    ]
+    _native_lines(header, "  PnL", pnl["units"], signed=True)
+    for unit, value in sorted(equity["equity_units"].items()):
+        header.append(f"Equity ({unit}): {portfolio.format_money(value)} {unit}")
+    for unit, value in sorted(equity["margin_units"].items()):
+        header.append(f"Margin used ({unit}): {portfolio.format_money(value)} {unit}")
+
+    # EVERY open position for this account is listed — never a truncated
+    # subset.  The count is part of the header so it shows on every page.
+    positions = list(scoped.positions or [])
+    header.append("")
+    header.append(f"Open positions: {len(positions)} total")
+    body: List[str] = []
+    if not positions:
+        body.append("• None")
+    for pos in positions:
+        pnl_text = (
+            f"{portfolio.format_money(pos.pnl, signed=True)} {pos.pnl_unit}"
+            if pos.pnl is not None
+            else "—"
+        )
+        body.append(
+            f"• {pos.symbol} {pos.side} size "
+            f"{format(pos.size, 'f') if pos.size is not None else '—'} · PnL {pnl_text}"
+        )
+    return _paginated_view(
+        state,
+        header=header,
+        body=body,
+        footer=[],
+        page_key="account_detail_page",
+        prev_cb="sr:adp",
+        next_cb="sr:adn",
+        indicator_cb="sr:adpage",
+        back="sr:f",
+    )
 
 
 def _exchange_accounts(desk: Any, state: Any, exchange: str) -> ReportView:
@@ -1039,24 +1178,38 @@ def _risk(desk: Any, state: Any) -> ReportView:
         lines.append("Effective portfolio leverage: unavailable")
     if info["leverage_note"]:
         lines.append(f"({info['leverage_note']})")
-    lines += ["", "Net exposure by instrument:"]
-    for row in info["net_by_instrument"][:8]:
+    net_rows = info["net_by_instrument"]
+    losers = info["largest_losers"]
+    elevated = info["elevated_margin"]
+    lines += ["", f"Net exposure by instrument: {len(net_rows)} total"]
+    body: List[str] = []
+    for row in net_rows:
         value = "N/A" if not row["notional_any"] else portfolio.format_money(row["net_notional"], signed=True)
-        lines.append(f"• {row['instrument']}: net size {format(row['net_size'], 'f')} · net notional {value}")
-    if not info["net_by_instrument"]:
-        lines.append("• No open positions.")
-    if info["largest_losers"]:
-        lines += ["", "Largest losing open positions:"]
-        for pos in info["largest_losers"][:5]:
-            lines.append(f"• {pos.exchange}/{pos.account_label} {pos.symbol} {pos.side}: {portfolio.format_money(pos.pnl, signed=True)} {pos.pnl_unit}")
-    if info["elevated_margin"]:
-        lines += ["", "Elevated margin utilization (≥70%):"]
-        for row in info["elevated_margin"][:5]:
-            lines.append(f"• {row['exchange']}/{row['account_label']}: {row['utilization']:.1%}")
+        body.append(f"• {row['instrument']}: net size {format(row['net_size'], 'f')} · net notional {value}")
+    if not net_rows:
+        body.append("• No open positions.")
+    if losers:
+        lines += ["", f"Largest losing open positions: {len(losers)} total"]
+        for pos in losers:
+            body.append(f"• {pos.exchange}/{pos.account_label} {pos.symbol} {pos.side}: {portfolio.format_money(pos.pnl, signed=True)} {pos.pnl_unit}")
+    if elevated:
+        lines += ["", f"Elevated margin utilization (≥70%): {len(elevated)} total"]
+        for row in elevated:
+            body.append(f"• {row['exchange']}/{row['account_label']}: {row['utilization']:.1%}")
     lines += ["", "Liquidation prices: unavailable in the current canonical agent contract.", info["notional_note"]]
     if info["incomplete"]:
         lines.append("Warning: unavailable accounts make this risk view incomplete.")
-    return ReportView("\n".join(lines), _footer())
+    return _paginated_view(
+        state,
+        header=lines,
+        body=body,
+        footer=[],
+        page_key="risk_page",
+        prev_cb="sr:rkp",
+        next_cb="sr:rkn",
+        indicator_cb="sr:rkpage",
+        back="sr:m",
+    )
 
 
 def _units(lines: List[str], label: str, units: Dict[str, Any]) -> None:
@@ -1071,36 +1224,65 @@ def _equity(desk: Any, state: Any) -> ReportView:
     snapshot = _scope(state, _report_snapshot(desk, state))
     state.report["view"] = "equity"
     info = portfolio.total_equity(snapshot)
-    lines = ["💼 Total Equity", "", _freshness(snapshot), ""]
-    _units(lines, "Total Equity", info["equity_units"])
-    _units(lines, "Available Balance", info["available_units"])
-    _units(lines, "Margin in Use", info["margin_units"])
-    _native_lines(lines, "Floating PnL", info["floating_pnl_units"], signed=True)
-    _coverage_lines(lines, snapshot)
-    if info["missing"]:
-        lines += ["", "Unavailable / fallback metrics:"]
-        for item in info["missing"][:6]:
-            lines.append(f"• {item}")
-        if len(info["missing"]) > 6:
-            lines.append(f"• …and {len(info['missing']) - 6} more")
+    header = ["💼 Total Equity", "", _freshness(snapshot), ""]
+    _units(header, "Total Equity", info["equity_units"])
+    _units(header, "Available Balance", info["available_units"])
+    _units(header, "Margin in Use", info["margin_units"])
+    _native_lines(header, "Floating PnL", info["floating_pnl_units"], signed=True)
+
+    # The coverage section contributes to the paginated body so that EVERY
+    # failed / excluded / unavailable account is listed with its reason.
+    cov_header, cov_body = _coverage_section(snapshot)
+    header.extend(cov_header)
+
+    # EVERY unavailable / fallback metric is listed — never a truncated
+    # subset.  The count is part of the header so it shows on every page.
+    missing = list(info["missing"] or [])
+    if missing:
+        header.append("")
+        header.append(f"Unavailable / fallback metrics: {len(missing)} total")
+    body: List[str] = list(cov_body)
+    for item in missing:
+        body.append(f"• {item}")
     if info["incomplete"]:
-        lines += ["", "Warning: equity is incomplete; units are not converted."]
-    return ReportView("\n".join(lines), _footer())
+        body.append("Warning: equity is incomplete; units are not converted.")
+    return _paginated_view(
+        state,
+        header=header,
+        body=body,
+        footer=[],
+        page_key="equity_page",
+        prev_cb="sr:eqp",
+        next_cb="sr:eqn",
+        indicator_cb="sr:eqpage",
+        back="sr:m",
+    )
 
 
 def _total_pnl(desk: Any, state: Any) -> ReportView:
     snapshot = _scope(state, _report_snapshot(desk, state))
     state.report["view"] = "total_pnl"
     info = portfolio.total_floating_pnl(snapshot)
-    lines = ["💰 Total Floating PnL", "", _freshness(snapshot), ""]
-    _native_lines(lines, "Floating PnL", info["units"], signed=True)
-    lines.append(f"Open Positions: {info['open_positions']}")
-    lines.append(f"Exchanges: {info['exchanges']}")
-    lines.append(f"Positions coverage: {info['accounts_ok']}/{info['accounts']} accounts" + (" · PARTIAL" if info["incomplete"] else ""))
-    _native_lines(lines, "Long PnL", info["long_units"], signed=True)
-    _native_lines(lines, "Short PnL", info["short_units"], signed=True)
-    _coverage_lines(lines, snapshot)
-    return ReportView("\n".join(lines), _footer())
+    header = ["💰 Total Floating PnL", "", _freshness(snapshot), ""]
+    _native_lines(header, "Floating PnL", info["units"], signed=True)
+    header.append(f"Open Positions: {info['open_positions']}")
+    header.append(f"Exchanges: {info['exchanges']}")
+    header.append(f"Positions coverage: {info['accounts_ok']}/{info['accounts']} accounts" + (" · PARTIAL" if info["incomplete"] else ""))
+    _native_lines(header, "Long PnL", info["long_units"], signed=True)
+    _native_lines(header, "Short PnL", info["short_units"], signed=True)
+    cov_header, cov_body = _coverage_section(snapshot)
+    header.extend(cov_header)
+    return _paginated_view(
+        state,
+        header=header,
+        body=list(cov_body),
+        footer=[],
+        page_key="total_pnl_page",
+        prev_cb="sr:tpp",
+        next_cb="sr:tpn",
+        indicator_cb="sr:tppage",
+        back="sr:m",
+    )
 
 
 def _pnl_by_exchange(desk: Any, state: Any) -> ReportView:
@@ -1120,7 +1302,7 @@ def _pnl_by_exchange(desk: Any, state: Any) -> ReportView:
     info = portfolio.total_floating_pnl(snapshot)
     lines += ["", "PORTFOLIO PnL (unconverted):"]
     _native_lines(lines, "  PnL", info["units"], signed=True)
-    _coverage_lines(lines, snapshot)
+    cov_header, cov_body = _coverage_section(snapshot)
     state.report["exchange_rows"] = rows
     buttons: List[List[Dict[str, str]]] = []
     page = max(0, int(state.report.get("exchange_page", 0)))
@@ -1141,6 +1323,22 @@ def _pnl_by_exchange(desk: Any, state: Any) -> ReportView:
             nav.append(_b("Next ▶", "sr:en"))
         buttons.append(nav)
     buttons.append(_standard_nav(back="sr:m"))
+    if cov_body:
+        # The coverage list is paginated independently of the exchange rows.
+        cov_pages = _paginate_lines(cov_header, cov_body, [])
+        cov_page = max(0, int(state.report.get("exchange_coverage_page", 0)))
+        cov_page = min(cov_page, len(cov_pages) - 1)
+        state.report["exchange_coverage_page"] = cov_page
+        cov_lines = _enforce_message_limit(list(cov_pages[cov_page]))
+        lines = lines + [""] + cov_lines
+        if len(cov_pages) > 1:
+            cov_nav: List[Dict[str, str]] = []
+            if cov_page > 0:
+                cov_nav.append(_b("◀ Prev", "sr:ecp"))
+            cov_nav.append(_b(f"{cov_page + 1}/{len(cov_pages)}", "sr:ecpage"))
+            if cov_page + 1 < len(cov_pages):
+                cov_nav.append(_b("Next ▶", "sr:ecn"))
+            buttons.append(cov_nav)
     return ReportView("\n".join(lines), buttons)
 
 
@@ -1167,7 +1365,7 @@ def _positions(desk: Any, state: Any) -> ReportView:
     info = portfolio.total_floating_pnl(snapshot)
     lines += ["", "Overall floating PnL (unconverted):"]
     _native_lines(lines, "  PnL", info["units"], signed=True)
-    _coverage_lines(lines, snapshot)
+    cov_header, cov_body = _coverage_section(snapshot)
     buttons: List[List[Dict[str, str]]] = []
     for index, group in enumerate(rows, begin):
         buttons.append([_b(f"{group.display_symbol} {group.side}", f"sr:d:{index}")])
@@ -1179,6 +1377,21 @@ def _positions(desk: Any, state: Any) -> ReportView:
         if page + 1 < page_count:
             nav.append(_b("Next ▶", "sr:pn"))
         buttons.append(nav)
+    if cov_body:
+        # The coverage list is paginated independently of the symbol rows.
+        cov_pages = _paginate_lines(cov_header, cov_body, [])
+        cov_page = max(0, int(state.report.get("positions_coverage_page", 0)))
+        cov_page = min(cov_page, len(cov_pages) - 1)
+        state.report["positions_coverage_page"] = cov_page
+        lines = lines + [""] + _enforce_message_limit(list(cov_pages[cov_page]))
+        if len(cov_pages) > 1:
+            cov_nav: List[Dict[str, str]] = []
+            if cov_page > 0:
+                cov_nav.append(_b("◀ Prev", "sr:pcp"))
+            cov_nav.append(_b(f"{cov_page + 1}/{len(cov_pages)}", "sr:pcpage"))
+            if cov_page + 1 < len(cov_pages):
+                cov_nav.append(_b("Next ▶", "sr:pcn"))
+            buttons.append(cov_nav)
     buttons.append(_standard_nav(back="sr:m"))
     return ReportView("\n".join(lines), buttons)
 
@@ -1210,29 +1423,23 @@ def _position_detail(state: Any, index_text: str) -> ReportView:
     )
     # The count belongs to the HEADER so every page states the full total.
     header.append("")
-    header.append(f"Contributing open positions ({len(contributors)} total):")
+    header.append(f"Contributing open positions: {len(contributors)} total")
     body: List[str] = []
     for pos in contributors:
         body.append(_position_line(pos))
 
-    footer: List[str] = []
-    pages = _paginate_lines(header, body, footer)
-    page = max(0, int(state.report.get("position_detail_page", 0)))
-    page = min(page, len(pages) - 1)
-    state.report["position_detail_page"] = page
     state.report["position_detail_index"] = str(index_text)
-    lines = _enforce_message_limit(list(pages[page]))
-
-    extra: List[List[Dict[str, str]]] = []
-    if len(pages) > 1:
-        nav: List[Dict[str, str]] = []
-        if page > 0:
-            nav.append(_b("◀ Prev", "sr:dp2"))
-        nav.append(_b(f"{page + 1}/{len(pages)}", "sr:d2page"))
-        if page + 1 < len(pages):
-            nav.append(_b("Next ▶", "sr:dn2"))
-        extra.append(nav)
-    return ReportView("\n".join(lines), _footer(back="sr:p", extra=extra))
+    return _paginated_view(
+        state,
+        header=header,
+        body=body,
+        footer=[],
+        page_key="position_detail_page",
+        prev_cb="sr:dp2",
+        next_cb="sr:dn2",
+        indicator_cb="sr:d2page",
+        back="sr:p",
+    )
 
 
 def _set_settings(state: Any, *, sort: Optional[str] = None, filter_kind: Optional[str] = None) -> ReportView:
@@ -1427,6 +1634,85 @@ def handle(desk: Any, state: Any, suffix: str) -> ReportView:
         return _net_positions_view(desk, state)
     if suffix == "sr:nn":
         state.report["net_page"] = int(state.report.get("net_page", 0)) + 1
+        return _net_positions_view(desk, state)
+    # -- pagination for the extended report sections -------------------
+    # Each counter is stored in state.report so the view is rebuilt from the
+    # cached snapshot; paging never issues a new exchange query.
+    if suffix == "sr:rkp":
+        state.report["risk_page"] = max(0, int(state.report.get("risk_page", 0)) - 1)
+        return _risk(desk, state)
+    if suffix == "sr:rkn":
+        state.report["risk_page"] = int(state.report.get("risk_page", 0)) + 1
+        return _risk(desk, state)
+    if suffix == "sr:rkpage":
+        return _risk(desk, state)
+    if suffix == "sr:adp":
+        state.report["account_detail_page"] = max(
+            0, int(state.report.get("account_detail_page", 0)) - 1
+        )
+        return _account_detail(desk, state, _account_by_key(state))
+    if suffix == "sr:adn":
+        state.report["account_detail_page"] = (
+            int(state.report.get("account_detail_page", 0)) + 1
+        )
+        return _account_detail(desk, state, _account_by_key(state))
+    if suffix == "sr:adpage":
+        return _account_detail(desk, state, _account_by_key(state))
+    if suffix == "sr:eqp":
+        state.report["equity_page"] = max(
+            0, int(state.report.get("equity_page", 0)) - 1
+        )
+        return _equity(desk, state)
+    if suffix == "sr:eqn":
+        state.report["equity_page"] = int(state.report.get("equity_page", 0)) + 1
+        return _equity(desk, state)
+    if suffix == "sr:eqpage":
+        return _equity(desk, state)
+    if suffix == "sr:tpp":
+        state.report["total_pnl_page"] = max(
+            0, int(state.report.get("total_pnl_page", 0)) - 1
+        )
+        return _total_pnl(desk, state)
+    if suffix == "sr:tpn":
+        state.report["total_pnl_page"] = int(state.report.get("total_pnl_page", 0)) + 1
+        return _total_pnl(desk, state)
+    if suffix == "sr:tppage":
+        return _total_pnl(desk, state)
+    if suffix == "sr:ecp":
+        state.report["exchange_coverage_page"] = max(
+            0, int(state.report.get("exchange_coverage_page", 0)) - 1
+        )
+        return _pnl_by_exchange(desk, state)
+    if suffix == "sr:ecn":
+        state.report["exchange_coverage_page"] = (
+            int(state.report.get("exchange_coverage_page", 0)) + 1
+        )
+        return _pnl_by_exchange(desk, state)
+    if suffix == "sr:ecpage":
+        return _pnl_by_exchange(desk, state)
+    if suffix == "sr:pcp":
+        state.report["positions_coverage_page"] = max(
+            0, int(state.report.get("positions_coverage_page", 0)) - 1
+        )
+        return _positions(desk, state)
+    if suffix == "sr:pcn":
+        state.report["positions_coverage_page"] = (
+            int(state.report.get("positions_coverage_page", 0)) + 1
+        )
+        return _positions(desk, state)
+    if suffix == "sr:pcpage":
+        return _positions(desk, state)
+    if suffix == "sr:ncp":
+        state.report["net_coverage_page"] = max(
+            0, int(state.report.get("net_coverage_page", 0)) - 1
+        )
+        return _net_positions_view(desk, state)
+    if suffix == "sr:ncn":
+        state.report["net_coverage_page"] = (
+            int(state.report.get("net_coverage_page", 0)) + 1
+        )
+        return _net_positions_view(desk, state)
+    if suffix == "sr:ncpage":
         return _net_positions_view(desk, state)
     if suffix == "sr:dpage":
         # The page indicator re-renders the current detail page.  It must not
