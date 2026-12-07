@@ -2138,6 +2138,53 @@ def _verify_cancellations(
     return cancelled, len(remaining), remaining
 
 
+def _submission_digest_and_status(submission: Any) -> Tuple[str, str]:
+    """Extract the best-effort digest/status pair from a submit response."""
+    digest = ""
+    status = ""
+    if isinstance(submission, Mapping):
+        digest = str(
+            submission.get("digest")
+            or submission.get("txDigest")
+            or submission.get("effects_digest")
+            or ""
+        )
+        raw_status = submission.get("execution_status") or submission.get("status")
+        effects = submission.get("effects")
+        if not raw_status and isinstance(effects, Mapping):
+            raw_status = effects.get("status") or effects.get("executionStatus")
+            if not digest:
+                digest = str(effects.get("digest") or "")
+        if raw_status is None and submission.get("success") is False:
+            raw_status = "failed"
+        status = str(raw_status or "").strip().lower()
+    elif isinstance(submission, Sequence) and submission:
+        first = submission[0]
+        if isinstance(first, Mapping):
+            digest, status = _submission_digest_and_status(first)
+    return digest, status
+
+
+def _poll_authoritative_state(
+    read_fn,
+    remaining_fn,
+    *,
+    attempts: int = _REMOVAL_VERIFY_ATTEMPTS,
+    delay_seconds: float = _REMOVAL_VERIFY_DELAY_SECONDS,
+) -> Tuple[int, Any, List[str]]:
+    """Poll authoritative state until ``remaining_fn`` returns no remaining ids."""
+    last_value: Any = None
+    last_remaining: List[str] = []
+    for attempt in range(1, attempts + 1):
+        last_value = read_fn()
+        last_remaining = list(remaining_fn(last_value) or [])
+        if not last_remaining:
+            return attempt, last_value, last_remaining
+        if attempt < attempts:
+            time.sleep(delay_seconds * attempt)
+    return attempts, last_value, last_remaining
+
+
 def _log_cancel_group(
     credentials: Mapping[str, str],
     *,
@@ -2223,6 +2270,7 @@ def _cancel_orders(credentials: Dict[str, str], request: Mapping[str, Any]) -> C
         status: str,
         batch_count: int,
         success: bool,
+        verify_attempts: int = 0,
         error: str = "",
         digest: str = "",
         remaining_ids: Optional[List[str]] = None,
@@ -2266,6 +2314,7 @@ def _cancel_orders(credentials: Dict[str, str], request: Mapping[str, Any]) -> C
             "verified": verified,
             "verified_via": "/api/ccxt/myPendingOrders",
             "transaction_digest": digest,
+            "verify_attempts": verify_attempts,
             "dry_run": dry_run,
         }
         if data_extra:
@@ -2282,7 +2331,7 @@ def _cancel_orders(credentials: Dict[str, str], request: Mapping[str, Any]) -> C
             operation="cancel_order_group",
             exchange=name,
             account=credentials.get("account", ""),
-            code="CANCEL_UNVERIFIED",
+            code="CANCEL_VERIFICATION_PENDING" if status == "pending" else "CANCEL_UNVERIFIED",
             message=error or "Aftermath cancellation was not verified.",
             cancel_group=cancel,
             data=payload,
@@ -2366,8 +2415,26 @@ def _cancel_orders(credentials: Dict[str, str], request: Mapping[str, Any]) -> C
     remaining_ids: List[str] = list(to_cancel)
     cancelled = 0
     remaining_count = len(to_cancel)
+    verify_attempts = 0
     try:
-        cancelled, remaining_count, remaining_ids = _verify_cancellations(credentials, ch_id, targeted_ids)
+        def _remaining_open(snapshot: Any) -> List[str]:
+            rows = snapshot if isinstance(snapshot, Sequence) else []
+            live_remaining: List[str] = []
+            wanted = {oid for oid in to_cancel if oid}
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                oid = _normalize_order_id(row.get("id") or row.get("orderId"))
+                if oid and oid in wanted:
+                    live_remaining.append(oid)
+            return live_remaining
+
+        verify_attempts, _, remaining_ids = _poll_authoritative_state(
+            lambda: _pending_orders_for_market(credentials, ch_id, strict=True),
+            _remaining_open,
+        )
+        cancelled = len(to_cancel) - len(remaining_ids)
+        remaining_count = len(remaining_ids)
     except Exception as exc:  # noqa: BLE001
         verify_unknown = True
         unknown = True
@@ -2375,7 +2442,7 @@ def _cancel_orders(credentials: Dict[str, str], request: Mapping[str, Any]) -> C
 
     still_open = remaining_count
     verified = (not unknown) and (not verify_unknown) and (not batch_errors) and still_open == 0
-    status = "submitted" if verified else ("unknown" if unknown else "partial")
+    status = "submitted" if verified else ("pending" if not unknown else "unknown")
     return _result(
         cancelled=cancelled if not dry_run else 0,
         remaining=still_open,
@@ -2383,6 +2450,7 @@ def _cancel_orders(credentials: Dict[str, str], request: Mapping[str, Any]) -> C
         status=status,
         batch_count=len(chunks),
         success=verified,
+        verify_attempts=verify_attempts,
         error=batch_errors[0] if batch_errors else "",
         digest=last_digest,
         remaining_ids=remaining_ids,
@@ -2399,6 +2467,7 @@ def _close_position(credentials: Dict[str, str], request: Mapping[str, Any]) -> 
     req = dict(request)
     pos = _find_position(credentials, str(req.get("symbol") or ""), str(req.get("side") or ""))
     current_size = _decimal(pos.get("baseAssetAmount"), "0")
+    market_id = str(pos.get("marketId") or "")
     if not req.get("volume"):
         req["volume"] = _display_decimal(abs(current_size))
     req["side"] = "sell" if current_size > 0 else "buy"
@@ -2406,18 +2475,104 @@ def _close_position(credentials: Dict[str, str], request: Mapping[str, Any]) -> 
     req["reduce_only"] = True
     response = _new_order(credentials, req)
     if response.success:
-        return make_success(
+        if isinstance(response.data, Mapping) and response.data.get("dry_run"):
+            return make_success(
+                operation="close_position",
+                exchange=name,
+                account=credentials["account"],
+                position_action=CanonicalPositionActionResult(
+                    operation="close_position",
+                    symbol=str(request.get("symbol") or ""),
+                    verified=False,
+                    status="dry_run",
+                    message="reduce-only market close transaction built only",
+                ),
+                data=response.data,
+            )
+        submit_payload = response.data.get("submit") if isinstance(response.data, Mapping) else None
+        submit_response = submit_payload.get("response") if isinstance(submit_payload, Mapping) else None
+        transaction_digest, execution_status = _submission_digest_and_status(submit_response)
+        if not transaction_digest and isinstance(response.data, Mapping):
+            transaction_digest = str(response.data.get("digest") or response.data.get("txDigest") or "")
+        if execution_status in {"failed", "failure", "error", "rejected", "aborted"}:
+            return make_failure(
+                operation="close_position",
+                exchange=name,
+                account=credentials["account"],
+                code="CLOSE_EXECUTION_FAILED",
+                message="reduce-only market close transaction failed before authoritative close confirmation",
+                position_action=CanonicalPositionActionResult(
+                    operation="close_position",
+                    symbol=str(request.get("symbol") or ""),
+                    verified=False,
+                    status="failed",
+                    message="reduce-only market close transaction failed",
+                ),
+                data={
+                    **(dict(response.data) if isinstance(response.data, Mapping) else {}),
+                    "transaction_digest": transaction_digest,
+                    "execution_status": execution_status,
+                    "verify_attempts": 0,
+                    "remaining_size": _display_decimal(abs(current_size)),
+                },
+            )
+
+        def _remaining_positions(snapshot: Any) -> List[str]:
+            rows = snapshot.get("positions") if isinstance(snapshot, Mapping) else []
+            remaining: List[str] = []
+            for row in rows or []:
+                if not isinstance(row, Mapping):
+                    continue
+                if market_id and str(row.get("marketId") or "") != market_id:
+                    continue
+                size = _decimal(row.get("baseAssetAmount"), "0")
+                if size == 0:
+                    continue
+                remaining.append(_display_decimal(abs(size)))
+            return remaining
+
+        verify_attempts, _, remaining = _poll_authoritative_state(
+            lambda: _account_positions(credentials),
+            _remaining_positions,
+        )
+        verified = not remaining
+        remaining_size = remaining[0] if remaining else "0"
+        data = dict(response.data) if isinstance(response.data, Mapping) else {}
+        data.update(
+            {
+                "transaction_digest": transaction_digest,
+                "execution_status": execution_status,
+                "verify_attempts": verify_attempts,
+                "remaining_size": remaining_size,
+            }
+        )
+        action = CanonicalPositionActionResult(
+            operation="close_position",
+            symbol=str(request.get("symbol") or ""),
+            verified=verified,
+            status="closed" if verified else "pending",
+            message=(
+                "reduce-only market close verified"
+                if verified
+                else "Transaction submitted — verification pending"
+            ),
+        )
+        if verified:
+            return make_success(
+                operation="close_position",
+                exchange=name,
+                account=credentials["account"],
+                position_action=action,
+                data=data,
+            )
+        return make_failure(
             operation="close_position",
             exchange=name,
             account=credentials["account"],
-            position_action=CanonicalPositionActionResult(
-                operation="close_position",
-                symbol=str(request.get("symbol") or ""),
-                verified=True,
-                status="submitted",
-                message="reduce-only market close transaction submitted",
-            ),
-            data=response.data,
+            code="CLOSE_VERIFICATION_PENDING",
+            message="Transaction submitted — verification pending",
+            position_action=action,
+            data=data,
         )
     return response
 
@@ -3084,63 +3239,108 @@ def _set_tp_sl(credentials: Dict[str, str], request: Mapping[str, Any], operatio
     }
     build = _build_native_sl_tp(credentials, build_payload)
     submit = _submit_native_sl_tp(credentials, build["tx_kind"])
+    transaction_digest = str(submit.get("effects_digest") or "")
+    execution_status = str(submit.get("execution_status") or "").strip().lower()
+    if execution_status in {"failed", "failure", "error", "rejected", "aborted"}:
+        action = CanonicalPositionActionResult(
+            **action_base,
+            verified=False,
+            status="failed",
+        )
+        return make_failure(
+            operation=operation,
+            exchange=name,
+            account=credentials["account"],
+            code=f"{operation.upper()}_EXECUTION_FAILED",
+            message="Native SL/TP transaction failed before authoritative verification",
+            position_action=action,
+            data={
+                "build_path": "/api/perpetuals/account/transactions/place-sl-tp-orders",
+                "payload": _safe_payload(build_payload),
+                "operation": operation,
+                "verified_via": "/api/perpetuals/account/stop-order-datas",
+                "matched_object_ids": [],
+                "execution_status": execution_status,
+                "transaction_digest": transaction_digest,
+                "verify_attempts": 0,
+            },
+        )
 
-    after = _stop_orders_for_markets(credentials, [market_id], strict=True)
     closing_side = 1 if current_side == "long" else 0
-    matching = []
-    for row in after:
-        if not isinstance(row, Mapping):
-            continue
-        object_id = str(row.get("objectId") or "")
-        if not object_id or object_id in previous_ids:
-            continue
-        if str(row.get("marketId") or "") != market_id:
-            continue
-        state = row.get("orderState")
-        if not isinstance(state, Mapping) or "active" not in state:
-            continue
-        try:
-            side = int(row.get("side"))
-        except (TypeError, ValueError):
-            continue
-        if side != closing_side:
-            continue
-        details = row.get("slTp")
-        if not isinstance(details, Mapping):
-            continue
-        field = "takeProfitPrice" if operation == "set_tp" else "stopLossPrice"
-        value = details.get(field)
-        if value is None:
-            continue
-        if _decimal(value) != requested_price:
-            continue
-        matching.append(row)
 
+    def _matching_tickets(snapshot: Any) -> List[str]:
+        rows = snapshot if isinstance(snapshot, Sequence) else []
+        matching: List[str] = []
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            object_id = str(row.get("objectId") or "")
+            if not object_id or object_id in previous_ids:
+                continue
+            if str(row.get("marketId") or "") != market_id:
+                continue
+            state = row.get("orderState")
+            if not isinstance(state, Mapping) or "active" not in state:
+                continue
+            side_value = row.get("side")
+            if side_value is None:
+                continue
+            try:
+                side = int(side_value)
+            except (TypeError, ValueError):
+                continue
+            if side != closing_side:
+                continue
+            details = row.get("slTp")
+            if not isinstance(details, Mapping):
+                continue
+            field = "takeProfitPrice" if operation == "set_tp" else "stopLossPrice"
+            value = details.get(field)
+            if value is None:
+                continue
+            if _decimal(value) != requested_price:
+                continue
+            matching.append(object_id)
+        return matching
+
+    after_snapshot: Any = []
+    matching: List[str] = []
+    verify_attempts = 0
+    for verify_attempts in range(1, _REMOVAL_VERIFY_ATTEMPTS + 1):
+        after_snapshot = _stop_orders_for_markets(credentials, [market_id], strict=True)
+        matching = _matching_tickets(after_snapshot)
+        if matching:
+            break
+        if verify_attempts < _REMOVAL_VERIFY_ATTEMPTS:
+            time.sleep(_REMOVAL_VERIFY_DELAY_SECONDS * verify_attempts)
     action = CanonicalPositionActionResult(
         **action_base,
         verified=bool(matching),
-        status="submitted" if matching else "unverified",
+        status="submitted" if matching else "pending",
     )
     verification_data: Dict[str, Any] = {
         "build_path": "/api/perpetuals/account/transactions/place-sl-tp-orders",
         "payload": _safe_payload(build_payload),
         "operation": operation,
         "verified_via": "/api/perpetuals/account/stop-order-datas",
-        "matched_object_ids": [str(row.get("objectId") or "") for row in matching],
-        "execution_status": submit.get("execution_status", ""),
+        "matched_object_ids": matching,
+        "execution_status": execution_status,
+        "transaction_digest": transaction_digest,
+        "verify_attempts": verify_attempts,
+        "remaining_object_ids": matching if matching else [
+            str(row.get("objectId") or "")
+            for row in (after_snapshot if isinstance(after_snapshot, Sequence) else [])
+            if isinstance(row, Mapping)
+            and str(row.get("objectId") or "") not in previous_ids
+        ],
     }
     if not matching:
         return make_failure(
             operation=operation,
             exchange=name,
             account=credentials["account"],
-            code=f"{operation.upper()}_UNVERIFIED",
-            message=(
-                "Native SL/TP transaction submitted, but no new active native "
-                f"{operation.upper()} object for {symbol} was found on a fresh read "
-                f"of stop-order state. The exchange did not confirm a "
-                f"{operation.upper()} at {price}."
-            ),
+            code=f"{operation.upper()}_VERIFICATION_PENDING",
+            message="Transaction submitted — verification pending",
             position_action=action,
             data=verification_data,
         )

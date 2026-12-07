@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -349,7 +349,7 @@ class AftermathAgentTests(unittest.TestCase):
 
     def test_ladder_dry_run_uses_head_canonical_signature_and_preserves_diagnostics(self) -> None:
         import dataclasses
-        from typing import Any, Dict, Optional
+        from typing import Any, Dict, Optional, cast
 
         @dataclasses.dataclass(frozen=True)
         class HeadCanonicalLadderResult:
@@ -411,7 +411,7 @@ class AftermathAgentTests(unittest.TestCase):
             self.assertTrue(response.success, msg=req["operation"])
             self.assertEqual(calls[-1][0], expected_path)
 
-    def _set_protection_fixture(self, operation="set_tp", before=None, after=None, price="500"):
+    def _set_protection_fixture(self, operation="set_tp", before=None, after=None, price="500", after_reads=None, submit=None):
         """Drive _set_tp_sl with fake native stop-order state before/after."""
         position = {
             "marketId": "0x435987c9e1b8f61a4cdfa220751b3324ebf5a7bfd1250b25c79412a71a20392f",
@@ -421,18 +421,23 @@ class AftermathAgentTests(unittest.TestCase):
             "account": "main", "address": "0x" + "2" * 64,
             "account_id": "672", "private_key": "redacted",
         }
-        submit = {
+        submit = submit or {
             "gas_coin": "0x" + "3" * 64,
             "signing_digest": "ZGlnZXN0",
             "execution_status": "success",
+            "effects_digest": "digest123",
             "transaction_bytes": "dHg=",
         }
+        after_reads = [before or [], after or []] if after_reads is None else list(after_reads)
+        if after_reads:
+            while len(after_reads) < aftermath._REMOVAL_VERIFY_ATTEMPTS:
+                after_reads.append(after_reads[-1])
         with mock.patch.object(aftermath, "_find_position", return_value=position), \
              mock.patch.object(aftermath, "_find_market", return_value={"objectId": position["marketId"]}), \
              mock.patch.object(aftermath, "_resolve_cap_id", return_value="0x" + "5" * 64), \
              mock.patch.object(aftermath, "_build_native_sl_tp", return_value={"tx_kind": "a2luZA==", "sponsor_signature": None}) as builder, \
              mock.patch.object(aftermath, "_submit_native_sl_tp", return_value=submit) as signer, \
-             mock.patch.object(aftermath, "_stop_orders_for_markets", side_effect=[before or [], after or []]):
+             mock.patch.object(aftermath, "_stop_orders_for_markets", side_effect=[before or []] + list(after_reads)):
             response = aftermath._set_tp_sl(
                 credentials,
                 {"symbol": "ZEC", "side": "sell", "price": price, "dry_run": False},
@@ -470,7 +475,9 @@ class AftermathAgentTests(unittest.TestCase):
         response, signer, _, _ = self._set_protection_fixture()
         self.assertTrue(signer.called)
         self.assertFalse(response.success)
-        self.assertEqual(response.error.code, "SET_TP_UNVERIFIED")
+        error = response.error
+        assert error is not None
+        self.assertEqual(error.code, "SET_TP_VERIFICATION_PENDING")
         self.assertFalse(response.position_action.verified)
 
     def test_set_tp_matching_native_stop_order_verifies(self) -> None:
@@ -478,16 +485,45 @@ class AftermathAgentTests(unittest.TestCase):
             after=[self._native_stop_order("0xtp1")]
         )
         self.assertTrue(response.success)
-        self.assertTrue(response.position_action.verified)
+        position_action = response.position_action
+        assert position_action is not None
+        self.assertTrue(position_action.verified)
         self.assertEqual(response.data["matched_object_ids"], ["0xtp1"])
         self.assertEqual(response.data["verified_via"], "/api/perpetuals/account/stop-order-datas")
+
+    def test_set_tp_native_stop_order_verifies_after_delayed_reads(self) -> None:
+        response, _, _, _ = self._set_protection_fixture(
+            after_reads=[[], [], [self._native_stop_order("0xtp-delayed")]]
+        )
+        self.assertTrue(response.success, msg=response)
+        position_action = response.position_action
+        assert position_action is not None
+        self.assertTrue(position_action.verified)
+        self.assertEqual(position_action.status, "submitted")
+        self.assertEqual(response.data.get("verify_attempts"), 3)
+        self.assertEqual(response.data.get("transaction_digest"), "digest123")
+        self.assertEqual(response.data.get("matched_object_ids"), ["0xtp-delayed"])
+
+    def test_set_tp_reports_execution_failure_before_verification(self) -> None:
+        response, signer, _, _ = self._set_protection_fixture(
+            submit={"gas_coin": "0x" + "3" * 64, "signing_digest": "ZGlnZXN0", "execution_status": "failure", "effects_digest": "digest123", "transaction_bytes": "dHg="},
+            after_reads=[[], [], []],
+        )
+        self.assertTrue(signer.called)
+        self.assertFalse(response.success)
+        error = response.error
+        assert error is not None
+        self.assertEqual(error.code, "SET_TP_EXECUTION_FAILED")
+        self.assertEqual(response.data.get("transaction_digest"), "digest123")
 
     def test_set_tp_native_stop_order_with_wrong_price_is_not_verified(self) -> None:
         response, _, _, _ = self._set_protection_fixture(
             after=[self._native_stop_order("0xtp-wrong-price", take_profit=600.0)]
         )
         self.assertFalse(response.success)
-        self.assertEqual(response.error.code, "SET_TP_UNVERIFIED")
+        error = response.error
+        assert error is not None
+        self.assertEqual(error.code, "SET_TP_VERIFICATION_PENDING")
 
     def test_set_tp_native_stop_order_on_wrong_side_is_not_verified(self) -> None:
         # Position is short -> the closing side is bid (0). side=1 is wrong.
@@ -495,34 +531,44 @@ class AftermathAgentTests(unittest.TestCase):
             after=[self._native_stop_order("0xtp-wrong-side", side=1)]
         )
         self.assertFalse(response.success)
-        self.assertEqual(response.error.code, "SET_TP_UNVERIFIED")
+        error = response.error
+        assert error is not None
+        self.assertEqual(error.code, "SET_TP_VERIFICATION_PENDING")
 
     def test_set_tp_native_stop_order_on_wrong_market_is_not_verified(self) -> None:
         response, _, _, _ = self._set_protection_fixture(
             after=[self._native_stop_order("0xtp-wrong-market", market_id="0x" + "9" * 64)]
         )
         self.assertFalse(response.success)
-        self.assertEqual(response.error.code, "SET_TP_UNVERIFIED")
+        error = response.error
+        assert error is not None
+        self.assertEqual(error.code, "SET_TP_VERIFICATION_PENDING")
 
     def test_set_tp_inactive_native_stop_order_is_not_verified(self) -> None:
         response, _, _, _ = self._set_protection_fixture(
             after=[self._native_stop_order("0xtp-inactive", active=False)]
         )
         self.assertFalse(response.success)
-        self.assertEqual(response.error.code, "SET_TP_UNVERIFIED")
+        error = response.error
+        assert error is not None
+        self.assertEqual(error.code, "SET_TP_VERIFICATION_PENDING")
 
     def test_preexisting_native_stop_order_cannot_verify_new_submission(self) -> None:
         """An order that already existed before the submission proves nothing."""
         existing = [self._native_stop_order("0xpreexisting")]
         response, _, _, _ = self._set_protection_fixture(before=existing, after=existing)
         self.assertFalse(response.success)
-        self.assertEqual(response.error.code, "SET_TP_UNVERIFIED")
+        error = response.error
+        assert error is not None
+        self.assertEqual(error.code, "SET_TP_VERIFICATION_PENDING")
 
     def test_set_sl_submission_without_new_native_stop_order_is_not_verified(self) -> None:
         response, signer, _, _ = self._set_protection_fixture(operation="set_sl")
         self.assertTrue(signer.called)
         self.assertFalse(response.success)
-        self.assertEqual(response.error.code, "SET_SL_UNVERIFIED")
+        error = response.error
+        assert error is not None
+        self.assertEqual(error.code, "SET_SL_VERIFICATION_PENDING")
         self.assertFalse(response.position_action.verified)
 
     def test_set_sl_matching_native_stop_order_verifies(self) -> None:
@@ -540,7 +586,9 @@ class AftermathAgentTests(unittest.TestCase):
             after=[self._native_stop_order("0xsl-tp-only")],
         )
         self.assertFalse(response.success)
-        self.assertEqual(response.error.code, "SET_SL_UNVERIFIED")
+        error = response.error
+        assert error is not None
+        self.assertEqual(error.code, "SET_SL_VERIFICATION_PENDING")
 
     def test_native_sl_tp_payload_uses_aftermath_position_side_encoding(self) -> None:
         """Short positions map to positionSide=1 (ask); long to 0 (bid)."""
@@ -774,6 +822,75 @@ class AftermathAgentTests(unittest.TestCase):
                     response = aftermath.execute(request)
                 self.assertTrue(response.success, msg=response)
 
+    def test_close_position_verifies_zero_exposure_after_retry(self) -> None:
+        self.set_account()
+        creds = aftermath._lookup_credentials("main")
+        self.assertIsNotNone(creds)
+        creds = cast(dict[str, str], creds)
+        position = {
+            "marketId": "0x435987c9e1b8f61a4cdfa220751b3324ebf5a7bfd1250b25c79412a71a20392f",
+            "baseAssetAmount": "0.16",
+            "entryPrice": "43187.13",
+        }
+        open_state = {"positions": [position]}
+        closed_state = {"positions": []}
+        submit = mock.Mock(
+            success=True,
+            data={"digest": "0xclose-ok", "submit": {"response": {"effects": {"status": "success"}}}},
+        )
+        with mock.patch.object(aftermath, "_find_position", return_value=position), \
+             mock.patch.object(aftermath, "_new_order", return_value=submit), \
+             mock.patch.object(
+                 aftermath,
+                 "_account_positions",
+                 side_effect=[open_state, open_state, closed_state],
+             ):
+            response = aftermath._close_position(
+                creds,
+                {"symbol": "BTC", "side": "buy", "dry_run": False},
+            )
+        self.assertTrue(response.success, msg=response)
+        position_action = response.position_action
+        assert position_action is not None
+        self.assertTrue(position_action.verified)
+        self.assertEqual(position_action.status, "closed")
+        self.assertEqual(response.data.get("verify_attempts"), 3)
+        self.assertEqual(response.data.get("transaction_digest"), "0xclose-ok")
+
+    def test_close_position_reports_pending_when_exposure_remains_after_retries(self) -> None:
+        self.set_account()
+        creds = aftermath._lookup_credentials("main")
+        self.assertIsNotNone(creds)
+        creds = cast(dict[str, str], creds)
+        position = {
+            "marketId": "0x435987c9e1b8f61a4cdfa220751b3324ebf5a7bfd1250b25c79412a71a20392f",
+            "baseAssetAmount": "0.16",
+            "entryPrice": "43187.13",
+        }
+        partial_state = {"positions": [{**position, "baseAssetAmount": "0.08"}]}
+        submit = mock.Mock(
+            success=True,
+            data={"digest": "0xclose-pending", "submit": {"response": {"effects": {"status": "success"}}}},
+        )
+        with mock.patch.object(aftermath, "_find_position", return_value=position), \
+             mock.patch.object(aftermath, "_new_order", return_value=submit), \
+             mock.patch.object(
+                 aftermath,
+                 "_account_positions",
+                 side_effect=[partial_state, partial_state, partial_state, partial_state],
+             ):
+            response = aftermath._close_position(
+                creds,
+                {"symbol": "BTC", "side": "buy", "dry_run": False},
+            )
+        self.assertFalse(response.success)
+        error = response.error
+        assert error is not None
+        self.assertEqual(error.code, "CLOSE_VERIFICATION_PENDING")
+        self.assertEqual(response.data.get("verify_attempts"), aftermath._REMOVAL_VERIFY_ATTEMPTS)
+        self.assertEqual(response.data.get("remaining_size"), "0.08")
+        self.assertEqual(response.data.get("transaction_digest"), "0xclose-pending")
+
     def test_live_write_without_dry_run_attempts_sign_and_submit(self) -> None:
         """When ``dry_run=False`` is explicit, the agent builds a PTB and signs
         the resulting ``txKind`` with the configured Sui key.
@@ -937,6 +1054,67 @@ class AftermathAgentTests(unittest.TestCase):
         self.assertEqual(data.get("verified_via"), "/api/ccxt/myPendingOrders")
         # myPendingOrders must be hit twice: once to read, once to verify.
         self.assertEqual(len(captured_order_ids), 2)
+
+    def test_cancel_orders_verifies_after_delayed_index_read(self) -> None:
+        self.set_account()
+        creds = aftermath._lookup_credentials("main")
+        self.assertIsNotNone(creds)
+        creds = cast(dict[str, str], creds)
+        open_orders = [
+            {"id": "901", "price": 140.0, "remaining": 0.1, "side": "sell", "status": "open"},
+            {"id": "902", "price": 141.0, "remaining": 0.1, "side": "sell", "status": "open"},
+        ]
+        with mock.patch.object(aftermath, "_resolve_open_order_ids", return_value=("SOL", "0xch", open_orders)), \
+             mock.patch.object(aftermath, "_resolve_cap_id", return_value="0x" + "5" * 64), \
+             mock.patch.object(
+                 aftermath,
+                 "_sign_and_submit",
+                 return_value={"submit_response": {"digest": "0xcancel-ok", "txDigest": "0xcancel-ok", "effects": {"status": "success"}}},
+             ), \
+             mock.patch.object(
+                 aftermath,
+                 "_pending_orders_for_market",
+                 side_effect=[open_orders, open_orders, []],
+             ):
+            response = aftermath._cancel_orders(
+                creds,
+                {"symbol": "SOL-PERP", "side": "sell", "order_ids": ["901", "902"], "dry_run": False},
+            )
+        self.assertTrue(response.success, msg=response)
+        self.assertEqual(response.data.get("verify_attempts"), 3)
+        self.assertEqual(response.data.get("transaction_digest"), "0xcancel-ok")
+
+    def test_cancel_orders_reports_pending_when_target_ids_persist_after_retries(self) -> None:
+        self.set_account()
+        creds = aftermath._lookup_credentials("main")
+        self.assertIsNotNone(creds)
+        creds = cast(dict[str, str], creds)
+        open_orders = [
+            {"id": "901", "price": 140.0, "remaining": 0.1, "side": "sell", "status": "open"},
+            {"id": "902", "price": 141.0, "remaining": 0.1, "side": "sell", "status": "open"},
+        ]
+        with mock.patch.object(aftermath, "_resolve_open_order_ids", return_value=("SOL", "0xch", open_orders)), \
+             mock.patch.object(aftermath, "_resolve_cap_id", return_value="0x" + "5" * 64), \
+             mock.patch.object(
+                 aftermath,
+                 "_sign_and_submit",
+                 return_value={"submit_response": {"digest": "0xcancel-pending", "txDigest": "0xcancel-pending", "effects": {"status": "success"}}},
+             ), \
+             mock.patch.object(
+                 aftermath,
+                 "_pending_orders_for_market",
+                 side_effect=[open_orders] * aftermath._REMOVAL_VERIFY_ATTEMPTS,
+             ):
+            response = aftermath._cancel_orders(
+                creds,
+                {"symbol": "SOL-PERP", "side": "sell", "order_ids": ["901", "902"], "dry_run": False},
+            )
+        self.assertFalse(response.success)
+        error = response.error
+        assert error is not None
+        self.assertEqual(error.code, "CANCEL_VERIFICATION_PENDING")
+        self.assertEqual(response.data.get("verify_attempts"), aftermath._REMOVAL_VERIFY_ATTEMPTS)
+        self.assertEqual(response.data.get("transaction_digest"), "0xcancel-pending")
 
     def test_ladder_live_builds_signs_submits_and_verifies_children(self) -> None:
         """Wizard-style ladder LIVE: child orders are packed into one or more
@@ -1567,7 +1745,7 @@ class NativeTPSafetyTests(unittest.TestCase):
              mock.patch.object(aftermath, "_submit_native_sl_tp",
                                return_value={"effects_digest": "d"}), \
              mock.patch.object(aftermath, "_stop_orders_for_markets",
-                               side_effect=[[], []]) as reader:
+                               side_effect=[[], [], [], [], []]) as reader:
             aftermath._set_tp_sl(
                 self.credentials,
                 {"symbol": "_NATIVE_TP_ZEC", "side": "sell", "price": "500", "dry_run": False},
