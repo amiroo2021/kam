@@ -93,7 +93,7 @@ _AZVERSE_CREATE_BATCH_SIZE_DEFAULT = 20
 _AZVERSE_CREATE_BATCH_SIZE_CEILING = 100
 _AZVERSE_RECONCILE_ATTEMPTS = 5
 _AZVERSE_RECONCILE_DELAY_S = 0.4
-_AZVERSE_SEQUENTIAL_PAUSE_S = 0.25
+_AZVERSE_SEQUENTIAL_PAUSE_S = 0.5
 _AZVERSE_CLIENT_ORDER_ID_LEN = 32
 _ASSET_PATHS = frozenset({BALANCE_PATH})
 _LADDER_IN_FLIGHT: Dict[str, float] = {}
@@ -1724,24 +1724,73 @@ def _reconcile_chunk(credentials: Mapping[str, str], native: str, chunk: List[Di
     return last
 
 
-def _place_sequential(credentials: Mapping[str, str], items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _get_order_by_id(credentials: Mapping[str, str], order_id: str) -> Optional[Mapping[str, Any]]:
+    if not order_id:
+        return None
+    try:
+        payload = _signed_get(credentials, ORDER_DETAIL_PATH, {"orderId": order_id})
+    except Exception:
+        payload = None
+    rows = _extract_order_rows(payload)
+    if rows:
+        return rows[0]
+    if isinstance(payload, Mapping) and str(payload.get("orderId") or "") == str(order_id):
+        return payload
+    return None
+
+
+def _place_sequential(credentials: Mapping[str, str], items: List[Dict[str, Any]], native: str) -> List[Dict[str, Any]]:
+    """Exclusive live ladder path: one create at a time, never create-batch."""
     reports: List[Dict[str, Any]] = []
+    next_post = 0.0
     for item in items:
+        wait = next_post - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        cid = item.get("clientOrderId")
         try:
+            next_post = time.monotonic() + _AZVERSE_SEQUENTIAL_PAUSE_S
             payload = _signed_request(credentials, "POST", ORDER_CREATE_PATH, body=item)
             oid = _order_id_from_payload(payload)
-            if not oid and payload not in (None, True, False):
-                oid = str(payload).strip() or None
             if not oid:
-                reports.append({"client_order_id": item.get("clientOrderId"), "status": "unknown"})
+                reports.append({"client_order_id": cid, "status": "unknown", "error": "create_omitted_order_id"})
                 break
-            reports.append({"client_order_id": item.get("clientOrderId"), "status": "accepted", "order_id": oid})
-            time.sleep(_AZVERSE_SEQUENTIAL_PAUSE_S)
+            row = _get_order_by_id(credentials, oid)
+            if row is None:
+                try:
+                    opens = _fetch_open_orders(credentials)
+                except Exception:
+                    opens = []
+                for open_row in opens:
+                    if str(_order_id_from_payload(open_row) or "") == str(oid):
+                        row = open_row
+                        break
+            if row is None:
+                reports.append({"client_order_id": cid, "status": "unknown", "order_id": oid, "error": "create_acked_not_visible"})
+                break
+            status = _classify_order_state(row.get("state"))
+            if status == "unknown":
+                reports.append({"client_order_id": cid, "status": "unknown", "order_id": oid})
+                break
+            if status == "rejected":
+                reports.append({"client_order_id": cid, "status": "rejected", "order_id": oid})
+                break
+            reports.append({"client_order_id": cid, "status": status if status != "cancelled" else "unknown", "order_id": oid})
+            if status == "cancelled":
+                break
+        except AzverseWriteHalt as exc:
+            reports.append({"client_order_id": cid, "status": "unknown", "error": str(exc)})
+            break
+        except AzverseRateLimitError as exc:
+            if exc.locked:
+                _LIMITER.halt_writes()
+            reports.append({"client_order_id": cid, "status": "unknown", "error": "rate_limited"})
+            break
         except Exception as exc:  # noqa: BLE001
-            reports.append({"client_order_id": item.get("clientOrderId"), "status": "unknown", "error": _redact(exc, credentials)})
+            reports.append({"client_order_id": cid, "status": "unknown", "error": _redact(exc, credentials)})
             break
     for item in items[len(reports) :]:
-        reports.append({"client_order_id": item.get("clientOrderId"), "status": "rejected", "error": "not_submitted"})
+        reports.append({"client_order_id": item.get("clientOrderId"), "status": "unsubmitted", "error": "not_submitted"})
     return reports
 
 
@@ -1925,52 +1974,7 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
                 "children": prepared,
             }
         )
-        child_reports: List[Dict[str, Any]] = []
-        size = _create_batch_size()
-        index = 0
-        while index < len(prepared):
-            chunk = prepared[index : index + size]
-            try:
-                raw = _submit_create_batch(credentials, chunk)
-            except AzverseWriteHalt as exc:
-                for item in chunk:
-                    child_reports.append({"client_order_id": item["clientOrderId"], "status": "unknown", "error": str(exc)})
-                for item in prepared[index + size :]:
-                    child_reports.append({"client_order_id": item["clientOrderId"], "status": "rejected", "error": "write_halted"})
-                break
-            except AzverseRateLimitError as exc:
-                if exc.locked:
-                    _LIMITER.halt_writes()
-                if _is_batch_size_error(exc) and len(chunk) > 1:
-                    size = max(1, len(chunk) // 2)
-                    continue
-                for item in chunk:
-                    child_reports.append({"client_order_id": item["clientOrderId"], "status": "unknown", "error": "rate_limited"})
-                break
-            except Exception as exc:  # noqa: BLE001
-                message = _redact(exc, credentials)
-                if _is_batch_size_error(exc) and len(chunk) > 1:
-                    size = max(1, len(chunk) // 2)
-                    continue
-                low = message.lower()
-                unimplemented = any(token in low for token in ("404", "not found", "not allowed", "not support"))
-                if unimplemented and index == 0 and not child_reports:
-                    child_reports.extend(_place_sequential(credentials, prepared))
-                    break
-                for item in chunk:
-                    child_reports.append({"client_order_id": item["clientOrderId"], "status": "unknown", "error": message})
-                break
-            parsed = _parse_batch_child_results(raw, chunk)
-            if parsed is None:
-                parsed = _reconcile_chunk(credentials, native, chunk)
-                accepted_here = sum(1 for r in parsed if r.get("status") in {"accepted", "filled", "partially_filled"} and r.get("order_id"))
-                if accepted_here == 0:
-                    # Boolean ACK with nothing on the book/history after polling is a
-                    # proven no-op, not an ambiguous "maybe placed" response.
-                    child_reports.extend(_place_sequential(credentials, prepared[index:]))
-                    break
-            child_reports.extend(parsed)
-            index += len(chunk)
+        child_reports = _place_sequential(credentials, prepared, native)
         accepted_ids = [
             str(r.get("order_id"))
             for r in child_reports
@@ -1979,9 +1983,14 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
         accepted = sum(1 for r in child_reports if r.get("status") in {"accepted", "filled", "partially_filled"})
         rejected = sum(1 for r in child_reports if r.get("status") == "rejected")
         unknown_n = sum(1 for r in child_reports if r.get("status") == "unknown")
+        unsubmitted_n = sum(1 for r in child_reports if r.get("status") == "unsubmitted")
         filled_n = sum(1 for r in child_reports if r.get("status") == "filled")
+        accepted_volume = sum(
+            (Decimal(str(prepared[i]["origQty"])) for i, r in enumerate(child_reports) if r.get("status") in {"accepted", "filled", "partially_filled"}),
+            Decimal("0"),
+        ) if accepted else Decimal("0")
         partial_n = accepted not in {0, order_count} or unknown_n > 0
-        verified = accepted == order_count and unknown_n == 0 and rejected == 0
+        verified = accepted == order_count and unknown_n == 0 and rejected == 0 and unsubmitted_n == 0
         status = "success" if verified else ("unknown" if unknown_n else ("partial" if accepted else "failed"))
         result = CanonicalLadderResult(
             symbol=display,
@@ -1990,16 +1999,17 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
             requested_order_count=order_count,
             submitted_order_count=accepted,
             requested_volume=_format_decimal(total_volume),
-            submitted_volume=_format_decimal(
-                sum((Decimal(prepared[i]["origQty"]) for i, r in enumerate(child_reports) if r.get("status") in {"accepted", "filled", "partially_filled"}), Decimal("0"))
-            ) if accepted else "0",
-            batch_count=max(1, (len(prepared) + _create_batch_size() - 1) // max(1, _create_batch_size())),
+            submitted_volume=_format_decimal(accepted_volume),
+            batch_count=accepted + unknown_n + rejected,
             verified=verified,
             partial=partial_n,
             status=status,
             accepted_child_count=accepted,
             child_order_ids=accepted_ids or None,
             batches=child_reports or None,
+            rejected_child_count=rejected,
+            uncertain_child_count=unknown_n,
+            not_attempted_child_count=unsubmitted_n,
         )
         data = {
             "children": prepared,
@@ -2007,9 +2017,12 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
             "accepted": accepted,
             "rejected": rejected,
             "unknown": unknown_n,
+            "unsubmitted": unsubmitted_n,
             "filled": filled_n,
+            "accepted_volume": _format_decimal(accepted_volume),
             "native_symbol": native,
             "exec_id": exec_id,
+            "execution": "sequential",
             "max_entrusts_note": "maxEntrusts applies to TP/SL/plan orders, not LIMIT ladder children.",
         }
         if verified:

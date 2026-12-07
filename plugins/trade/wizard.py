@@ -2877,7 +2877,22 @@ class TradeWizard:
             if failed is None and response.ladder.requested_order_count is not None:
                 failed = max(0, int(response.ladder.requested_order_count) - int(response.ladder.submitted_order_count or 0))
         ladder_obj = getattr(response, "ladder", None)
-        if response.exchange == "pacifica" and ladder_obj is not None:
+        if response.exchange == "azverse" and ladder_obj is not None:
+            lines.extend(
+                [
+                    "",
+                    f"Status: {ladder_obj.status}",
+                    f"Requested orders: {ladder_obj.requested_order_count}",
+                    f"Accepted orders: {data.get('accepted', ladder_obj.accepted_child_count or 0)}",
+                    f"Rejected orders: {data.get('rejected', ladder_obj.rejected_child_count or 0)}",
+                    f"Unknown orders: {data.get('unknown', ladder_obj.uncertain_child_count or 0)}",
+                    f"Unsubmitted orders: {data.get('unsubmitted', ladder_obj.not_attempted_child_count or 0)}",
+                    f"Accepted volume: {data.get('accepted_volume', ladder_obj.submitted_volume)}",
+                ]
+            )
+            if not response.success:
+                lines.extend(_render_error_lines(response.error, "Ladder submission failed."))
+        elif response.exchange == "pacifica" and ladder_obj is not None:
             lines.extend([
                 "",
                 f"Status: {ladder_obj.status}",
