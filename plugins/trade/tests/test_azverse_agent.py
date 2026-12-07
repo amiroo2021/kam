@@ -663,11 +663,10 @@ class AzverseAgentTests(unittest.TestCase):
         self.assertEqual(response.order.side, "buy")
         self.assertEqual(posted, [])
 
-    def test_new_order_rejects_market_and_invalid_numbers(self) -> None:
+    def test_new_order_rejects_invalid_numbers(self) -> None:
         creds = {"account": "amiroo", "api_key": "key", "secret": "secret", "api_base": azverse.DEFAULT_API_BASE}
         catalog = [{"symbol": "btc_usdt", "baseCoin": "btc", "quoteCoin": "usdt", "tradeSwitch": True, "isOpenApi": True, "contractType": "PERPETUAL"}]
         cases = [
-            {"order_type": "market", "volume": "1", "price": "100", "code": "UNSUPPORTED_ORDER_TYPE"},
             {"order_type": "limit", "volume": "0", "price": "100", "code": "INVALID_REQUEST"},
             {"order_type": "limit", "volume": "1", "price": "-1", "code": "INVALID_REQUEST"},
         ]
@@ -1012,12 +1011,28 @@ class AzverseAgentTests(unittest.TestCase):
         creds = {"account": "amiroo", "api_key": "key", "secret": "secret", "api_base": azverse.DEFAULT_API_BASE}
         calls = []
 
+        import tempfile
+
+        journal = Path(tempfile.mkdtemp())
+
         def fake_request(_creds, method, path, query=None, body=None):
             calls.append({"method": method, "path": path, "body": body})
+            if path == azverse.ORDER_CREATE_BATCH_PATH:
+                raw_list = json.loads((body or {})["list"])
+                return {
+                    "createOrdersResponse": [
+                        {"clientOrderId": item["clientOrderId"], "orderId": f"id-{i+1}", "createState": 1}
+                        for i, item in enumerate(raw_list)
+                    ]
+                }
+            if path == azverse.ORDERS_PATH:
+                return {"items": [], "total": 0}
             return {"orderId": f"id-{len(calls)}"}
 
         with self._live_write_env(), mock.patch.object(azverse, "_lookup_credentials", return_value=creds), mock.patch.object(
             azverse, "_symbol_rows", return_value=self._btc_catalog()
+        ), mock.patch.object(azverse, "_fetch_open_orders", return_value=[]), mock.patch.object(
+            azverse, "_journal_dir", return_value=journal
         ), mock.patch.object(azverse, "_signed_request", side_effect=fake_request):
             response = azverse.execute(
                 {
@@ -1036,11 +1051,13 @@ class AzverseAgentTests(unittest.TestCase):
         self.assertTrue(response.success, response)
         self.assertEqual(response.ladder.submitted_order_count, 2)
         self.assertEqual(response.ladder.child_order_ids, ["id-1", "id-2"])
-        self.assertEqual([item["path"] for item in calls], [azverse.ORDER_CREATE_PATH, azverse.ORDER_CREATE_PATH])
-        self.assertEqual(calls[0]["body"]["symbol"], "btc_usdt")
-        self.assertEqual(calls[0]["body"]["orderType"], "LIMIT")
-        self.assertEqual(calls[0]["body"]["orderSide"], "SELL")
-        self.assertEqual(calls[0]["body"]["positionSide"], "SHORT")
+        self.assertEqual([item["path"] for item in calls], [azverse.ORDER_CREATE_BATCH_PATH])
+        raw_list = json.loads(calls[0]["body"]["list"])
+        self.assertEqual(raw_list[0]["symbol"], "btc_usdt")
+        self.assertEqual(raw_list[0]["orderType"], "LIMIT")
+        self.assertEqual(raw_list[0]["orderSide"], "SELL")
+        self.assertEqual(raw_list[0]["positionSide"], "SHORT")
+        self.assertTrue(raw_list[0]["clientOrderId"].startswith("az"))
         self.assertNotIn("/order/cancel-all", [item["path"] for item in calls])
 
     def test_ladder_timeout_after_ack_is_unknown_and_does_not_retry(self) -> None:
@@ -1049,13 +1066,15 @@ class AzverseAgentTests(unittest.TestCase):
 
         def fake_request(_creds, method, path, query=None, body=None):
             calls.append(path)
-            if len(calls) == 1:
-                return {"orderId": "ok-1"}
-            raise RuntimeError("AZverse request failed: timed out")
+            if path == azverse.ORDER_CREATE_BATCH_PATH:
+                raise RuntimeError("AZverse request failed: timed out")
+            return {"items": [], "total": 0}
 
         with self._live_write_env(), mock.patch.object(azverse, "_lookup_credentials", return_value=creds), mock.patch.object(
             azverse, "_symbol_rows", return_value=self._btc_catalog()
-        ), mock.patch.object(azverse, "_signed_request", side_effect=fake_request):
+        ), mock.patch.object(azverse, "_fetch_open_orders", return_value=[]), mock.patch.object(
+            azverse, "_signed_request", side_effect=fake_request
+        ):
             response = azverse.execute(
                 {
                     "operation": "ladder",
@@ -1072,8 +1091,8 @@ class AzverseAgentTests(unittest.TestCase):
             )
         self.assertFalse(response.success)
         self.assertEqual(response.error.code, "ORDER_STATUS_UNKNOWN")
-        self.assertEqual(calls, [azverse.ORDER_CREATE_PATH, azverse.ORDER_CREATE_PATH])
-        self.assertEqual(response.ladder.submitted_order_count, 1)
+        self.assertEqual(calls, [azverse.ORDER_CREATE_BATCH_PATH])
+        self.assertEqual(response.ladder.submitted_order_count, 0)
         self.assertIn("Do not retry", response.error.message)
 
     def _short_zec_position(self, **overrides):

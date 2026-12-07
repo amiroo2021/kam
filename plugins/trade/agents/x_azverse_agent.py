@@ -20,10 +20,12 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from dataclasses import replace
 from pathlib import Path
@@ -53,7 +55,9 @@ BALANCE_PATH = "/az/future/user/v1/balance/list"
 POSITIONS_PATH = "/az/future/user/v1/position/list"
 ORDERS_PATH = "/az/future/trade/v1/order/list"
 ORDER_CREATE_PATH = "/az/future/trade/v1/order/create"
+ORDER_CREATE_BATCH_PATH = "/az/future/trade/v2/order/create-batch"
 ORDER_CANCEL_PATH = "/az/future/trade/v1/order/cancel"
+ORDER_DETAIL_PATH = "/az/future/trade/v1/order/detail"
 PROFIT_CREATE_PATH = "/az/future/trade/v1/entrust/create-profit"
 PROFIT_UPDATE_PATH = "/az/future/trade/v1/entrust/update-profit-stop"
 PROFIT_CANCEL_PATH = "/az/future/trade/v1/entrust/cancel-profit-stop"
@@ -64,6 +68,7 @@ MARK_PATH = "/az/future/market/v1/public/q/symbol-mark-price"
 _ALLOWED_POST_PATHS = frozenset(
     {
         ORDER_CREATE_PATH,
+        ORDER_CREATE_BATCH_PATH,
         ORDER_CANCEL_PATH,
         PROFIT_CREATE_PATH,
         PROFIT_UPDATE_PATH,
@@ -75,6 +80,82 @@ _ALIAS_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _KEY_SUFFIXES = ("API_KEY", "KEY")
 _SECRET_SUFFIXES = ("SECRET_KEY", "SECRET")
 _REQUIRED_SUFFIXES = tuple(sorted(_KEY_SUFFIXES + _SECRET_SUFFIXES, key=len, reverse=True))
+
+# Official az-doc Frequency Limiting Rules: assets 3/s, other 10/s/user,
+# 1000/min/IP; exceed → 10 minute account lock. Operating caps are conservative.
+# v2 create-batch child cap is unpublished (MM sibling /order/batch documents 100).
+_AZVERSE_ASSET_RPS = 2.0
+_AZVERSE_OTHER_RPS = 5.0
+_AZVERSE_IP_RPM = 600.0
+_AZVERSE_LOCK_SECONDS = 600.0
+_AZVERSE_CREATE_BATCH_SIZE_DEFAULT = 20
+_AZVERSE_CREATE_BATCH_SIZE_CEILING = 100
+_AZVERSE_CLIENT_ORDER_ID_LEN = 32
+_ASSET_PATHS = frozenset({BALANCE_PATH})
+_LADDER_IN_FLIGHT: Dict[str, float] = {}
+_LADDER_IN_FLIGHT_LOCK = threading.Lock()
+
+
+class AzverseRateLimitError(RuntimeError):
+    def __init__(self, message: str, *, retry_after: Optional[float] = None, locked: bool = False):
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.locked = locked
+
+
+class AzverseWriteHalt(RuntimeError):
+    """Writes halted because the venue locked the account."""
+
+
+class _AzverseLimiter:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._asset: List[float] = []
+        self._user: Dict[str, List[float]] = {}
+        self._ip: List[float] = []
+        self._halt_until = 0.0
+
+    def halt_writes(self, seconds: float = _AZVERSE_LOCK_SECONDS) -> None:
+        with self._lock:
+            self._halt_until = max(self._halt_until, time.monotonic() + max(0.0, seconds))
+
+    def writes_halted(self) -> bool:
+        with self._lock:
+            return time.monotonic() < self._halt_until
+
+    def acquire(self, path: str, account: str = "", *, is_write: bool = False) -> None:
+        while True:
+            wait = 0.0
+            with self._lock:
+                now = time.monotonic()
+                if is_write and now < self._halt_until:
+                    raise AzverseWriteHalt(
+                        f"AZverse writes halted for {int(self._halt_until - now)}s after a rate-limit lock."
+                    )
+                self._asset = [t for t in self._asset if now - t < 1.0]
+                self._ip = [t for t in self._ip if now - t < 60.0]
+                user_key = str(account or "_")
+                user_times = [t for t in self._user.get(user_key, []) if now - t < 1.0]
+                if path in _ASSET_PATHS:
+                    if len(self._asset) >= _AZVERSE_ASSET_RPS:
+                        wait = max(wait, 1.0 - (now - self._asset[0]))
+                else:
+                    if len(user_times) >= _AZVERSE_OTHER_RPS:
+                        wait = max(wait, 1.0 - (now - user_times[0]))
+                if len(self._ip) >= _AZVERSE_IP_RPM:
+                    wait = max(wait, 60.0 - (now - self._ip[0]))
+                if wait <= 0:
+                    self._ip.append(now)
+                    if path in _ASSET_PATHS:
+                        self._asset.append(now)
+                    else:
+                        user_times.append(now)
+                        self._user[user_key] = user_times
+                    return
+            time.sleep(min(wait, 1.0))
+
+
+_LIMITER = _AzverseLimiter()
 
 
 def _hermes_home() -> Path:
@@ -250,6 +331,92 @@ def _is_dry_run(request: Optional[Mapping[str, Any]] = None) -> bool:
     return not _falsey(os.environ.get("AZVERSE_DRY_RUN", "1"))
 
 
+def _looks_rate_limited(text: Any) -> bool:
+    low = str(text or "").lower()
+    return any(token in low for token in ("429", "too many", "rate limit", "frequency", "throttle"))
+
+
+def _looks_locked(text: Any) -> bool:
+    low = str(text or "").lower()
+    return "lock" in low and ("10 minute" in low or "account" in low or "locked" in low)
+
+
+def _create_batch_size() -> int:
+    raw = str(os.environ.get("AZVERSE_CREATE_BATCH_SIZE") or "").strip()
+    try:
+        value = int(raw) if raw else _AZVERSE_CREATE_BATCH_SIZE_DEFAULT
+    except (TypeError, ValueError):
+        value = _AZVERSE_CREATE_BATCH_SIZE_DEFAULT
+    return max(1, min(value, _AZVERSE_CREATE_BATCH_SIZE_CEILING))
+
+
+def _is_batch_size_error(exc: BaseException) -> bool:
+    text = str(exc or "").lower()
+    return any(token in text for token in ("too large", "list too long", "batch size", "max size", "payload too large"))
+
+
+def _client_order_id(*, account: str, exec_id: str, index: int, price: str, qty: str) -> str:
+    digest = hashlib.sha256(f"{account}|{exec_id}|{index}|{price}|{qty}".encode("utf-8")).hexdigest()
+    token = ("az" + digest)[:_AZVERSE_CLIENT_ORDER_ID_LEN]
+    return token
+
+
+def _journal_dir() -> Path:
+    path = _hermes_home() / "azverse_journal"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _write_journal(record: Mapping[str, Any]) -> None:
+    exec_id = str(record.get("exec_id") or uuid.uuid4().hex)
+    path = _journal_dir() / f"{exec_id}.json"
+    payload = dict(record)
+    payload["exec_id"] = exec_id
+    path.write_text(json.dumps(payload, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+
+
+def _read_journal(exec_id: str) -> Optional[Dict[str, Any]]:
+    path = _journal_dir() / f"{exec_id}.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _ladder_fingerprint(request: Mapping[str, Any]) -> str:
+    parts = [
+        str(request.get("account") or ""),
+        str(request.get("symbol") or ""),
+        str(request.get("side") or ""),
+        str(request.get("distribution") or ""),
+        str(request.get("order_count") or ""),
+        str(request.get("total_volume") or ""),
+        str(request.get("start_price") or ""),
+        str(request.get("end_price") or ""),
+    ]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def _claim_ladder(fingerprint: str) -> bool:
+    with _LADDER_IN_FLIGHT_LOCK:
+        now = time.monotonic()
+        stale = [key for key, ts in _LADDER_IN_FLIGHT.items() if now - ts > 900]
+        for key in stale:
+            _LADDER_IN_FLIGHT.pop(key, None)
+        if fingerprint in _LADDER_IN_FLIGHT:
+            return False
+        _LADDER_IN_FLIGHT[fingerprint] = now
+        return True
+
+
+def _release_ladder(fingerprint: str) -> None:
+    with _LADDER_IN_FLIGHT_LOCK:
+        _LADDER_IN_FLIGHT.pop(fingerprint, None)
+
+
 def _json_body(body: Optional[Mapping[str, Any]]) -> str:
     if body is None:
         return ""
@@ -269,6 +436,13 @@ def _read_http_payload(
         with _open_no_redirect(request, API_TIMEOUT_SECONDS) as response:
             body = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
+        retry_after = None
+        try:
+            raw_ra = exc.headers.get("Retry-After") if getattr(exc, "headers", None) is not None else None
+            if raw_ra not in (None, ""):
+                retry_after = float(str(raw_ra).strip())
+        except (TypeError, ValueError, AttributeError):
+            retry_after = None
         try:
             error_body = exc.read().decode("utf-8", errors="replace")
             parsed = json.loads(error_body)
@@ -279,6 +453,9 @@ def _read_http_payload(
             transport_error = _redact(f"AZverse HTTP {exc.code}: {exc.reason}", credentials, extra_secrets)
         except Exception as body_exc:  # noqa: BLE001 - error-body readers are untrusted
             transport_error = _redact(body_exc, credentials, extra_secrets)
+        locked = _looks_locked(transport_error)
+        if exc.code == 429 or locked or _looks_rate_limited(transport_error):
+            raise AzverseRateLimitError(transport_error or "AZverse rate limited", retry_after=retry_after, locked=locked)
     except urllib.error.URLError as exc:
         transport_error = _redact(f"AZverse request failed: {exc.reason}", credentials, extra_secrets)
     except Exception as exc:  # noqa: BLE001 - fail closed and redact auth material
@@ -320,6 +497,9 @@ def _signed_request(
         raise RuntimeError("AZverse mutation path is not allowed.")
     if method_upper == "GET" and body is not None:
         raise RuntimeError("AZverse GET requests cannot carry a body.")
+    account = str(credentials.get("account") or "")
+    is_write = method_upper == "POST"
+    _LIMITER.acquire(path, account, is_write=is_write)
     query_string = _query_string(query)
     body_string = _json_body(body)
     timestamp = str(int(time.time() * 1000))
@@ -354,8 +534,39 @@ def _signed_request(
         method=method_upper,
         headers=headers,
     )
-    raw = _read_http_payload(credentials, request, (signature,))
-    return _parse_envelope(raw, credentials, (signature,))
+    try:
+        raw = _read_http_payload(credentials, request, (signature,))
+        return _parse_envelope(raw, credentials, (signature,))
+    except AzverseRateLimitError as exc:
+        if exc.locked:
+            _LIMITER.halt_writes()
+        if is_write:
+            raise
+        delay = float(exc.retry_after) if exc.retry_after else 1.0
+        time.sleep(min(max(delay, 0.2), 30.0))
+        timestamp = str(int(time.time() * 1000))
+        request_part = f"#{path}"
+        if query_string:
+            request_part += f"#{query_string}"
+        presign = (
+            f"validate-appkey={credentials['api_key']}"
+            f"&validate-timestamp={timestamp}{request_part}"
+        )
+        signature = hmac.new(
+            str(credentials["secret"]).encode("utf-8"),
+            presign.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        headers["validate-timestamp"] = timestamp
+        headers["validate-signature"] = signature
+        retry_req = urllib.request.Request(
+            url,
+            data=None,
+            method="GET",
+            headers=headers,
+        )
+        raw = _read_http_payload(credentials, retry_req, (signature,))
+        return _parse_envelope(raw, credentials, (signature,))
 
 
 def _signed_get(
@@ -927,6 +1138,8 @@ def _instrument_dict(row: Mapping[str, Any]) -> Dict[str, Any]:
         "size_increment": _precision_step(row, "quantityPrecision"),
         "minimum_size": str(min_qty).strip() if min_qty not in (None, "") else None,
         "minimum_notional": str(min_notional).strip() if min_notional not in (None, "") else None,
+        "max_open_orders": str(row.get("maxOpenOrders")).strip() if row.get("maxOpenOrders") not in (None, "") else None,
+        "max_entrusts": str(row.get("maxEntrusts")).strip() if row.get("maxEntrusts") not in (None, "") else None,
     }
 
 
@@ -1075,45 +1288,61 @@ def _handle_new_order(account: str, request: Mapping[str, Any]):
     requested_symbol = str(request.get("symbol") or "").strip()
     side = str(request.get("side") or "").strip().lower()
     order_type = str(request.get("order_type") or request.get("type") or "limit").strip().lower()
-    if order_type not in {"limit", ""}:
-        return make_failure(operation, name, account, "UNSUPPORTED_ORDER_TYPE", "AZverse /trade new_order supports limit orders only.")
+    if order_type not in {"limit", "market", ""}:
+        return make_failure(operation, name, account, "UNSUPPORTED_ORDER_TYPE", "AZverse /trade new_order supports limit and market orders.")
+    if not order_type:
+        order_type = "limit"
     if side not in {"buy", "sell"}:
         return make_failure(operation, name, account, "INVALID_REQUEST", "Side must be buy or sell.")
     try:
         volume = _positive_decimal(request.get("volume") or request.get("size") or request.get("quantity"), "volume")
-        price = _positive_decimal(request.get("price"), "price")
+        price = None if order_type == "market" else _positive_decimal(request.get("price"), "price")
         row = _find_symbol_row(requested_symbol)
         native = str(row.get("symbol") or "").strip()
     except Exception as exc:  # noqa: BLE001
         return make_failure(operation, name, account, "INVALID_REQUEST", _redact(exc, credentials))
     display = _short_symbol(native)
-    body = {
+    exec_id = uuid.uuid4().hex
+    client_id = _client_order_id(
+        account=credentials["account"],
+        exec_id=exec_id,
+        index=0,
+        price=_format_decimal(price) if price is not None else "mkt",
+        qty=_format_decimal(volume),
+    )
+    body: Dict[str, Any] = {
         "symbol": native,
         "orderSide": "BUY" if side == "buy" else "SELL",
-        "orderType": "LIMIT",
+        "orderType": "MARKET" if order_type == "market" else "LIMIT",
         "origQty": _format_decimal(volume),
         "positionSide": "LONG" if side == "buy" else "SHORT",
-        "price": _format_decimal(price),
-        "timeInForce": "GTC",
+        "clientOrderId": client_id,
     }
+    if order_type == "limit":
+        body["price"] = _format_decimal(price)
+        body["timeInForce"] = "GTC"
+    reduce_only = _truthy(request.get("reduce_only") or request.get("reduceOnly"))
+    if reduce_only:
+        body["reduceOnly"] = True
     result = CanonicalOrderResult(
         symbol=display,
         side=side,
-        order_type="limit",
+        order_type=order_type,
         requested_volume=_format_decimal(volume),
-        requested_price=_format_decimal(price),
+        requested_price=_format_decimal(price) if price is not None else "",
         submitted_volume=_format_decimal(volume),
-        submitted_price=_format_decimal(price),
+        submitted_price=_format_decimal(price) if price is not None else "",
         verified=False,
         status="dry_run",
     )
     if _is_dry_run(request):
-        return make_success(operation, name, credentials["account"], order=result, data={"dry_run": True, "native_symbol": native})
+        return make_success(operation, name, credentials["account"], order=result, data={"dry_run": True, "native_symbol": native, "client_order_id": client_id})
     try:
+        _write_journal({"exec_id": exec_id, "kind": "new_order", "account": credentials["account"], "client_ids": [client_id], "body": body})
         payload = _signed_request(credentials, "POST", ORDER_CREATE_PATH, body=body)
         exchange_order_id = _order_id_from_payload(payload)
         if not exchange_order_id:
-            return make_failure(operation, name, account, "ORDER_UNVERIFIED", "AZverse create response omitted orderId.")
+            return make_failure(operation, name, account, "ORDER_UNVERIFIED", "AZverse create response omitted orderId. Do not retry until Positions & Orders is reconciled.")
         submitted_volume = volume
         submitted_price = price
         if isinstance(payload, Mapping):
@@ -1124,16 +1353,20 @@ def _handle_new_order(account: str, request: Mapping[str, Any]):
         live = CanonicalOrderResult(
             symbol=display,
             side=side,
-            order_type="limit",
+            order_type=order_type,
             requested_volume=_format_decimal(volume),
-            requested_price=_format_decimal(price),
+            requested_price=_format_decimal(price) if price is not None else "",
             submitted_volume=_format_decimal(submitted_volume),
-            submitted_price=_format_decimal(submitted_price),
+            submitted_price=_format_decimal(submitted_price) if submitted_price is not None else "",
             verified=True,
             status="success",
             exchange_order_id=exchange_order_id,
         )
-        return make_success(operation, name, credentials["account"], order=live)
+        return make_success(operation, name, credentials["account"], order=live, data={"client_order_id": client_id})
+    except AzverseWriteHalt as exc:
+        return make_failure(operation, name, account, "AZVERSE_WRITE_HALTED", _redact(exc, credentials))
+    except AzverseRateLimitError as exc:
+        return make_failure(operation, name, account, "AZVERSE_RATE_LIMITED", _redact(exc, credentials))
     except Exception as exc:  # noqa: BLE001
         return make_failure(operation, name, account, "AZVERSE_ORDER_ERROR", _redact(exc, credentials))
 
@@ -1351,6 +1584,123 @@ def _build_ladder_children(
     return children
 
 
+def _open_count_for_market(credentials: Mapping[str, str], native: str) -> int:
+    rows = _fetch_open_orders(credentials)
+    count = 0
+    want = native.lower()
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        symbol = str(_order_value(row, "symbol", "contract") or "").strip().lower()
+        if symbol == want or _short_symbol(symbol) == _short_symbol(native).lower():
+            count += 1
+    return count
+
+
+def _classify_order_state(state: Any) -> str:
+    token = str(state or "").strip().upper()
+    if token in {"NEW", "PLACED", "UNFINISHED"}:
+        return "accepted"
+    if token == "PARTIALLY_FILLED":
+        return "partially_filled"
+    if token == "FILLED":
+        return "filled"
+    if token in {"CANCELED", "CANCELLED", "PARTIALLY_CANCELED", "EXPIRED"}:
+        return "cancelled"
+    if token == "REJECTED":
+        return "rejected"
+    return "unknown"
+
+
+def _lookup_order_by_client_id(credentials: Mapping[str, str], client_id: str, native: str) -> Optional[Mapping[str, Any]]:
+    payload = _signed_get(credentials, ORDERS_PATH, {"clientOrderId": client_id, "symbol": native, "size": 20})
+    if isinstance(payload, Mapping):
+        items = payload.get("items") or payload.get("content") or payload.get("records")
+        if isinstance(items, list):
+            for row in items:
+                if isinstance(row, Mapping) and str(row.get("clientOrderId") or "") == client_id:
+                    return row
+        if str(payload.get("clientOrderId") or "") == client_id:
+            return payload
+    if isinstance(payload, list):
+        for row in payload:
+            if isinstance(row, Mapping) and str(row.get("clientOrderId") or "") == client_id:
+                return row
+    return None
+
+
+def _preflight_ladder(
+    credentials: Mapping[str, str],
+    *,
+    native: str,
+    instrument: Mapping[str, Any],
+    children: List[Dict[str, str]],
+) -> Optional[str]:
+    """Return an error code or None if the ladder may be submitted."""
+    max_open = instrument.get("max_open_orders")
+    if max_open in (None, ""):
+        row_max = None
+    else:
+        try:
+            row_max = int(str(max_open))
+        except (TypeError, ValueError):
+            row_max = None
+    if row_max is None:
+        # fall back to catalog field if present on the live row
+        pass
+    live_max = None
+    try:
+        catalog = _find_symbol_row(native)
+        raw = catalog.get("maxOpenOrders")
+        if raw not in (None, ""):
+            live_max = int(str(raw))
+    except Exception:
+        live_max = row_max
+    cap = live_max if live_max is not None else row_max
+    open_count = _open_count_for_market(credentials, native)
+    if cap is not None and open_count + len(children) > cap:
+        return "MAX_OPEN_ORDERS"
+    return None
+
+
+def _parse_batch_child_results(raw: Any, submitted: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
+    """Per-child results if the payload is explicit. None means ambiguous."""
+    if raw is True:
+        return None
+    rows = None
+    if isinstance(raw, list):
+        rows = raw
+    elif isinstance(raw, Mapping):
+        for key in ("createOrdersResponse", "list", "items", "result", "orders"):
+            value = raw.get(key)
+            if isinstance(value, list):
+                rows = value
+                break
+        if rows is None and raw.get("orderId"):
+            rows = [raw]
+    if not isinstance(rows, list) or not rows:
+        return None
+    by_client = {str(child.get("clientOrderId")): child for child in submitted}
+    parsed: List[Dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        cid = str(row.get("clientOrderId") or "")
+        oid = _order_id_from_payload(row)
+        state = row.get("createState")
+        status = "accepted" if oid or str(state) in {"1", "true", "True", "SUCCESS"} else "rejected"
+        parsed.append({"client_order_id": cid, "order_id": oid, "status": status, "raw": row})
+        by_client.pop(cid, None)
+    if by_client:
+        return None
+    return parsed
+
+
+def _submit_create_batch(credentials: Mapping[str, str], chunk: List[Dict[str, Any]]) -> Any:
+    payload = {"list": json.dumps(chunk, separators=(",", ":"), ensure_ascii=False)}
+    return _signed_request(credentials, "POST", ORDER_CREATE_BATCH_PATH, body=payload)
+
+
 def _handle_ladder(account: str, request: Mapping[str, Any]):
     operation = "ladder"
     credentials = _lookup_credentials(account)
@@ -1404,9 +1754,6 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
         return make_failure(operation, name, account, "INVALID_REQUEST", _redact(exc, credentials))
     submitted_volume = sum((Decimal(child["origQty"]) for child in children), Decimal("0"))
     display = _short_symbol(native)
-    batches: List[Dict[str, Any]] = []
-    child_ids: List[str] = []
-    accepted = 0
     if _is_dry_run(request):
         result = CanonicalLadderResult(
             symbol=display,
@@ -1425,56 +1772,172 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
             batches=None,
         )
         return make_success(operation, name, credentials["account"], ladder=result, data={"dry_run": True, "children": children, "native_symbol": native})
-    unknown = False
-    unknown_message = ""
-    for index, child in enumerate(children):
-        try:
-            payload = _signed_request(credentials, "POST", ORDER_CREATE_PATH, body=child)
-            order_id = _order_id_from_payload(payload)
-            if not order_id:
-                unknown = True
-                unknown_message = "AZverse create response omitted orderId."
-                batches.append({"index": index, "ok": False, "status": "UNKNOWN", "path": ORDER_CREATE_PATH})
-                break
-            accepted += 1
-            child_ids.append(order_id)
-            batches.append({"index": index, "ok": True, "status": "ACCEPTED", "order_id": order_id, "path": ORDER_CREATE_PATH})
-        except Exception as exc:  # noqa: BLE001
-            message = _redact(exc, credentials)
-            if accepted > 0:
-                unknown = True
-                unknown_message = message
-                batches.append({"index": index, "ok": False, "status": "UNKNOWN", "path": ORDER_CREATE_PATH})
-                break
-            return make_failure(operation, name, account, "AZVERSE_ORDER_ERROR", message)
-    result = CanonicalLadderResult(
-        symbol=display,
-        side=side,
-        distribution=distribution,
-        requested_order_count=order_count,
-        submitted_order_count=accepted,
-        requested_volume=_format_decimal(total_volume),
-        submitted_volume=_format_decimal(sum((Decimal(children[i]["origQty"]) for i in range(accepted)), Decimal("0"))) if accepted else "0",
-        batch_count=len(batches),
-        verified=accepted == order_count and not unknown,
-        partial=accepted not in {0, order_count},
-        status="unknown" if unknown else ("success" if accepted == order_count else "failed"),
-        accepted_child_count=accepted,
-        child_order_ids=child_ids or None,
-        batches=batches or None,
-    )
-    if unknown:
-        return make_failure(
-            operation,
-            name,
-            credentials["account"],
-            "ORDER_STATUS_UNKNOWN",
-            "One or more ladder orders may already have been submitted. Do not retry this ladder until open orders are reconciled.",
-            ladder=result,
+    fingerprint = _ladder_fingerprint({**dict(request), "account": credentials["account"]})
+    if not _claim_ladder(fingerprint):
+        return make_failure(operation, name, credentials["account"], "DUPLICATE_LADDER", "A matching AZverse ladder is already in flight. Do not retry.")
+    try:
+        preflight = _preflight_ladder(credentials, native=native, instrument=instrument, children=children)
+        if preflight == "MAX_OPEN_ORDERS":
+            return make_failure(
+                operation,
+                name,
+                credentials["account"],
+                "MAX_OPEN_ORDERS",
+                "Ladder exceeds AZverse maxOpenOrders for this market. No children were submitted.",
+            )
+        exec_id = uuid.uuid4().hex
+        prepared: List[Dict[str, Any]] = []
+        for index, child in enumerate(children):
+            cid = _client_order_id(
+                account=credentials["account"],
+                exec_id=exec_id,
+                index=index,
+                price=str(child["price"]),
+                qty=str(child["origQty"]),
+            )
+            item = dict(child)
+            item["clientOrderId"] = cid
+            prepared.append(item)
+        _write_journal(
+            {
+                "exec_id": exec_id,
+                "kind": "ladder",
+                "account": credentials["account"],
+                "symbol": native,
+                "fingerprint": fingerprint,
+                "client_ids": [item["clientOrderId"] for item in prepared],
+                "children": prepared,
+            }
         )
-    if accepted == order_count:
-        return make_success(operation, name, credentials["account"], ladder=result, data={"children": children, "requested": order_count, "succeeded": accepted, "failed": 0})
-    return make_failure(operation, name, credentials["account"], "AZVERSE_ORDER_ERROR", "AZverse ladder submission failed.", ladder=result)
+        child_reports: List[Dict[str, Any]] = []
+        size = _create_batch_size()
+        index = 0
+        while index < len(prepared):
+            chunk = prepared[index : index + size]
+            try:
+                raw = _submit_create_batch(credentials, chunk)
+            except AzverseWriteHalt as exc:
+                for item in chunk:
+                    child_reports.append({"client_order_id": item["clientOrderId"], "status": "unknown", "error": str(exc)})
+                for item in prepared[index + size :]:
+                    child_reports.append({"client_order_id": item["clientOrderId"], "status": "rejected", "error": "write_halted"})
+                break
+            except AzverseRateLimitError as exc:
+                if exc.locked:
+                    _LIMITER.halt_writes()
+                if _is_batch_size_error(exc) and len(chunk) > 1:
+                    size = max(1, len(chunk) // 2)
+                    continue
+                for item in chunk:
+                    child_reports.append({"client_order_id": item["clientOrderId"], "status": "unknown", "error": "rate_limited"})
+                break
+            except Exception as exc:  # noqa: BLE001
+                message = _redact(exc, credentials)
+                if _is_batch_size_error(exc) and len(chunk) > 1:
+                    size = max(1, len(chunk) // 2)
+                    continue
+                low = message.lower()
+                unimplemented = any(token in low for token in ("404", "not found", "not allowed", "not support"))
+                if unimplemented and index == 0 and not child_reports:
+                    # Sequential paced fallback only when batch is clearly unavailable.
+                    sequential_ok = True
+                    for item in prepared:
+                        try:
+                            payload = _signed_request(credentials, "POST", ORDER_CREATE_PATH, body=item)
+                            oid = _order_id_from_payload(payload)
+                            if not oid:
+                                child_reports.append({"client_order_id": item["clientOrderId"], "status": "unknown"})
+                                sequential_ok = False
+                                break
+                            child_reports.append({"client_order_id": item["clientOrderId"], "status": "accepted", "order_id": oid})
+                            time.sleep(0.25)
+                        except Exception as seq_exc:  # noqa: BLE001
+                            child_reports.append({"client_order_id": item["clientOrderId"], "status": "unknown", "error": _redact(seq_exc, credentials)})
+                            sequential_ok = False
+                            break
+                    if not sequential_ok:
+                        break
+                    break
+                for item in chunk:
+                    child_reports.append({"client_order_id": item["clientOrderId"], "status": "unknown", "error": message})
+                break
+            parsed = _parse_batch_child_results(raw, chunk)
+            if parsed is None:
+                for item in chunk:
+                    row = _lookup_order_by_client_id(credentials, item["clientOrderId"], native)
+                    if row is None:
+                        child_reports.append({"client_order_id": item["clientOrderId"], "status": "unknown"})
+                    else:
+                        child_reports.append(
+                            {
+                                "client_order_id": item["clientOrderId"],
+                                "status": _classify_order_state(row.get("state")),
+                                "order_id": _order_id_from_payload(row),
+                            }
+                        )
+            else:
+                child_reports.extend(parsed)
+            index += len(chunk)
+        accepted_ids = [
+            str(r.get("order_id"))
+            for r in child_reports
+            if r.get("status") in {"accepted", "filled", "partially_filled"} and r.get("order_id")
+        ]
+        accepted = sum(1 for r in child_reports if r.get("status") in {"accepted", "filled", "partially_filled"})
+        rejected = sum(1 for r in child_reports if r.get("status") == "rejected")
+        unknown_n = sum(1 for r in child_reports if r.get("status") == "unknown")
+        filled_n = sum(1 for r in child_reports if r.get("status") == "filled")
+        partial_n = accepted not in {0, order_count} or unknown_n > 0
+        verified = accepted == order_count and unknown_n == 0 and rejected == 0
+        status = "success" if verified else ("unknown" if unknown_n else ("partial" if accepted else "failed"))
+        result = CanonicalLadderResult(
+            symbol=display,
+            side=side,
+            distribution=distribution,
+            requested_order_count=order_count,
+            submitted_order_count=accepted,
+            requested_volume=_format_decimal(total_volume),
+            submitted_volume=_format_decimal(
+                sum((Decimal(prepared[i]["origQty"]) for i, r in enumerate(child_reports) if r.get("status") in {"accepted", "filled", "partially_filled"}), Decimal("0"))
+            ) if accepted else "0",
+            batch_count=max(1, (len(prepared) + _create_batch_size() - 1) // max(1, _create_batch_size())),
+            verified=verified,
+            partial=partial_n,
+            status=status,
+            accepted_child_count=accepted,
+            child_order_ids=accepted_ids or None,
+            batches=child_reports or None,
+        )
+        data = {
+            "children": prepared,
+            "requested": order_count,
+            "accepted": accepted,
+            "rejected": rejected,
+            "unknown": unknown_n,
+            "filled": filled_n,
+            "native_symbol": native,
+            "exec_id": exec_id,
+            "max_entrusts_note": "maxEntrusts applies to TP/SL/plan orders, not LIMIT ladder children.",
+        }
+        if verified:
+            return make_success(operation, name, credentials["account"], ladder=result, data=data)
+        if unknown_n:
+            return make_failure(
+                operation,
+                name,
+                credentials["account"],
+                "ORDER_STATUS_UNKNOWN",
+                "One or more ladder orders have unknown venue status. Do not retry this ladder until open orders are reconciled. Accepted children were not cancelled.",
+                ladder=result,
+                data=data,
+            )
+        return make_failure(operation, name, credentials["account"], "AZVERSE_ORDER_ERROR", "AZverse ladder submission failed.", ladder=result, data=data)
+    except AzverseWriteHalt as exc:
+        return make_failure(operation, name, account, "AZVERSE_WRITE_HALTED", _redact(exc, credentials))
+    except Exception as exc:  # noqa: BLE001
+        return make_failure(operation, name, account, "AZVERSE_ORDER_ERROR", _redact(exc, credentials))
+    finally:
+        _release_ladder(fingerprint)
 
 
 def _request_position_side(value: Any) -> str:
