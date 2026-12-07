@@ -25,6 +25,7 @@ import os
 import re
 import secrets
 import time
+from datetime import datetime, timezone
 import urllib.error
 import urllib.request
 from base64 import b64decode, b64encode
@@ -102,6 +103,43 @@ _KNOWN_MARKET_SYMBOLS: Dict[str, str] = {
     "0x435987c9e1b8f61a4cdfa220751b3324ebf5a7bfd1250b25c79412a71a20392f": "ZEC",
 }
 _SYMBOL_TO_MARKET_ID: Dict[str, str] = {symbol: market_id for market_id, symbol in _KNOWN_MARKET_SYMBOLS.items()}
+
+_AFTERMATH_WRITE_LOG_PATH = Path(os.environ.get("AFTERMATH_WRITE_LOG_PATH") or "/root/.hermes/cache/aftermath/aftermath-write-diagnostics.jsonl")
+
+
+def _sanitize_write_log_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        redacted: Dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = str(key)
+            if key_text in {
+                "private_key", "privateKey", "signature", "signatures", "transactionBytes",
+                "signingDigest", "txKind", "tx_kind", "sponsorSignature", "bytes",
+            }:
+                if item in (None, ""):
+                    redacted[key_text] = item
+                else:
+                    redacted[key_text] = f"[REDACTED:{len(str(item))}chars]"
+            else:
+                redacted[key_text] = _sanitize_write_log_value(item)
+        return redacted
+    if isinstance(value, list):
+        return [_sanitize_write_log_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_write_log_value(item) for item in value]
+    return value
+
+
+def _append_aftermath_write_log(entry: Mapping[str, Any]) -> None:
+    try:
+        _AFTERMATH_WRITE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        record = dict(entry)
+        record["utc_timestamp"] = datetime.now(timezone.utc).isoformat()
+        with _AFTERMATH_WRITE_LOG_PATH.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(_sanitize_write_log_value(record), separators=(",", ":"), ensure_ascii=False))
+            handle.write("\n")
+    except Exception:  # noqa: BLE001
+        logger.debug("Aftermath write diagnostics log failed", exc_info=True)
 
 
 def _symbol_lookup_key(value: Any) -> str:
@@ -334,8 +372,10 @@ def _post_json(credentials: Dict[str, str], path: str, payload: Dict[str, Any]) 
             "User-Agent": "Hermes-TradeDesk/1.0",
         },
     )
+    status = None
     try:
         with urllib.request.urlopen(request, timeout=API_TIMEOUT_SECONDS) as response:
+            status = getattr(response, "status", None)
             raw = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         try:
@@ -346,9 +386,32 @@ def _post_json(credentials: Dict[str, str], path: str, payload: Dict[str, Any]) 
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Aftermath request failed on {path}: {exc.reason}") from exc
     try:
-        return json.loads(raw)
+        parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise RuntimeError("Aftermath response was not valid JSON") from exc
+    if any(marker in path for marker in ("/build/", "/submit/", "/transactions/")):
+        digest_value = None
+        correlation_value = ""
+        if isinstance(parsed, Mapping):
+            digest_value = parsed.get("signingDigest") or parsed.get("digest") or parsed.get("txDigest")
+            raw_hint = parsed.get("transactionBytes") or parsed.get("txKind") or parsed.get("tx_kind")
+            if raw_hint:
+                try:
+                    correlation_value = hashlib.sha256(str(raw_hint).encode("utf-8")).hexdigest()
+                except Exception:  # noqa: BLE001
+                    correlation_value = ""
+        _append_aftermath_write_log(
+            {
+                "operation": path.rstrip("/").split("/")[-1],
+                "endpoint": path,
+                "http_status": status,
+                "correlation_id": correlation_value,
+                "transaction_digest": str(digest_value) if digest_value is not None else "",
+                "request": _sanitize_write_log_value(payload),
+                "response": _sanitize_write_log_value(parsed),
+            }
+        )
+    return parsed
 
 
 def _account_positions(credentials: Dict[str, str]) -> Dict[str, Any]:
@@ -1186,6 +1249,30 @@ def _dryrun_success(operation: str, credentials: Dict[str, str], result: Any, *,
     payload = dict(data)
     payload["dry_run"] = True
     payload["native_response"] = result
+    correlation_id = ""
+    transaction_digest = ""
+    if isinstance(result, Mapping):
+        raw = result.get("transactionBytes") or result.get("tx_kind") or result.get("txKind") or ""
+        if raw:
+            try:
+                correlation_id = hashlib.sha256(str(raw).encode("utf-8")).hexdigest()
+            except Exception:  # noqa: BLE001
+                correlation_id = ""
+        digest_value = result.get("signingDigest") or result.get("digest") or result.get("txDigest")
+        if digest_value is not None:
+            transaction_digest = str(digest_value)
+    _append_aftermath_write_log(
+        {
+            "operation": operation,
+            "endpoint": str(payload.get("build_path") or ""),
+            "correlation_id": correlation_id,
+            "transaction_digest": transaction_digest,
+            "execution_status": "dry_run",
+            "verification_result": "not_submitted",
+            "request": _sanitize_write_log_value({k: v for k, v in payload.items() if k not in {"native_response"}}),
+            "response": _sanitize_write_log_value(result if isinstance(result, Mapping) else {"value": result}),
+        }
+    )
     return make_success(operation=operation, exchange=name, account=credentials["account"], data=payload, **kwargs)
 
 
@@ -2671,6 +2758,7 @@ def _submit_native_sl_tp(
         gas_budget=gas_budget,
     )
     digest = _sui_intent_digest(transaction_data)
+    correlation_id = hashlib.sha256(tx_kind_b64.encode("utf-8")).hexdigest()
     try:
         signer = SuiSigner(credentials["private_key"])
     except SuiSigningError as exc:
@@ -2679,6 +2767,23 @@ def _submit_native_sl_tp(
     if not allow_submit:
         # Assemble + sign only. NEVER reach the chain: the Sui GraphQL schema
         # exposes only `executeTransaction`, which really executes.
+        _append_aftermath_write_log(
+            {
+                "operation": "native_sl_tp",
+                "endpoint": "/api/perpetuals/account/transactions/place-sl-tp-orders",
+                "correlation_id": correlation_id,
+                "transaction_digest": b64encode(digest).decode(),
+                "execution_status": "not_submitted",
+                "effects_digest": "",
+                "verification_result": "not_submitted",
+                "request": {"allow_submit": False, "tx_kind": "[REDACTED]"},
+                "response": {
+                    "transaction_bytes_len": len(transaction_data),
+                    "gas_budget": gas_budget,
+                    "epoch": epoch_info["epoch"],
+                },
+            }
+        )
         return {
             "epoch": epoch_info["epoch"],
             "gas_mode": "address_balance",
@@ -2694,6 +2799,23 @@ def _submit_native_sl_tp(
     status = str(effects.get("status") or "")
     error = effects.get("executionError") or {}
     message = str(error.get("message") or "") if isinstance(error, Mapping) else ""
+    _append_aftermath_write_log(
+        {
+            "operation": "native_sl_tp",
+            "endpoint": "/sui/graphql/executeTransaction",
+            "correlation_id": correlation_id,
+            "transaction_digest": b64encode(digest).decode(),
+            "execution_status": status,
+            "effects_digest": str(effects.get("digest") or ""),
+            "verification_result": "submitted",
+            "request": {"allow_submit": True, "transaction_bytes_len": len(transaction_data)},
+            "response": {
+                "status": status,
+                "effects_digest": str(effects.get("digest") or ""),
+                "execution_error": message,
+            },
+        }
+    )
     if status and status.upper() != "SUCCESS":
         raise RuntimeError(
             "native SL/TP transaction did not succeed "
@@ -3238,6 +3360,7 @@ def _set_tp_sl(credentials: Dict[str, str], request: Mapping[str, Any], operatio
         if isinstance(row, Mapping)
     }
     build = _build_native_sl_tp(credentials, build_payload)
+    correlation_id = hashlib.sha256(build["tx_kind"].encode("utf-8")).hexdigest()
     submit = _submit_native_sl_tp(credentials, build["tx_kind"])
     transaction_digest = str(submit.get("effects_digest") or "")
     execution_status = str(submit.get("execution_status") or "").strip().lower()
@@ -3327,6 +3450,8 @@ def _set_tp_sl(credentials: Dict[str, str], request: Mapping[str, Any], operatio
         "execution_status": execution_status,
         "transaction_digest": transaction_digest,
         "verify_attempts": verify_attempts,
+        "correlation_id": correlation_id,
+        "verification_result": "pending" if not matching else "passed",
         "remaining_object_ids": matching if matching else [
             str(row.get("objectId") or "")
             for row in (after_snapshot if isinstance(after_snapshot, Sequence) else [])
@@ -3334,6 +3459,19 @@ def _set_tp_sl(credentials: Dict[str, str], request: Mapping[str, Any], operatio
             and str(row.get("objectId") or "") not in previous_ids
         ],
     }
+    _append_aftermath_write_log(
+        {
+            "operation": operation,
+            "endpoint": "/api/perpetuals/account/transactions/place-sl-tp-orders",
+            "correlation_id": correlation_id,
+            "transaction_digest": transaction_digest,
+            "execution_status": execution_status,
+            "effects_digest": transaction_digest,
+            "verification_result": verification_data["verification_result"],
+            "request": {"build_path": verification_data["build_path"], "verify_attempts": verify_attempts},
+            "response": _sanitize_write_log_value(verification_data),
+        }
+    )
     if not matching:
         return make_failure(
             operation=operation,

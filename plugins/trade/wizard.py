@@ -3928,13 +3928,27 @@ class TradeWizard:
 
         symbol = str(action_dict.get("symbol") or state.position.get("symbol") or "").strip()
         lines: List[str] = []
-        if response.success and action_dict:
-            if operation == "set_tp":
-                lines.append("✅ Take Profit Updated" if not action_dict.get("removed") else "✅ Take Profit Removed")
-            elif operation == "set_sl":
-                lines.append("✅ Stop Loss Updated" if not action_dict.get("removed") else "✅ Stop Loss Removed")
+        error = response.error
+        error_code = str((error.get("code") if isinstance(error, dict) else getattr(error, "code", "")) or "")
+        verification_pending = bool(action_dict) and (
+            response.success or error_code.endswith("_VERIFICATION_PENDING")
+        )
+        if verification_pending:
+            verified = bool(action_dict.get("verified"))
+            if verified:
+                if operation == "set_tp":
+                    lines.append("✅ Take Profit Updated" if not action_dict.get("removed") else "✅ Take Profit Removed")
+                elif operation == "set_sl":
+                    lines.append("✅ Stop Loss Updated" if not action_dict.get("removed") else "✅ Stop Loss Removed")
+                else:
+                    lines.append("✅ Position Closed")
             else:
-                lines.append("✅ Position Closed")
+                if operation == "set_tp":
+                    lines.append("⚠️ Take Profit Updated — Verification Pending" if not action_dict.get("removed") else "⚠️ Take Profit Removed — Verification Pending")
+                elif operation == "set_sl":
+                    lines.append("⚠️ Stop Loss Updated — Verification Pending" if not action_dict.get("removed") else "⚠️ Stop Loss Removed — Verification Pending")
+                else:
+                    lines.append("⚠️ Position Closed — Verification Pending")
             lines.extend([
                 "",
                 f"Exchange: {state.exchange}",
@@ -3950,7 +3964,9 @@ class TradeWizard:
                 lines.append(f"Size: {_display_or_dash(action_dict.get('current_size'))}")
             if action_dict.get("message"):
                 lines.append(str(action_dict.get("message")))
-            lines.append(f"Verified: {'Passed' if action_dict.get('verified') else 'Failed'}")
+            lines.append(f"Verified: {'Passed' if verified else 'Pending'}")
+            if not verified:
+                lines.append(f"Status: {str(action_dict.get('status') or 'pending').title()}")
             data = response.data if isinstance(getattr(response, "data", None), dict) else {}
             if isinstance(data, dict):
                 targeted = data.get("targeted")
@@ -3978,7 +3994,6 @@ class TradeWizard:
             elif operation == "close_position":
                 title = "Close Position Failed"
             lines.extend([title, ""])
-            error = response.error
             lines.extend(_render_error_lines(error, "Position action failed."))
 
         return Screen(

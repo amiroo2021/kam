@@ -559,8 +559,36 @@ class TestPositionsManagementWizard(unittest.TestCase):
             "exchange": "hyperliquid",
             "account": "TRADE",
             "symbol": "HYPE",
+            "side": "sell",
             "price": "65",
         })
+
+    def test_positions_management_tp_unverified_result_is_not_green_success(self):
+        read = self._positions_response([
+            CanonicalPosition(symbol="HYPE", side="short", size="319.84", entry_price="71.075", pnl="+3573.91", tp=None, sl=None),
+        ])
+        write = _position_action_response(
+            "set_tp",
+            "HYPE",
+            price="65",
+            verified=False,
+            status="pending",
+            current_side="short",
+            current_size="319.84",
+            message="Transaction submitted — verification pending.",
+        )
+        desk = SequenceDesk([read, write])
+        wizard, key = self._open_positions_management(desk)
+        wizard.handle_callback(key, "action:positions_management")
+        wizard.handle_callback(key, "position:HYPE:short")
+
+        wizard.handle_callback(key, "set_tp")
+        wizard.handle_text(key, "65")
+        result = wizard.handle_callback(key, "confirm")
+        self.assertNotIn("✅ Take Profit Updated", result.text)
+        self.assertIn("⚠️ Take Profit Updated — Verification Pending", result.text)
+        self.assertIn("Verified: Pending", result.text)
+        self.assertIn("Status: Pending", result.text)
 
     def test_positions_management_tp_zero_removal_writes_and_verifies(self):
         read = self._positions_response([
