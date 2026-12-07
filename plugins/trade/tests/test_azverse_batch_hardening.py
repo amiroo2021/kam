@@ -51,6 +51,15 @@ class AzverseHardeningTests(unittest.TestCase):
         azverse._LIMITER._asset.clear()
         azverse._LIMITER._ip.clear()
         azverse._LIMITER._user.clear()
+        self._recon_attempts = mock.patch.object(azverse, "_AZVERSE_RECONCILE_ATTEMPTS", 2)
+        self._recon_delay = mock.patch.object(azverse, "_AZVERSE_RECONCILE_DELAY_S", 0)
+        self._seq_pause = mock.patch.object(azverse, "_AZVERSE_SEQUENTIAL_PAUSE_S", 0)
+        self._recon_attempts.start()
+        self._recon_delay.start()
+        self._seq_pause.start()
+        self.addCleanup(self._recon_attempts.stop)
+        self.addCleanup(self._recon_delay.stop)
+        self.addCleanup(self._seq_pause.stop)
 
     def _live(self):
         return mock.patch.dict(os.environ, {"AZVERSE_WRITE_ENABLED": "1", "AZVERSE_DRY_RUN": "0"}, clear=False)
@@ -175,18 +184,24 @@ class AzverseHardeningTests(unittest.TestCase):
     def test_ambiguous_true_result_reconciles_and_does_not_sequential(self) -> None:
         calls = []
 
+        opens = [
+            {"symbol": "btc_usdt", "orderId": "x1", "state": "PLACED", "orderSide": "BUY", "price": "100", "origQty": "0.01", "clientOrderId": None},
+            {"symbol": "btc_usdt", "orderId": "x2", "state": "PLACED", "orderSide": "BUY", "price": "90", "origQty": "0.01", "clientOrderId": None},
+        ]
+
         def fake(_creds, method, path, query=None, body=None):
             calls.append(path)
             if path == azverse.ORDER_CREATE_BATCH_PATH:
                 return True
+            if path == azverse.ORDER_HISTORY_PATH:
+                return {"hasNext": False, "items": []}
             if path == azverse.ORDERS_PATH:
-                cid = (query or {}).get("clientOrderId")
-                return {"items": [{"clientOrderId": cid, "orderId": "x", "state": "NEW"}], "total": 1}
+                return {"page": 1, "ps": 20, "total": 2, "items": None}
             raise AssertionError(path)
 
         with self._live(), mock.patch.object(azverse, "_lookup_credentials", return_value=self._creds()), mock.patch.object(
             azverse, "_symbol_rows", return_value=[_btc_row()]
-        ), mock.patch.object(azverse, "_fetch_open_orders", return_value=[]), mock.patch.object(
+        ), mock.patch.object(azverse, "_fetch_open_orders", return_value=opens), mock.patch.object(
             azverse, "_signed_request", side_effect=fake
         ):
             response = azverse.execute(
@@ -349,6 +364,96 @@ class AzverseHardeningTests(unittest.TestCase):
                         children=[{"origQty": "0.001"}] * n,
                     )
                 self.assertIsNone(code, n)
+
+    def test_extract_none_items_is_empty(self) -> None:
+        rows = azverse._extract_order_rows({"page": 1, "ps": 20, "total": 0, "items": None})
+        self.assertEqual(rows, [])
+
+    def test_match_ignores_null_client_id_and_uses_price_qty(self) -> None:
+        chunk = [{"clientOrderId": "azabc", "symbol": "btc_usdt", "orderSide": "BUY", "price": "46300", "origQty": "0.0002"}]
+        rows = [{"symbol": "btc_usdt", "orderId": "555", "state": "PLACED", "orderSide": "BUY", "price": "46300.0", "origQty": "0.0002", "clientOrderId": None}]
+        reports = azverse._match_chunk_to_rows(chunk, rows, "btc_usdt")
+        self.assertEqual(reports[0]["status"], "accepted")
+        self.assertEqual(reports[0]["order_id"], "555")
+
+    def test_batch_true_empty_book_falls_back_to_sequential_create(self) -> None:
+        calls = []
+
+        def fake(_creds, method, path, query=None, body=None):
+            calls.append(path)
+            if path == azverse.ORDER_CREATE_BATCH_PATH:
+                return True
+            if path == azverse.ORDER_CREATE_PATH:
+                return {"orderId": f"seq-{len(calls)}"}
+            if path == azverse.ORDER_HISTORY_PATH:
+                return {"hasNext": False, "items": []}
+            return {"page": 1, "ps": 20, "total": 0, "items": None}
+
+        with self._live(), mock.patch.object(azverse, "_lookup_credentials", return_value=self._creds()), mock.patch.object(
+            azverse, "_symbol_rows", return_value=[_btc_row()]
+        ), mock.patch.object(azverse, "_fetch_open_orders", return_value=[]), mock.patch.object(
+            azverse, "_signed_request", side_effect=fake
+        ):
+            response = azverse.execute(
+                {
+                    "operation": "ladder",
+                    "account": "amiroo",
+                    "symbol": "btc_usdt",
+                    "side": "buy",
+                    "distribution": "uniform",
+                    "order_count": "2",
+                    "total_volume": "0.02",
+                    "start_price": "100",
+                    "end_price": "90",
+                }
+            )
+        self.assertTrue(response.success, getattr(response, "error", None))
+        self.assertEqual(calls.count(azverse.ORDER_CREATE_BATCH_PATH), 1)
+        self.assertEqual(calls.count(azverse.ORDER_CREATE_PATH), 2)
+        self.assertEqual(response.ladder.accepted_child_count, 2)
+
+    def test_delayed_visibility_does_not_sequential(self) -> None:
+        calls = []
+
+        def fetch(_creds):
+            if calls.count(azverse.ORDER_CREATE_BATCH_PATH) == 0:
+                return []
+            return [
+                {"symbol": "btc_usdt", "orderId": "d1", "state": "PLACED", "orderSide": "BUY", "price": "100", "origQty": "0.01", "clientOrderId": None},
+                {"symbol": "btc_usdt", "orderId": "d2", "state": "PLACED", "orderSide": "BUY", "price": "90", "origQty": "0.01", "clientOrderId": None},
+            ]
+
+        def fake(_creds, method, path, query=None, body=None):
+            calls.append(path)
+            if path == azverse.ORDER_CREATE_BATCH_PATH:
+                return True
+            if path == azverse.ORDER_HISTORY_PATH:
+                return {"hasNext": False, "items": []}
+            if path == azverse.ORDER_CREATE_PATH:
+                raise AssertionError("sequential not allowed")
+            return {"items": None}
+
+        with self._live(), mock.patch.object(azverse, "_lookup_credentials", return_value=self._creds()), mock.patch.object(
+            azverse, "_symbol_rows", return_value=[_btc_row()]
+        ), mock.patch.object(azverse, "_fetch_open_orders", side_effect=fetch), mock.patch.object(
+            azverse, "_signed_request", side_effect=fake
+        ):
+            response = azverse.execute(
+                {
+                    "operation": "ladder",
+                    "account": "amiroo",
+                    "symbol": "btc_usdt",
+                    "side": "buy",
+                    "distribution": "uniform",
+                    "order_count": "2",
+                    "total_volume": "0.02",
+                    "start_price": "100",
+                    "end_price": "90",
+                }
+            )
+        self.assertTrue(response.success)
+        self.assertNotIn(azverse.ORDER_CREATE_PATH, calls)
+        self.assertEqual(response.ladder.child_order_ids, ["d1", "d2"])
 
 
 class AzverseWizardMarketTests(unittest.TestCase):

@@ -29,7 +29,7 @@ import uuid
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..canonical import (
     CanonicalCancelGroupResult,
@@ -58,6 +58,7 @@ ORDER_CREATE_PATH = "/az/future/trade/v1/order/create"
 ORDER_CREATE_BATCH_PATH = "/az/future/trade/v2/order/create-batch"
 ORDER_CANCEL_PATH = "/az/future/trade/v1/order/cancel"
 ORDER_DETAIL_PATH = "/az/future/trade/v1/order/detail"
+ORDER_HISTORY_PATH = "/az/future/trade/v1/order/list-history"
 PROFIT_CREATE_PATH = "/az/future/trade/v1/entrust/create-profit"
 PROFIT_UPDATE_PATH = "/az/future/trade/v1/entrust/update-profit-stop"
 PROFIT_CANCEL_PATH = "/az/future/trade/v1/entrust/cancel-profit-stop"
@@ -90,6 +91,9 @@ _AZVERSE_IP_RPM = 600.0
 _AZVERSE_LOCK_SECONDS = 600.0
 _AZVERSE_CREATE_BATCH_SIZE_DEFAULT = 20
 _AZVERSE_CREATE_BATCH_SIZE_CEILING = 100
+_AZVERSE_RECONCILE_ATTEMPTS = 5
+_AZVERSE_RECONCILE_DELAY_S = 0.4
+_AZVERSE_SEQUENTIAL_PAUSE_S = 0.25
 _AZVERSE_CLIENT_ORDER_ID_LEN = 32
 _ASSET_PATHS = frozenset({BALANCE_PATH})
 _LADDER_IN_FLIGHT: Dict[str, float] = {}
@@ -1273,6 +1277,8 @@ def _positive_decimal(value: Any, field: str) -> Decimal:
 
 
 def _order_id_from_payload(payload: Any) -> Optional[str]:
+    if isinstance(payload, bool):
+        return None
     if isinstance(payload, Mapping):
         value = _order_value(payload, "orderId", "id", "entrustId")
         return str(value) if value not in (None, "") else None
@@ -1613,21 +1619,130 @@ def _classify_order_state(state: Any) -> str:
     return "unknown"
 
 
-def _lookup_order_by_client_id(credentials: Mapping[str, str], client_id: str, native: str) -> Optional[Mapping[str, Any]]:
-    payload = _signed_get(credentials, ORDERS_PATH, {"clientOrderId": client_id, "symbol": native, "size": 20})
-    if isinstance(payload, Mapping):
-        items = payload.get("items") or payload.get("content") or payload.get("records")
-        if isinstance(items, list):
-            for row in items:
-                if isinstance(row, Mapping) and str(row.get("clientOrderId") or "") == client_id:
-                    return row
-        if str(payload.get("clientOrderId") or "") == client_id:
-            return payload
+def _decimal_token(value: Any) -> str:
+    try:
+        return format(Decimal(str(value)).normalize(), "f")
+    except (InvalidOperation, TypeError, ValueError):
+        return str(value or "").strip()
+
+
+def _order_match_key(row: Mapping[str, Any]) -> Tuple[str, str, str, str]:
+    symbol = str(_order_value(row, "symbol", "contract") or "").strip().lower()
+    side = str(_order_value(row, "orderSide", "side") or "").strip().upper()
+    price = _decimal_token(_order_value(row, "price"))
+    qty = _decimal_token(_order_value(row, "origQty", "qty", "quantity", "size"))
+    return (symbol, side, price, qty)
+
+
+def _extract_order_rows(payload: Any) -> List[Mapping[str, Any]]:
+    if payload is None:
+        return []
     if isinstance(payload, list):
-        for row in payload:
-            if isinstance(row, Mapping) and str(row.get("clientOrderId") or "") == client_id:
-                return row
+        return [row for row in payload if isinstance(row, Mapping)]
+    if not isinstance(payload, Mapping):
+        return []
+    items = payload.get("items")
+    if items is None:
+        items = payload.get("content") or payload.get("records") or payload.get("list")
+    if isinstance(items, list):
+        return [row for row in items if isinstance(row, Mapping)]
+    if payload.get("orderId") or payload.get("clientOrderId"):
+        return [payload]
+    return []
+
+
+def _client_id_of(row: Mapping[str, Any]) -> str:
+    return str(row.get("clientOrderId") or row.get("clientOid") or row.get("client_order_id") or "").strip()
+
+
+def _lookup_order_by_client_id(credentials: Mapping[str, str], client_id: str, native: str) -> Optional[Mapping[str, Any]]:
+    payload = _signed_get(credentials, ORDERS_PATH, {"clientOrderId": client_id, "symbol": native, "state": "UNFINISHED", "size": 20})
+    for row in _extract_order_rows(payload):
+        if _client_id_of(row) == client_id:
+            return row
     return None
+
+
+def _fetch_symbol_history(credentials: Mapping[str, str], native: str) -> List[Mapping[str, Any]]:
+    try:
+        payload = _signed_get(credentials, ORDER_HISTORY_PATH, {"symbol": native, "limit": 50})
+    except Exception:
+        return []
+    return _extract_order_rows(payload)
+
+
+def _match_chunk_to_rows(chunk: List[Dict[str, Any]], rows: Sequence[Mapping[str, Any]], native: str) -> List[Dict[str, Any]]:
+    remaining = [row for row in rows if str(_order_value(row, "symbol", "contract") or "").strip().lower() in {native.lower(), _short_symbol(native).lower()}]
+    used: set[int] = set()
+    reports: List[Dict[str, Any]] = []
+    for item in chunk:
+        cid = str(item.get("clientOrderId") or "")
+        matched: Optional[Mapping[str, Any]] = None
+        for idx, row in enumerate(remaining):
+            if idx in used:
+                continue
+            if cid and _client_id_of(row) == cid:
+                matched = row
+                used.add(idx)
+                break
+        if matched is None:
+            want = _order_match_key(item)
+            for idx, row in enumerate(remaining):
+                if idx in used:
+                    continue
+                if _order_match_key(row) == want:
+                    matched = row
+                    used.add(idx)
+                    break
+        if matched is None:
+            reports.append({"client_order_id": cid, "status": "unknown"})
+            continue
+        reports.append(
+            {
+                "client_order_id": cid,
+                "status": _classify_order_state(matched.get("state")),
+                "order_id": _order_id_from_payload(matched),
+            }
+        )
+    return reports
+
+
+def _reconcile_chunk(credentials: Mapping[str, str], native: str, chunk: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    last = [{"client_order_id": item.get("clientOrderId"), "status": "unknown"} for item in chunk]
+    for attempt in range(_AZVERSE_RECONCILE_ATTEMPTS):
+        rows: List[Mapping[str, Any]] = []
+        try:
+            rows.extend(_fetch_open_orders(credentials))
+        except Exception:
+            pass
+        rows.extend(_fetch_symbol_history(credentials, native))
+        last = _match_chunk_to_rows(chunk, rows, native)
+        if not any(r.get("status") == "unknown" for r in last):
+            return last
+        if attempt + 1 < _AZVERSE_RECONCILE_ATTEMPTS:
+            time.sleep(_AZVERSE_RECONCILE_DELAY_S)
+    return last
+
+
+def _place_sequential(credentials: Mapping[str, str], items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    reports: List[Dict[str, Any]] = []
+    for item in items:
+        try:
+            payload = _signed_request(credentials, "POST", ORDER_CREATE_PATH, body=item)
+            oid = _order_id_from_payload(payload)
+            if not oid and payload not in (None, True, False):
+                oid = str(payload).strip() or None
+            if not oid:
+                reports.append({"client_order_id": item.get("clientOrderId"), "status": "unknown"})
+                break
+            reports.append({"client_order_id": item.get("clientOrderId"), "status": "accepted", "order_id": oid})
+            time.sleep(_AZVERSE_SEQUENTIAL_PAUSE_S)
+        except Exception as exc:  # noqa: BLE001
+            reports.append({"client_order_id": item.get("clientOrderId"), "status": "unknown", "error": _redact(exc, credentials)})
+            break
+    for item in items[len(reports) :]:
+        reports.append({"client_order_id": item.get("clientOrderId"), "status": "rejected", "error": "not_submitted"})
+    return reports
 
 
 def _preflight_ladder(
@@ -1840,44 +1955,21 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
                 low = message.lower()
                 unimplemented = any(token in low for token in ("404", "not found", "not allowed", "not support"))
                 if unimplemented and index == 0 and not child_reports:
-                    # Sequential paced fallback only when batch is clearly unavailable.
-                    sequential_ok = True
-                    for item in prepared:
-                        try:
-                            payload = _signed_request(credentials, "POST", ORDER_CREATE_PATH, body=item)
-                            oid = _order_id_from_payload(payload)
-                            if not oid:
-                                child_reports.append({"client_order_id": item["clientOrderId"], "status": "unknown"})
-                                sequential_ok = False
-                                break
-                            child_reports.append({"client_order_id": item["clientOrderId"], "status": "accepted", "order_id": oid})
-                            time.sleep(0.25)
-                        except Exception as seq_exc:  # noqa: BLE001
-                            child_reports.append({"client_order_id": item["clientOrderId"], "status": "unknown", "error": _redact(seq_exc, credentials)})
-                            sequential_ok = False
-                            break
-                    if not sequential_ok:
-                        break
+                    child_reports.extend(_place_sequential(credentials, prepared))
                     break
                 for item in chunk:
                     child_reports.append({"client_order_id": item["clientOrderId"], "status": "unknown", "error": message})
                 break
             parsed = _parse_batch_child_results(raw, chunk)
             if parsed is None:
-                for item in chunk:
-                    row = _lookup_order_by_client_id(credentials, item["clientOrderId"], native)
-                    if row is None:
-                        child_reports.append({"client_order_id": item["clientOrderId"], "status": "unknown"})
-                    else:
-                        child_reports.append(
-                            {
-                                "client_order_id": item["clientOrderId"],
-                                "status": _classify_order_state(row.get("state")),
-                                "order_id": _order_id_from_payload(row),
-                            }
-                        )
-            else:
-                child_reports.extend(parsed)
+                parsed = _reconcile_chunk(credentials, native, chunk)
+                accepted_here = sum(1 for r in parsed if r.get("status") in {"accepted", "filled", "partially_filled"} and r.get("order_id"))
+                if accepted_here == 0:
+                    # Boolean ACK with nothing on the book/history after polling is a
+                    # proven no-op, not an ambiguous "maybe placed" response.
+                    child_reports.extend(_place_sequential(credentials, prepared[index:]))
+                    break
+            child_reports.extend(parsed)
             index += len(chunk)
         accepted_ids = [
             str(r.get("order_id"))
