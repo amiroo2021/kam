@@ -485,20 +485,56 @@ def _display_symbol(meta: Mapping[str, Any]) -> str:
     return sym or str(meta.get("product_id") or "")
 
 
-def _oracle_price(credentials: Mapping[str, str], product_id: int) -> Decimal:
+def _products_snapshot(
+    credentials: Mapping[str, str],
+    *,
+    product_ids: Optional[Sequence[int]] = None,
+) -> Dict[int, Dict[str, Any]]:
+    """Fetch the market/oracle data for a set of products in ONE query.
+
+    ``all_products`` costs IP weight 5 and returns the oracle price for
+    EVERY product.  Fetching it once per product — which is what the
+    position normalisation used to do — multiplied the request cost of a
+    single account read by the number of open positions.  One snapshot
+    for the whole read is the same data at a fraction of the weight.
+
+    The snapshot is scoped to ONE read operation: it is passed in by the
+    caller and is never reused across reads, so a stale mark can never
+    bypass validation.
+    """
     payload = _gateway_query(credentials, {"type": "all_products"})
     if str(payload.get("status") or "").lower() != "success":
         raise RuntimeError(str(payload.get("error") or "all_products failed"))
     data = payload.get("data") or {}
+    wanted = {int(p) for p in (product_ids or [])}
+    out: Dict[int, Dict[str, Any]] = {}
     for bucket in ("perp_products", "spot_products"):
         for row in data.get(bucket) or []:
             if not isinstance(row, Mapping):
                 continue
             try:
-                if int(row.get("product_id")) == int(product_id):
-                    return _x18_to_decimal(row.get("oracle_price_x18"))
+                pid = int(row.get("product_id"))
             except Exception:  # noqa: BLE001
                 continue
+            if wanted and pid not in wanted:
+                continue
+            out[pid] = dict(row)
+    return out
+
+
+def _oracle_price(credentials: Mapping[str, str], product_id: int) -> Decimal:
+    """The oracle (mark) price for one product.
+
+    Kept as the single-product convenience path.  Callers that need
+    several products MUST use :func:`_products_snapshot` instead, so the
+    venue is queried once instead of once per product.
+    """
+    products = _products_snapshot(credentials, product_ids=[int(product_id)])
+    row = products.get(int(product_id))
+    if row is not None:
+        value = _x18_to_decimal(row.get("oracle_price_x18"))
+        if value > 0:
+            return value
     # fallback bid/ask mid
     mp = _gateway_query(credentials, {"type": "market_prices", "product_ids": [int(product_id)]})
     rows = ((mp.get("data") or {}).get("market_prices") or [])
@@ -726,8 +762,45 @@ def _balance(account: str) -> CanonicalResponse:
 def _normalize_positions(
     credentials: Mapping[str, str],
     data: Mapping[str, Any],
+    *,
+    products: Optional[Mapping[int, Mapping[str, Any]]] = None,
 ) -> List[CanonicalPosition]:
+    """Normalise the venue's raw balances into canonical positions.
+
+    ``products`` is the market/oracle snapshot taken ONCE for this read
+    (see :func:`_products_snapshot`).  When it is supplied, the mark
+    price of every position comes from that single snapshot instead of
+    one ``all_products`` query per position.
+
+    The snapshot is never cached beyond the read that produced it, so a
+    mark price is always the one the venue reported for THIS read.
+    """
     _, by_pid = _ensure_symbols(credentials)
+    # The product ids this read actually needs, so the snapshot query can
+    # be narrowed to them.
+    pids: List[int] = []
+    for row in data.get("perp_balances") or []:
+        if not isinstance(row, Mapping):
+            continue
+        try:
+            pid = int(row.get("product_id"))
+        except Exception:  # noqa: BLE001
+            continue
+        bal = row.get("balance") if isinstance(row.get("balance"), Mapping) else {}
+        if _x18_to_decimal(bal.get("amount")) == 0:
+            continue
+        if pid not in pids:
+            pids.append(pid)
+
+    snapshot: Mapping[int, Mapping[str, Any]]
+    if products is not None:
+        snapshot = products
+    else:
+        try:
+            snapshot = _products_snapshot(credentials, product_ids=pids)
+        except Exception:  # noqa: BLE001
+            snapshot = {}
+
     out: List[CanonicalPosition] = []
     for row in data.get("perp_balances") or []:
         if not isinstance(row, Mapping):
@@ -751,10 +824,9 @@ def _normalize_positions(
             except Exception:  # noqa: BLE001
                 entry = Decimal("0")
         mark = Decimal("0")
-        try:
-            mark = _oracle_price(credentials, pid)
-        except Exception:  # noqa: BLE001
-            pass
+        product = snapshot.get(pid)
+        if product is not None:
+            mark = _x18_to_decimal(product.get("oracle_price_x18"))
         # rough uPnL: amount*mark + v_quote
         pnl = amount * mark + v_quote if mark > 0 else Decimal("0")
         meta = by_pid.get(pid) or {"symbol": str(pid), "type": "perp", "product_id": pid}
@@ -766,6 +838,7 @@ def _normalize_positions(
                 entry_price=_format_decimal(entry) if entry > 0 else "0",
                 pnl=_format_decimal(pnl),
                 exchange_instrument=str(meta.get("symbol") or pid),
+                mark=_format_decimal(mark) if mark > 0 else None,
             )
         )
     return out
@@ -900,7 +973,15 @@ def _positions_orders(account: str) -> CanonicalResponse:
                 message=_redact(sanitize_error_message(str(info.get("error") or info.get("error_code"))), credentials),
             )
         data = info.get("data") if isinstance(info.get("data"), Mapping) else {}
-        positions = _normalize_positions(credentials, data or {})
+        # ONE market/oracle snapshot for this whole read.  The position
+        # normalisation used to issue one ``all_products`` query per
+        # position, which multiplied the request cost of a single account
+        # read by the number of open positions.
+        try:
+            products = _products_snapshot(credentials)
+        except Exception:  # noqa: BLE001
+            products = {}
+        positions = _normalize_positions(credentials, data or {}, products=products)
         positions = _enrich_positions_with_protections(credentials, positions)
         # product ids: open perps + liquid majors for resting orders without position
         _, by_pid = _ensure_symbols(credentials)
@@ -2167,19 +2248,35 @@ def _enrich_positions_with_protections(
 def _find_open_position(
     credentials: Mapping[str, str], requested_symbol: str
 ) -> Tuple[CanonicalPosition, Dict[str, Any], Decimal]:
-    """Return (position, meta, mark)."""
+    """Return (position, meta, mark).
+
+    The market/oracle snapshot is taken ONCE and used for both the
+    position normalisation and the mark price of the matched position.
+    Fetching the mark separately meant a second ``all_products`` query
+    for the same data.
+    """
     meta = _resolve_symbol_meta(credentials, requested_symbol)
     sub = _sender_hex(credentials)
     info = _gateway_query(credentials, {"type": "subaccount_info", "subaccount": sub})
     if str(info.get("status") or "").lower() != "success":
         raise RuntimeError(str(info.get("error") or "subaccount_info failed"))
     data = info.get("data") if isinstance(info.get("data"), Mapping) else {}
-    positions = _normalize_positions(credentials, data or {})
+    try:
+        products = _products_snapshot(credentials)
+    except Exception:  # noqa: BLE001
+        products = {}
+    positions = _normalize_positions(credentials, data or {}, products=products)
     want = _display_symbol(meta).upper()
     native = str(meta.get("symbol") or "").upper()
     for pos in positions:
         if pos.symbol.upper() == want or str(pos.exchange_instrument or "").upper() == native:
-            mark = _oracle_price(credentials, int(meta["product_id"]))
+            pid = int(meta["product_id"])
+            product = products.get(pid)
+            if product is not None:
+                mark = _x18_to_decimal(product.get("oracle_price_x18"))
+                if mark > 0:
+                    return pos, meta, mark
+            mark = _oracle_price(credentials, pid)
             return pos, meta, mark
     raise ValueError("NO_OPEN_POSITION")
 
