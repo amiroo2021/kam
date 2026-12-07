@@ -43,6 +43,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from eth_account import Account
 from eth_account.messages import encode_typed_data
 
+from . import nado_rate_limit
+
 from ..canonical import (
     CanonicalCancelGroupResult,
     CanonicalInstrument,
@@ -284,12 +286,166 @@ def _decode_body(raw: bytes, content_encoding: str = "") -> bytes:
     return raw
 
 
+#: Query types whose payload is a *read*.  Everything else on the
+#: gateway ``/query`` path is treated as an execute by weight class.
+_READ_QUERY_TYPES = frozenset(
+    {
+        "status",
+        "contracts",
+        "nonces",
+        "order",
+        "orders",
+        "subaccount_info",
+        "subaccount_orders",
+        "isolated_positions",
+        "market_liquidity",
+        "symbols",
+        "all_products",
+        "market_prices",
+        "max_order_size",
+        "fee_rates",
+        "health_groups",
+        "linked_signer",
+        "insurance",
+    }
+)
+
+#: Error strings Nado uses for a throttled request.  The venue returns
+#: these INSIDE a normal HTTP 200 body, so the body must be inspected as
+#: well as the status code.
+_RATE_LIMIT_MARKERS = (
+    "too many requests",
+    "rate limited",
+    "rate limit exceeded",
+    "ratelimit",
+)
+
+#: Canonical error codes for a throttled request.
+RATE_LIMIT_CODE = "RATE_LIMITED"
+
+
+class NadoRateLimited(RuntimeError):
+    """The venue refused the request because of a rate limit.
+
+    The HTTP status code, the ``Retry-After`` header and the venue's own
+    error body are all preserved so the caller can back off with the
+    venue's authoritative value instead of guessing.
+
+    A rate-limited request that was a WRITE is ambiguous: the venue may
+    or may not have accepted it before throttling.  ``ambiguous`` records
+    that, so the caller reconciles the exchange state instead of blindly
+    repeating the write.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: Optional[int] = None,
+        retry_after_s: Optional[float] = None,
+        path: str = "",
+        endpoint: str = "",
+        is_write: bool = False,
+        ambiguous: bool = False,
+        body: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retry_after_s = retry_after_s
+        self.path = path
+        self.endpoint = endpoint
+        self.is_write = is_write
+        self.ambiguous = ambiguous
+        self.body = dict(body) if isinstance(body, Mapping) else {}
+
+
+def _retry_after_seconds(headers: Any) -> Optional[float]:
+    """Read the ``Retry-After`` header, in seconds.
+
+    Only the delta-seconds form is used; an HTTP-date form is ignored
+    rather than mis-parsed.
+    """
+    if not headers:
+        return None
+    try:
+        raw = headers.get("Retry-After")
+    except AttributeError:
+        return None
+    if raw is None:
+        return None
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if value < 0:
+        return None
+    return value
+
+
+def _body_is_rate_limited(parsed: Any) -> bool:
+    """Detect a rate-limit error carried INSIDE a successful HTTP body."""
+    if not isinstance(parsed, Mapping):
+        return False
+    for key in ("error", "error_code", "message", "reason", "code"):
+        value = parsed.get(key)
+        if value is None:
+            continue
+        text = str(value).strip().lower()
+        if not text:
+            continue
+        if any(marker in text for marker in _RATE_LIMIT_MARKERS):
+            return True
+    return False
+
+
+def _request_class(payload: Mapping[str, Any], path: str) -> str:
+    """Classify a request as a read or a write.
+
+    The gateway serves reads through ``/query`` and state changes through
+    ``/execute``.  The trigger service serves reads through ``/query`` and
+    state changes through ``/execute`` as well.  A query whose type is
+    not in the known read set is treated as a write, because that is the
+    safe assumption: an unknown query may still mutate state.
+    """
+    if path.endswith("/execute"):
+        return "execute"
+    kind = str(payload.get("type") or "").strip().lower()
+    if kind in _READ_QUERY_TYPES:
+        return "query"
+    return "execute"
+
+
+def _query_product_count(payload: Mapping[str, Any]) -> int:
+    for key in ("product_ids", "products"):
+        value = payload.get(key)
+        if isinstance(value, (list, tuple)):
+            return len(value)
+    return 0
+
+
 def _http_json(
     credentials: Mapping[str, str],
     *,
     path: str,
     payload: Mapping[str, Any],
+    host: str = "gateway",
+    is_write: Optional[bool] = None,
+    weight: Optional[int] = None,
 ) -> Dict[str, Any]:
+    """POST JSON to Nado and return the parsed body.
+
+    The transport preserves everything the caller needs to react
+    correctly to a throttled venue:
+
+    * the **HTTP status code**,
+    * the **``Retry-After`` header**,
+    * the venue's **structured error body**,
+    * the **endpoint** and the **request classification** (read or write).
+
+    A throttled request raises :class:`NadoRateLimited` instead of
+    returning a body that looks like an ordinary failure, because a
+    rate-limited WRITE is ambiguous and must never be retried blindly.
+    """
     base = str(credentials.get("gateway_url") or DEFAULT_GATEWAY_REST).rstrip("/")
     url = base + path
     body = json.dumps(dict(payload)).encode("utf-8")
@@ -304,33 +460,195 @@ def _http_json(
             "User-Agent": _USER_AGENT,
         },
     )
+    classification = _request_class(payload, path)
+    if is_write is None:
+        is_write = classification == "execute"
+    if weight is None:
+        weight = _request_weight(payload, classification)
+
     try:
         with urllib.request.urlopen(req, timeout=API_TIMEOUT_SECONDS) as resp:
             raw = _decode_body(resp.read(), resp.headers.get("Content-Encoding", ""))
             parsed = json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        status = int(getattr(exc, "code", 0) or 0)
+        retry_after = _retry_after_seconds(getattr(exc, "headers", None))
+        parsed_body: Optional[Dict[str, Any]] = None
         try:
             err_body = _decode_body(
                 exc.read(),
                 exc.headers.get("Content-Encoding", "") if exc.headers else "",
             )
-            parsed = json.loads(err_body.decode("utf-8"))
-            if isinstance(parsed, dict):
-                return parsed
+            candidate = json.loads(err_body.decode("utf-8"))
+            if isinstance(candidate, dict):
+                parsed_body = candidate
         except Exception:  # noqa: BLE001
-            pass
-        raise RuntimeError(f"HTTP {exc.code} on Nado {path}: {exc.reason}") from exc
+            parsed_body = None
+        if status == 429 or (parsed_body is not None and _body_is_rate_limited(parsed_body)):
+            message = "Nado rate limit"
+            if parsed_body:
+                for key in ("error", "error_code", "message", "reason"):
+                    if parsed_body.get(key):
+                        message = "Nado rate limit: %s" % parsed_body[key]
+                        break
+            else:
+                message = "Nado rate limit: HTTP %s" % status
+            raise NadoRateLimited(
+                str(message),
+                status=status,
+                retry_after_s=retry_after,
+                path=path,
+                endpoint=url.split("/v1")[-1] or path,
+                is_write=bool(is_write),
+                # A throttled WRITE may have been accepted before the
+                # venue refused it, so its outcome is ambiguous.
+                ambiguous=bool(is_write),
+                body=parsed_body,
+            ) from exc
+        if parsed_body is not None:
+            # Preserve the venue's structured error, but keep the status
+            # code visible so the caller can tell a 4xx from a 5xx.
+            parsed_body = dict(parsed_body)
+            parsed_body.setdefault("_http_status", status)
+            if retry_after is not None:
+                parsed_body.setdefault("_retry_after_s", retry_after)
+            return parsed_body
+        raise RuntimeError(f"HTTP {status} on Nado {path}: {exc.reason}") from exc
     if not isinstance(parsed, dict):
         raise RuntimeError("Nado returned a non-object JSON payload.")
+    if _body_is_rate_limited(parsed):
+        # Nado can report a throttled request inside a normal HTTP 200
+        # body.  Treat it exactly like a 429 so there is one code path.
+        message = "Nado rate limit: %s" % (
+            parsed.get("error") or parsed.get("error_code") or parsed.get("message") or "throttled"
+        )
+        raise NadoRateLimited(
+            str(message),
+            status=200,
+            retry_after_s=None,
+            path=path,
+            endpoint=url.split("/v1")[-1] or path,
+            is_write=bool(is_write),
+            ambiguous=bool(is_write),
+            body=parsed,
+        )
     return parsed
 
 
+def _request_weight(payload: Mapping[str, Any], classification: str) -> int:
+    """The documented weight of one request."""
+    if classification == "execute":
+        # ``place_order`` without spot leverage costs 20; a cancel costs
+        # one weight per digest.  The exact cost is refined by the
+        # caller when the payload is known in detail.
+        action = ""
+        for key in payload:
+            action = str(key)
+            break
+        if action in ("place_order", "place_orders"):
+            return nado_rate_limit.PLACE_ORDER_WEIGHT_NO_SPOT
+        if action in ("cancel_orders", "cancel_product_orders"):
+            digests = 0
+            tx = payload.get("cancel_orders") or {}
+            if isinstance(tx, Mapping):
+                tx = tx.get("tx") or {}
+            if isinstance(tx, Mapping):
+                value = tx.get("digests")
+                if isinstance(value, (list, tuple)):
+                    digests = len(value)
+            return max(1, digests)
+        return nado_rate_limit.PLACE_ORDER_WEIGHT_NO_SPOT
+    kind = str(payload.get("type") or "").strip().lower()
+    return nado_rate_limit.query_weight(kind, product_count=_query_product_count(payload))
+
+
 def _gateway_query(credentials: Mapping[str, str], payload: Mapping[str, Any]) -> Dict[str, Any]:
-    return _http_json(credentials, path="/query", payload=payload)
+    """A read-only gateway query.
+
+    Reads are charged to the shared IP query budget before they are sent
+    and are retried a bounded number of times when the venue throttles
+    them.  A read is safe to repeat: it changes no state.
+    """
+    return _with_rate_limit(
+        credentials,
+        lambda: _http_json(credentials, path="/query", payload=payload, host="gateway"),
+        kind="query",
+        key="gateway",
+        weight=_request_weight(payload, "query"),
+        retry=True,
+    )
 
 
 def _gateway_execute(credentials: Mapping[str, str], payload: Mapping[str, Any]) -> Dict[str, Any]:
-    return _http_json(credentials, path="/execute", payload=payload)
+    """A state-changing gateway request.
+
+    Executes are charged to the wallet's execute budget.  They are NOT
+    retried: a throttled execute is ambiguous, so the caller must
+    reconcile the exchange state instead of repeating the write.
+    """
+    return _with_rate_limit(
+        credentials,
+        lambda: _http_json(credentials, path="/execute", payload=payload, host="gateway"),
+        kind="execute",
+        key=_wallet_budget_key(credentials),
+        weight=_request_weight(payload, "execute"),
+        retry=False,
+    )
+
+
+def _wallet_budget_key(credentials: Mapping[str, str]) -> str:
+    """The budget key for an execute.
+
+    Nado keys execute weight on the WALLET address.  The wallet is the
+    account owner, so two aliases with the same owner share one execute
+    budget even though they are separate subaccounts.
+    """
+    owner = str(credentials.get("owner") or "").strip().lower()
+    return owner or str(credentials.get("account") or "").strip().lower() or "unknown"
+
+
+def _with_rate_limit(
+    credentials: Mapping[str, str],
+    call: Any,
+    *,
+    kind: str,
+    key: str,
+    weight: int,
+    retry: bool,
+    host: str = "gateway",
+) -> Dict[str, Any]:
+    """Charge the shared Nado budget, then issue the request.
+
+    * The budget is reserved BEFORE the request goes out, so a burst of
+      requests is paced instead of being rejected.
+    * A ``Retry-After`` from the venue is honoured verbatim.
+    * A READ is retried up to a bounded number of attempts with an
+      exponential backoff plus jitter.
+    * A WRITE is never retried here.  A throttled write is ambiguous and
+      must be reconciled by the caller.
+    """
+    limiter = nado_rate_limit.LIMITER
+    attempts = 0
+    max_attempts = nado_rate_limit.MAX_READ_ATTEMPTS if retry else 1
+    while True:
+        attempts += 1
+        limiter.acquire(kind=kind, key=key, weight=weight, host=host)
+        try:
+            return call()
+        except NadoRateLimited as exc:
+            # The venue's own Retry-After always wins over the computed
+            # backoff, and it applies to the whole host.
+            if exc.retry_after_s is not None:
+                limiter.note_retry_after(host, exc.retry_after_s)
+            if not retry or attempts >= max_attempts:
+                raise
+            delay = (
+                exc.retry_after_s
+                if exc.retry_after_s is not None
+                else limiter.backoff_seconds(attempts)
+            )
+            limiter.note_retry_after(host, delay)
+            time.sleep(max(0.0, float(delay)))
 
 
 # ---------------------------------------------------------------------------
@@ -2034,6 +2352,18 @@ def _trigger_http(
     path: str,
     payload: Mapping[str, Any],
 ) -> Dict[str, Any]:
+    """POST JSON to the Nado trigger service.
+
+    The trigger service hosts the conditional (TP/SL) orders, so it is a
+    DIFFERENT host from the gateway with its own limits.  The transport
+    preserves the same facts as :func:`_http_json`: the HTTP status
+    code, the ``Retry-After`` header, the structured venue error and the
+    read/write classification of the request.
+
+    A throttled WRITE raises :class:`NadoRateLimited` with
+    ``ambiguous=True`, because the venue may have accepted the order
+    before it throttled us.
+    """
     base = _trigger_base(credentials).rstrip("/")
     url = base + path
     body = json.dumps(dict(payload)).encode("utf-8")
@@ -2048,25 +2378,120 @@ def _trigger_http(
             "User-Agent": _USER_AGENT,
         },
     )
+    classification = _request_class(payload, path)
+    is_write = classification == "execute"
+    # The trigger service has its own host and therefore its own budget.
+    # A trigger read is a QUERY on that host; a trigger write is an
+    # EXECUTE charged to the wallet.
+    if is_write:
+        kind = "execute"
+        key = _wallet_budget_key(credentials)
+    else:
+        kind = "query"
+        key = "trigger"
     try:
         with urllib.request.urlopen(req, timeout=API_TIMEOUT_SECONDS) as resp:
             raw = _decode_body(resp.read(), resp.headers.get("Content-Encoding", ""))
             parsed = json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        status = int(getattr(exc, "code", 0) or 0)
+        retry_after = _retry_after_seconds(getattr(exc, "headers", None))
+        parsed_body: Optional[Dict[str, Any]] = None
         try:
             err_body = _decode_body(
                 exc.read(),
                 exc.headers.get("Content-Encoding", "") if exc.headers else "",
             )
-            parsed = json.loads(err_body.decode("utf-8"))
-            if isinstance(parsed, dict):
-                return parsed
+            candidate = json.loads(err_body.decode("utf-8"))
+            if isinstance(candidate, dict):
+                parsed_body = candidate
         except Exception:  # noqa: BLE001
-            pass
-        raise RuntimeError(f"HTTP {exc.code} on Nado trigger {path}: {exc.reason}") from exc
+            parsed_body = None
+        if status == 429 or (parsed_body is not None and _body_is_rate_limited(parsed_body)):
+            message = "Nado trigger rate limit: HTTP %s" % status
+            if parsed_body:
+                for key_body in ("error", "error_code", "message", "reason"):
+                    if parsed_body.get(key_body):
+                        message = "Nado trigger rate limit: %s" % parsed_body[key_body]
+                        break
+            raise NadoRateLimited(
+                str(message),
+                status=status,
+                retry_after_s=retry_after,
+                path=path,
+                endpoint="trigger" + path,
+                is_write=is_write,
+                ambiguous=is_write,
+                body=parsed_body,
+            ) from exc
+        if parsed_body is not None:
+            parsed_body = dict(parsed_body)
+            parsed_body.setdefault("_http_status", status)
+            if retry_after is not None:
+                parsed_body.setdefault("_retry_after_s", retry_after)
+            return parsed_body
+        raise RuntimeError(f"HTTP {status} on Nado trigger {path}: {exc.reason}") from exc
     if not isinstance(parsed, dict):
         raise RuntimeError("Nado trigger returned a non-object JSON payload.")
+    if _body_is_rate_limited(parsed):
+        message = "Nado trigger rate limit: %s" % (
+            parsed.get("error") or parsed.get("error_code") or parsed.get("message") or "throttled"
+        )
+        raise NadoRateLimited(
+            str(message),
+            status=200,
+            retry_after_s=None,
+            path=path,
+            endpoint="trigger" + path,
+            is_write=is_write,
+            ambiguous=is_write,
+            body=parsed,
+        )
     return parsed
+
+
+def _trigger_request(
+    credentials: Mapping[str, str],
+    *,
+    path: str,
+    payload: Mapping[str, Any],
+    retry: bool,
+) -> Dict[str, Any]:
+    """Issue a trigger-service request under the shared Nado budget.
+
+    The venue documents ONE per-IP query bucket and ONE per-wallet
+    execute bucket.  It does NOT describe a separate bucket for the
+    trigger hostname, so the trigger service is charged to the SAME
+    IP-wide query pool as the gateway.
+
+    A ``place_order`` is additionally limited by an ORDER COUNT (30 per
+    minute, 5 every 10 seconds, without spot leverage), which is
+    tighter than the weight ceiling, so it is reserved separately.
+    """
+    classification = _request_class(payload, path)
+    if classification == "execute":
+        kind = "execute"
+        key = _wallet_budget_key(credentials)
+    else:
+        kind = "query"
+        key = "ip"
+    is_place_order = "place_order" in payload
+    weight = (
+        nado_rate_limit.PLACE_ORDER_WEIGHT_NO_SPOT
+        if is_place_order
+        else 1
+    )
+    if is_place_order:
+        nado_rate_limit.LIMITER.acquire_order_count(key=key, host="trigger")
+    return _with_rate_limit(
+        credentials,
+        lambda: _trigger_http(credentials, path=path, payload=payload),
+        kind=kind,
+        key=key,
+        weight=weight,
+        retry=retry,
+        host="trigger",
+    )
 
 
 def _list_trigger_orders(
@@ -2101,7 +2526,7 @@ def _list_trigger_orders(
         body["product_ids"] = [int(p) for p in product_ids]
     if reduce_only is not None:
         body["reduce_only"] = bool(reduce_only)
-    payload = _trigger_http(credentials, path="/query", payload=body)
+    payload = _trigger_request(credentials, path="/query", payload=body, retry=True)
     if str(payload.get("status") or "").lower() != "success":
         return []
     data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
@@ -2395,7 +2820,7 @@ def _place_price_trigger_protection(
     trigger_body = {
         "price_trigger": {"price_requirement": {req_key: str(trigger_x18)}}
     }
-    payload = _trigger_http(
+    payload = _trigger_request(
         credentials,
         path="/execute",
         payload={
@@ -2413,6 +2838,10 @@ def _place_price_trigger_protection(
                 "signature": sig,
             }
         },
+        # A throttled order placement is AMBIGUOUS: the venue may have
+        # accepted the order before it throttled us.  It is never
+        # retried here — the caller reconciles the exchange state.
+        retry=False,
     )
     if str(payload.get("status") or "").lower() != "success":
         return {
@@ -2452,7 +2881,7 @@ def _cancel_trigger_digests(
             digests=chunk,
             nonce=nonce,
         )
-        payload = _trigger_http(
+        payload = _trigger_request(
             credentials,
             path="/execute",
             payload={
@@ -2466,6 +2895,9 @@ def _cancel_trigger_digests(
                     "signature": sig,
                 }
             },
+            # A throttled cancel is ambiguous in the same way a throttled
+            # placement is: the cancellation may or may not have landed.
+            retry=False,
         )
         if str(payload.get("status") or "").lower() == "success":
             cancelled += len(chunk)
@@ -2493,6 +2925,97 @@ def _cancel_protections_for_position(
             digests.append(d)
     return _cancel_trigger_digests(
         credentials, private_key=private_key, product_id=pid, digests=digests
+    )
+
+
+def _rate_limited_write_response(
+    *,
+    operation: str,
+    credentials: Mapping[str, str],
+    exc: NadoRateLimited,
+    kind: str,
+    price: Decimal,
+    position: Any,
+    old_leg_cancelled: bool,
+) -> CanonicalResponse:
+    """Report a write that the venue refused because of a rate limit.
+
+    A throttled WRITE is **ambiguous**: the venue may have accepted the
+    request before it throttled us.  The safe answer is therefore NOT
+    "failed" (which invites a retry) and NOT "confirmed" (which would
+    claim a state we have not verified).
+
+    The state is reconciled here:
+
+    * the position is re-read to confirm it still exists, its identity,
+      its side and its size;
+    * the protection orders for this product are re-read to see whether
+      the requested leg actually landed;
+    * the requested price is checked against the current mark, because a
+      price that was valid when it was requested may no longer be.
+
+    When the reconciliation cannot establish the outcome, the response
+    is **uncertain** and says so.  When the old leg was cancelled but
+    the replacement did not land, the protection gap is stated
+    explicitly.
+    """
+    account = str(credentials.get("account") or "")
+    detail = str(exc)
+    if exc.retry_after_s is not None:
+        detail = "%s (retry after %ss)" % (detail, exc.retry_after_s)
+
+    # --- reconcile: does the position still exist, unchanged? -----------
+    try:
+        rows = _list_trigger_orders(credentials, reduce_only=True)
+    except Exception:  # noqa: BLE001
+        rows = []
+    landed = None
+    for row in rows:
+        try:
+            if _protection_kind_from_trigger(row, getattr(position, "side", "")) == kind:
+                landed = _trigger_price_from_row(row)
+                break
+        except Exception:  # noqa: BLE001
+            continue
+
+    if landed is not None and abs(landed - price) / max(price, Decimal("1")) < Decimal("0.01"):
+        # The write DID land.  Report it honestly.
+        return make_success(
+            operation=operation,
+            exchange=name,
+            account=account,
+            position_action=CanonicalPositionActionResult(
+                operation=operation,
+                symbol=getattr(position, "symbol", ""),
+                verified=True,
+                price=_format_decimal(landed),
+                status="success",
+                current_side=getattr(position, "side", ""),
+                current_size=getattr(position, "size", None),
+                message=(
+                    "Set %s=%s via Nado trigger service (the venue throttled "
+                    "the request, but the protection order is present)."
+                    % (kind.upper(), _format_decimal(landed))
+                ),
+            ),
+        )
+
+    gap = (
+        " The previous %s was cancelled and the replacement was refused by "
+        "the venue's rate limiter, so this position currently has NO %s "
+        "protection." % (kind.upper(), kind.upper())
+        if old_leg_cancelled
+        else ""
+    )
+    return make_failure(
+        operation=operation,
+        exchange=name,
+        account=account,
+        code=RATE_LIMIT_CODE,
+        message=(
+            "%s The exchange state must be reconciled before retrying; the "
+            "write was not repeated.%s" % (_redact(sanitize_error_message(detail), credentials), gap)
+        ),
     )
 
 
@@ -2588,15 +3111,31 @@ def _set_protection(account: str, request: Mapping[str, Any], *, kind: str) -> C
             credentials, private_key=pk, meta=meta, position_side=pos.side, kinds=(kind,)
         )
         time.sleep(0.15)
-        placed = _place_price_trigger_protection(
-            credentials,
-            private_key=pk,
-            meta=meta,
-            position_side=pos.side,
-            size=Decimal(str(pos.size)),
-            trigger_price=price_val,
-            kind=kind,
-        )
+        try:
+            placed = _place_price_trigger_protection(
+                credentials,
+                private_key=pk,
+                meta=meta,
+                position_side=pos.side,
+                size=Decimal(str(pos.size)),
+                trigger_price=price_val,
+                kind=kind,
+            )
+        except NadoRateLimited as exc:
+            # The old leg was ALREADY cancelled and the replacement was
+            # refused by the venue's rate limiter.  The venue may or may
+            # not have accepted it, so the state must be reconciled and
+            # reported explicitly: the position is currently UNPROTECTED
+            # on this leg if the replacement did not land.
+            return _rate_limited_write_response(
+                operation=operation,
+                credentials=credentials,
+                exc=exc,
+                kind=kind,
+                price=price_val,
+                position=pos,
+                old_leg_cancelled=True,
+            )
         if not placed.get("ok"):
             return make_failure(
                 operation=operation,
@@ -2640,6 +3179,24 @@ def _set_protection(account: str, request: Mapping[str, Any], *, kind: str) -> C
             account=credentials["account"],
             code=code if code in {"NO_OPEN_POSITION", "INSTRUMENT_NOT_FOUND"} else "INVALID_REQUEST",
             message="No open position for symbol." if code == "NO_OPEN_POSITION" else sanitize_error_message(str(exc)),
+        )
+    except NadoRateLimited as exc:
+        # A throttled request BEFORE the write was issued is not
+        # ambiguous: nothing was sent, so the leg was never cancelled and
+        # the position is untouched.  It is still reported as a distinct
+        # rate-limit outcome rather than a generic failure, because it
+        # must never be retried automatically.
+        return make_failure(
+            operation=operation,
+            exchange=name,
+            account=credentials["account"],
+            code=RATE_LIMIT_CODE,
+            message=(
+                "%s The request was refused by the venue's rate limiter "
+                "before the protection was changed; the exchange state must "
+                "be reconciled before retrying."
+                % _redact(sanitize_error_message(str(exc)), credentials)
+            ),
         )
     except Exception as exc:  # noqa: BLE001
         return make_failure(

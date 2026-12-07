@@ -35,6 +35,9 @@ from plugins.trade.summative_protection import (
     OUTCOME_UNCERTAIN,
     OUTCOME_UNSUPPORTED,
     SERIALIZED_EXCHANGES,
+    SERIALIZED_VENUE_OPERATIONS,
+    DEFAULT_VENUE_CONCURRENCY,
+    DEFAULT_VENUE_OPERATION_PAUSE_S,
     Exclusion,
     ProtectionOutcome,
     ProtectionPlan,
@@ -818,64 +821,157 @@ def _execute_targets(
     max_concurrency: int,
     account_timeout_s: float,
 ) -> List[ProtectionOutcome]:
-    """Write the targets, honouring per-venue serialization.
+    """Write the targets, honouring per-venue serialization and pacing.
 
     MT5 shares one bridge session per process and fails fast with
-    ``MT5_BUSY``, so its targets run strictly one at a time.  Every other
-    venue runs with bounded concurrency.
+    ``MT5_BUSY``, so its targets run strictly one at a time.
+
+    Nado is serialized for the same *kind* of reason: one aggregate job
+    on Nado produces a burst of requests from one IP address against a
+    venue whose query budget is per IP, and its gateway and trigger
+    service are separate hosts.  Nado targets therefore run one account
+    at a time, with a configurable pause between consecutive operations.
+
+    Every OTHER venue keeps the bounded concurrency it had, and
+    concurrency BETWEEN independent venues is preserved: apex, bulk,
+    pacifica and rise still run at the same time as each other and as
+    Nado.  Only accounts of the SAME venue are affected.
     """
     outcomes: List[ProtectionOutcome] = []
-    serialized = [t for t in targets if t.exchange in SERIALIZED_EXCHANGES]
-    concurrent = [t for t in targets if t.exchange not in SERIALIZED_EXCHANGES]
+    serialized = [
+        t for t in targets if t.exchange in SERIALIZED_VENUE_OPERATIONS
+    ]
+    concurrent = [
+        t for t in targets if t.exchange not in SERIALIZED_VENUE_OPERATIONS
+    ]
 
     done = 0
     total = len(targets)
 
     if serialized:
+        # Group by venue so the pause is applied BETWEEN two operations
+        # of the same venue, not between two different venues.
+        by_venue: Dict[str, List[ProtectionTarget]] = {}
         for target in serialized:
-            outcomes.append(
-                write_target(desk, plan, target, timeout_s=account_timeout_s)
-            )
-            done += 1
-            if progress:
-                progress({"phase": "write", "done": done, "total": total,
-                          "current": f"{target.exchange}/{target.account}"})
-
-    if concurrent:
-        workers = max(1, min(int(max_concurrency), len(concurrent)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                pool.submit(
-                    write_target, desk, plan, target, timeout_s=account_timeout_s
-                ): target
-                for target in concurrent
-            }
-            for future in futures:
-                target = futures[future]
-                try:
-                    outcomes.append(future.result())
-                except Exception as exc:  # noqa: BLE001
-                    outcomes.append(
-                        ProtectionOutcome(
-                            outcome=OUTCOME_FAILED,
-                            exchange=target.exchange,
-                            account=target.account,
-                            account_label=target.account_label,
-                            native_symbol=target.native_symbol,
-                            ticket=target.ticket,
-                            operation=plan.operation,
-                            message=f"write failed: {exc}",
-                            verified=False,
-                            target_identity=target.identity,
-                            side=target.side,
-                        )
-                    )
+            by_venue.setdefault(target.exchange, []).append(target)
+        for exchange in sorted(by_venue):
+            pause = float(DEFAULT_VENUE_OPERATION_PAUSE_S.get(exchange, 0.0) or 0.0)
+            first = True
+            for target in by_venue[exchange]:
+                if not first and pause > 0:
+                    time.sleep(pause)
+                first = False
+                outcomes.append(
+                    write_target(desk, plan, target, timeout_s=account_timeout_s)
+                )
                 done += 1
                 if progress:
                     progress({"phase": "write", "done": done, "total": total,
                               "current": f"{target.exchange}/{target.account}"})
 
+    if concurrent:
+        # The concurrency limit applies PER VENUE.  A venue with a lower
+        # cap must not have more of its own accounts in flight at once,
+        # while accounts of DIFFERENT venues still run concurrently.
+        by_venue = {}
+        for target in concurrent:
+            by_venue.setdefault(target.exchange, []).append(target)
+        venues = sorted(by_venue)
+        if len(venues) == 1:
+            groups = [(venues[0], by_venue[venues[0]])]
+        else:
+            groups = [(v, by_venue[v]) for v in venues]
+        # One worker per venue keeps the venues independent; the per
+        # venue cap is enforced by running that venue's accounts in
+        # order inside its own worker.
+        workers = max(1, min(int(max_concurrency), len(groups)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = []
+            for exchange, venue_targets in groups:
+                cap = int(DEFAULT_VENUE_CONCURRENCY.get(exchange, max_concurrency) or 1)
+                cap = max(1, cap)
+                futures.append(
+                    pool.submit(
+                        _write_venue_group,
+                        desk,
+                        plan,
+                        venue_targets,
+                        cap,
+                        account_timeout_s,
+                    )
+                )
+            for future in futures:
+                try:
+                    outcomes.extend(future.result())
+                except Exception as exc:  # noqa: BLE001
+                    outcomes.append(
+                        ProtectionOutcome(
+                            outcome=OUTCOME_FAILED,
+                            exchange=plan.targets[0].exchange if plan.targets else "",
+                            account="",
+                            account_label="",
+                            native_symbol="",
+                            ticket=None,
+                            operation=plan.operation,
+                            message=f"write failed: {exc}",
+                            verified=False,
+                            target_identity="",
+                            side="",
+                        )
+                    )
+            done = len(outcomes)
+            if progress:
+                progress({"phase": "write", "done": done, "total": total,
+                          "current": "write phase complete"})
+
     return outcomes
+
+
+def _write_venue_group(
+    desk: Any,
+    plan: ProtectionPlan,
+    targets: Sequence[ProtectionTarget],
+    cap: int,
+    account_timeout_s: float,
+) -> List[ProtectionOutcome]:
+    """Write the accounts of ONE venue, honouring that venue's cap.
+
+    Accounts of the same venue run in order, ``cap`` at a time.  The
+    venue's own request pacing (the shared Nado limiter) shapes the
+    individual requests.
+    """
+    out: List[ProtectionOutcome] = []
+    if cap <= 1:
+        for target in targets:
+            out.append(write_target(desk, plan, target, timeout_s=account_timeout_s))
+        return out
+    with ThreadPoolExecutor(max_workers=min(cap, len(targets))) as pool:
+        futures = {
+            pool.submit(
+                write_target, desk, plan, target, timeout_s=account_timeout_s
+            ): target
+            for target in targets
+        }
+        for future, target in futures.items():
+            try:
+                out.append(future.result())
+            except Exception as exc:  # noqa: BLE001
+                out.append(
+                    ProtectionOutcome(
+                        outcome=OUTCOME_FAILED,
+                        exchange=target.exchange,
+                        account=target.account,
+                        account_label=target.account_label,
+                        native_symbol=target.native_symbol,
+                        ticket=target.ticket,
+                        operation=plan.operation,
+                        message=f"write failed: {exc}",
+                        verified=False,
+                        target_identity=target.identity,
+                        side=target.side,
+                    )
+                )
+    return out
 
 
 def _verify_targets(

@@ -99,6 +99,37 @@ NO_PROTECTION_EXCHANGES: Dict[str, str] = {
 #: a concurrent request would fail with MT5_BUSY instead of queueing.
 SERIALIZED_EXCHANGES = frozenset({"mt5"})
 
+#: Venues whose aggregate protection operations must not overlap.
+#:
+#: Nado is in this set because a single aggregate protection job on Nado
+#: produces a burst of requests from ONE IP address against a venue whose
+#: documented query budget is per IP (2400 weight/minute, 400 weight every
+#: 10 seconds).  Nado also keeps the gateway and the trigger service on
+#: separate hosts, and a job that overlaps them spends from both budgets
+#: at once.  The venue's own limiter paces the individual requests; this
+#: set keeps the *operations* of one venue from overlapping so the
+#: request burst is shaped rather than merely throttled after the fact.
+#:
+#: Concurrency BETWEEN independent venues is unaffected: apex, bulk,
+#: pacifica and rise still run concurrently with each other and with
+#: Nado.
+SERIALIZED_VENUE_OPERATIONS = frozenset({"mt5", "nado"})
+
+#: Seconds to wait between two consecutive aggregate protection
+#: operations on the SAME venue.  Zero means "no extra pause"; the value
+#: is a safety margin on top of the venue's own request pacing, so a
+#: burst of operations cannot outrun the documented window.
+DEFAULT_VENUE_OPERATION_PAUSE_S: Dict[str, float] = {
+    "nado": 0.5,
+}
+
+#: The maximum number of accounts of one venue that may be inside the
+#: write phase at the same time.  Venues absent from this map use
+#: ``DEFAULT_MAX_CONCURRENCY``.
+DEFAULT_VENUE_CONCURRENCY: Dict[str, int] = {
+    "nado": 1,
+}
+
 #: The four supported operations.
 OP_SET_TP = "set_tp"
 OP_SET_SL = "set_sl"
@@ -949,6 +980,15 @@ def classify_write_result(
     if not success:
         if code in {"NOT_IMPLEMENTED", "UNSUPPORTED", "OPERATION_UNSUPPORTED"}:
             return OUTCOME_UNSUPPORTED, message or code, False
+        if code == "RATE_LIMITED":
+            # A throttled write is AMBIGUOUS: the venue may have accepted
+            # it before refusing.  It is *uncertain*, not *failed*, so it
+            # is never retried automatically and is always reconciled.
+            return (
+                OUTCOME_UNCERTAIN,
+                message or "write was refused by the venue's rate limit",
+                False,
+            )
         return OUTCOME_FAILED, message or code or "write failed", False
 
     if action is None:
