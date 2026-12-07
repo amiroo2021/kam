@@ -2662,6 +2662,11 @@ def _enrich_positions_with_protections(
                     tp_count=tp_c or None,
                     sl_count=sl_c or None,
                     exchange_instrument=pos.exchange_instrument,
+                    # Carry the live mark through the enrichment.  Dropping
+                    # it here made the report snapshot fall back to the
+                    # ENTRY price, so the aggregate protection validator
+                    # compared a take profit against a stale reference.
+                    mark=pos.mark,
                 )
             )
         return enriched

@@ -92,6 +92,34 @@ class MarkPopulationTests(unittest.TestCase):
         self.assertEqual(positions[0].mark, "47000")
         self.assertEqual(positions[1].mark, "800")
 
+    def test_the_protection_enrichment_carries_the_mark_through(self):
+        # `_enrich_positions_with_protections` REBUILDS each position.  It
+        # must carry the live mark, otherwise the report snapshot falls back
+        # to the entry price and the aggregate validator compares a take
+        # profit against a stale reference.
+        from plugins.trade.canonical import CanonicalPosition
+
+        pos = CanonicalPosition(
+            symbol="BTC", side="short", size="1",
+            entry_price="47196.5", pnl="0", mark="47160.05",
+            exchange_instrument="BTC-PERP",
+        )
+        saved = na._ensure_symbols
+        saved_list = na._list_trigger_orders
+        na._ensure_symbols = lambda creds: (
+            {"BTC-PERP": {"product_id": 2, "symbol": "BTC-PERP", "type": "perp"}}, {}
+        )
+        na._list_trigger_orders = lambda *a, **k: []
+        try:
+            enriched = na._enrich_positions_with_protections(
+                {"private_key": "0x" + ("ab" * 32)}, [pos])
+        finally:
+            na._ensure_symbols = saved
+            na._list_trigger_orders = saved_list
+        self.assertEqual(len(enriched), 1)
+        self.assertEqual(enriched[0].mark, "47160.05",
+                         "the enrichment must not drop the live mark")
+
     def test_a_failed_mark_fetch_leaves_the_mark_unset_rather_than_guessing(self):
         def boom(credentials, payload):
             if str(payload.get("type")) == "all_products":
