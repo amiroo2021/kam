@@ -1550,6 +1550,52 @@ def _ladder_client_order_id(ladder_id: str, child_index: int, used_ids: Optional
     raise RuntimeError("clientOrderId collision while deriving Aftermath ladder child id")
 
 
+def _valid_ladder_client_order_id(value: Any) -> bool:
+    text = str(value or "")
+    return bool(re.fullmatch(r"(?:0|[1-9][0-9]*)", text)) and int(text) <= 2**64 - 1
+
+
+def _stamp_ladder_child_client_order_ids(
+    ladder_id: str,
+    child_states: Sequence[Dict[str, Any]],
+    orders: Sequence[Dict[str, Any]],
+    expected_children: Sequence[Dict[str, Any]],
+    used_ids: set[str],
+) -> List[str]:
+    """Assign durable u64 decimal clientOrderIds before any child is submitted.
+
+    Resume reuses already-persisted IDs. A new execution_id yields a new set.
+    Aftermath clientOrderId is a caller tag, not exchange-level idempotency.
+    """
+    assigned: List[str] = []
+    seen: set[str] = set()
+    for idx, child in enumerate(child_states):
+        existing = str(child.get("client_order_id") or "").strip()
+        if existing and existing not in seen:
+            cid = existing
+        else:
+            # Regenerate duplicates and refuse malformed restored IDs before
+            # they can become ambiguous identifiers in a recovery attempt.
+            if existing and not _valid_ladder_client_order_id(existing):
+                raise ValueError(f"invalid persisted Aftermath clientOrderId at child {idx}")
+            cid = _ladder_client_order_id(ladder_id, idx, used_ids | seen)
+            child["client_order_id"] = cid
+        if not _valid_ladder_client_order_id(cid):
+            raise ValueError(f"invalid Aftermath clientOrderId at child {idx}")
+        used_ids.add(cid)
+        seen.add(cid)
+        assigned.append(cid)
+        if idx < len(orders):
+            orders[idx]["clientOrderId"] = cid
+        if idx < len(expected_children):
+            expected_children[idx]["index"] = idx
+            if expected_children[idx].get("amount") is None:
+                expected_children[idx]["amount"] = expected_children[idx].get("size")
+            expected_children[idx]["clientOrderId"] = cid
+            expected_children[idx]["client_order_id"] = cid
+    return assigned
+
+
 def _aftermath_pre_execution_gas_rejection(error_text: str) -> bool:
     text = (error_text or "").lower()
     return any(token in text for token in AFTERMATH_PRE_EXECUTION_GAS_TOKENS)
@@ -2540,6 +2586,9 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
     verify_attempts = 0
     remaining_expected: List[Mapping[str, Any]] = []
     used_client_order_ids: set[str] = set()
+    client_order_ids = _stamp_ladder_child_client_order_ids(
+        ladder_id, child_states, orders, expected_children, used_client_order_ids,
+    )
     progress_callback = request.get("on_progress")
     if not callable(progress_callback):
         progress_callback = None
@@ -2578,6 +2627,9 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                 used_client_order_ids.add(str(row.get("client_order_id")))
             if row.get("order_id"):
                 child_states[idx]["order_id"] = str(row.get("order_id"))
+        _stamp_ladder_child_client_order_ids(
+            ladder_id, child_states, orders, expected_children, used_client_order_ids,
+        )
         accepted_total = sum(1 for child in child_states if child.get("state") == "confirmed")
         confirmed_volume = sum(
             (child_sizes_q[idx] for idx, child in enumerate(child_states) if child.get("state") == "confirmed"),
@@ -2592,6 +2644,9 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
             Decimal("0"),
         )
 
+    client_order_ids = _stamp_ladder_child_client_order_ids(
+        ladder_id, child_states, orders, expected_children, used_client_order_ids,
+    )
     pending_unsubmitted = sum(1 for child in child_states if child.get("state") == "unsubmitted")
     gas_error = _validate_sui_direct_ladder_gas(credentials, pending_unsubmitted)
     if gas_error is not None:
@@ -2889,7 +2944,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
             if accepted == len(indices):
                 confirmed_volume += sum(child_sizes_q[i] for i in indices)
                 for idx, row in zip(indices, confirmed_rows):
-                    child_states[idx].update({"state": "confirmed", "order_id": row.get("order_id", ""), "client_order_id": client_order_id})
+                    child_states[idx].update({"state": "confirmed", "order_id": row.get("order_id", ""), "client_order_id": child_states[idx].get("client_order_id", "")})
                 batch_record = {
                     "batch": batch_no,
                     "requested": len(indices),

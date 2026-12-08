@@ -2333,6 +2333,144 @@ class AftermathAgentTests(unittest.TestCase):
         other_child_id = aftermath._ladder_client_order_id("exec-other", 0, set())
         self.assertNotEqual(child_ids[0], other_child_id)
 
+    def test_ladder_batch_propagates_and_persists_u64_client_order_ids(self) -> None:
+        """10-child batch must mint unique u64 IDs onto the build payload,
+        persist them before submit, and keep them in journal/child_states."""
+        self.set_account()
+        os.environ["AFTERMATH_SIGNED_TX_DIR"] = str(Path(self.home) / "signed-tx")
+        os.environ["AFTERMATH_SUBMISSION_TRANSPORT"] = "aftermath_api"
+        submit_calls: list = []
+        build_calls: list = []
+        persist_records: list[dict] = []
+        journal_records: list[dict] = []
+        timeline: list[str] = []
+        live_open_orders: list[dict] = []
+        pending_submit_orders: list[dict] = []
+        base_market = "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a"
+        real_persist = aftermath.persist_signed_transaction
+
+        def tracking_persist(record):
+            timeline.append("persist")
+            persist_records.append(dict(record))
+            return real_persist(record)
+
+        def tracking_journal(entry):
+            journal_records.append(json.loads(json.dumps(entry, default=str)))
+
+        def fake_post(credentials, path, payload):
+            if path == "/api/perpetuals/all-markets":
+                return {
+                    "markets": [
+                        {
+                            "objectId": base_market,
+                            "marketParams": {
+                                "baseAssetSymbol": "SOLUSD",
+                                "tickSize": "10000n",
+                                "lotSize": "10000n",
+                                "scalingFactor": 1e-6,
+                                "minOrderUsdValue": 1.0,
+                            },
+                        }
+                    ]
+                }
+            if path == "/api/perpetuals/account/max-order-size":
+                return {"maxOrderSize": "100000000n"}
+            if path == "/api/ccxt/accounts":
+                return [
+                    {"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563", "type": "capability", "accountNumber": "672"},
+                ]
+            if path == "/api/ccxt/myPendingOrders":
+                return list(live_open_orders)
+            if path.startswith("/api/ccxt/build/createOrders"):
+                build_calls.append(payload)
+                orders = payload.get("orders", [])
+                self.assertEqual(len(orders), 10)
+                cids = [str(order.get("clientOrderId") or "") for order in orders]
+                self.assertTrue(all(cid.isdigit() for cid in cids))
+                self.assertTrue(all(0 <= int(cid) <= 2**64 - 1 for cid in cids))
+                self.assertEqual(len(set(cids)), 10)
+                pending_submit_orders[:] = [dict(order) for order in orders]
+                return {
+                    "transactionBytes": base64.b64encode(b"FAKE-TX-BYTES").decode(),
+                    "signingDigest": base64.b64encode(b"deadbeefdeadbeefdeadbeefdeadbeef").decode(),
+                }
+            if path.startswith("/api/ccxt/submit/createOrders"):
+                timeline.append("submit")
+                submit_calls.append(payload)
+                for i, order in enumerate(list(pending_submit_orders)):
+                    live_open_orders.append({
+                        "id": f"B1-{i}",
+                        "price": float(order["price"]),
+                        "remaining": float(order["amount"]),
+                        "side": str(order["side"]),
+                        "clientOrderId": str(order.get("clientOrderId") or ""),
+                        "status": "open",
+                        "symbol": "SOL/USD:USDC",
+                    })
+                return {"digest": "0xBATCH1", "txDigest": "0xBATCH1"}
+            raise AssertionError(f"unexpected POST path: {path}")
+
+        def run_ladder(execution_id: str) -> tuple:
+            build_calls.clear()
+            submit_calls.clear()
+            persist_records.clear()
+            journal_records.clear()
+            timeline.clear()
+            live_open_orders.clear()
+            pending_submit_orders.clear()
+            with mock.patch.dict(os.environ, {
+                "AFTERMATH_LADDER_SUBMISSION_MODE": "batch",
+                "AFTERMATH_LADDER_BATCH_SIZE": "10",
+                "AFTERMATH_LADDER_BATCH_PAUSE_SECONDS": "0",
+                "AFTERMATH_SUBMISSION_TRANSPORT": "aftermath_api",
+            }, clear=False), mock.patch.object(aftermath, "_post_json", side_effect=fake_post), \
+                 mock.patch.object(aftermath, "persist_signed_transaction", side_effect=tracking_persist), \
+                 mock.patch.object(aftermath, "_append_aftermath_write_log", side_effect=tracking_journal), \
+                 mock.patch.object(aftermath, "_balance", return_value=aftermath.make_success(  # type: ignore[attr-defined]
+                     operation="balance", exchange="aftermath", account="main",
+                     balance=aftermath.normalize_balance("100", "USD"),  # type: ignore[attr-defined]
+                 )):
+                response = aftermath.execute({
+                    "operation": "ladder", "account": "main", "symbol": "SOL-PERP", "side": "buy",
+                    "order_count": 10, "total_volume": "10", "start_price": "20", "end_price": "29",
+                    "distribution": "uniform", "dry_run": False, "execution_id": execution_id,
+                })
+            return response, [str(order.get("clientOrderId") or "") for order in build_calls[0]["orders"]]
+
+        response, ids_a = run_ladder("exec-batch-10")
+        self.assertTrue(response.success, msg=str(response))
+        self.assertEqual(timeline, ["persist", "submit"])
+        self.assertEqual(len(build_calls), 1)
+        self.assertEqual(len(submit_calls), 1)
+        expected = [aftermath._ladder_client_order_id("exec-batch-10", idx, set()) for idx in range(10)]
+        # Re-derive with a shared used-set like production.
+        used: set[str] = set()
+        expected = [aftermath._ladder_client_order_id("exec-batch-10", idx, used) for idx in range(10)]
+        self.assertEqual(ids_a, expected)
+        self.assertEqual(len(persist_records), 1)
+        self.assertEqual(persist_records[0].get("client_order_ids"), ids_a)
+        self.assertEqual(persist_records[0].get("child_indices"), list(range(10)))
+        data = response.data if isinstance(response.data, dict) else {}
+        child_states = data.get("child_states") or []
+        self.assertEqual([str(row.get("client_order_id") or "") for row in child_states], ids_a)
+        self.assertEqual((data.get("batches") or [])[0].get("client_order_ids"), ids_a)
+        batch_journals = [row for row in journal_records if row.get("operation") == "ladder_journal" and row.get("batch") == 1]
+        self.assertTrue(batch_journals)
+        journal_ids = [str(row.get("client_order_id") or "") for row in batch_journals[0].get("child_states") or []]
+        self.assertEqual(journal_ids, ids_a)
+        self.assertTrue(all(order.get("clientOrderId") for order in batch_journals[0].get("child_orders") or []))
+
+        _, ids_b = run_ladder("exec-batch-10-other")
+        self.assertNotEqual(ids_a, ids_b)
+        self.assertEqual(len(set(ids_a) & set(ids_b)), 0)
+
+        reused: set[str] = set(ids_a)
+        restored = [{"index": idx, "state": "unsubmitted", "client_order_id": ids_a[idx]} for idx in range(10)]
+        stamped = aftermath._stamp_ladder_child_client_order_ids(
+            "exec-batch-10", restored, [{"chId": "x"} for _ in range(10)], [{} for _ in range(10)], reused,
+        )
+        self.assertEqual(stamped, ids_a)
+
     def test_ladder_build_rejection_accounts_for_failed_and_unsubmitted_children(self) -> None:
         self.set_account()
 
