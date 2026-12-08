@@ -33,6 +33,8 @@ class AftermathAgentTests(unittest.TestCase):
         os.environ["AFTERMATH_DRY_RUN"] = "1"
         Path(self.home, ".env").write_text("", encoding="utf-8")
         aftermath._LADDER_IN_FLIGHT.clear()
+        from plugins.trade.agents._aftermath_sui_transport import _RETRY_AFTER_UNTIL
+        _RETRY_AFTER_UNTIL.clear()
 
     def tearDown(self) -> None:
         for key in list(os.environ):
@@ -1051,7 +1053,8 @@ class AftermathAgentTests(unittest.TestCase):
         self.assertEqual(submit_calls[0][0], "/api/ccxt/submit/cancelOrders")
         # Data carries the digest and verification source.
         data = response.data if isinstance(response.data, dict) else {}
-        self.assertEqual(data.get("transaction_digest"), "0xCANCEL-DIGEST")
+        self.assertTrue(aftermath._looks_like_sui_transaction_digest(str(data.get("transaction_digest") or "")))
+        self.assertNotEqual(data.get("transaction_digest"), "0xCANCEL-DIGEST")
         self.assertEqual(data.get("verified_via"), "/api/ccxt/myPendingOrders")
         # myPendingOrders must be hit twice: once to read, once to verify.
         self.assertEqual(len(captured_order_ids), 2)
@@ -1126,6 +1129,7 @@ class AftermathAgentTests(unittest.TestCase):
         self.set_account()
         submit_calls: list = []
         pending_calls: list = []
+        placed = {"n": 0}
 
         def expected_child_price(start: float, end: float, idx: int, count: int) -> float:
             step = (end - start) / max(count - 1, 1)
@@ -1148,9 +1152,11 @@ class AftermathAgentTests(unittest.TestCase):
                 ]
             if path == "/api/ccxt/myPendingOrders":
                 pending_calls.append(payload)
+                if not placed["n"]:
+                    return []
                 return [
                     {"id": f"L{i}", "price": expected_child_price(20.0, 22.0, i, 3),
-                     "remaining": 1.0, "side": "buy", "status": "open"}
+                     "remaining": 0.2, "side": "buy", "status": "open"}
                     for i in range(3)
                 ]
             if path.startswith("/api/ccxt/build/"):
@@ -1160,6 +1166,7 @@ class AftermathAgentTests(unittest.TestCase):
                 }
             if path.startswith("/api/ccxt/submit/"):
                 submit_calls.append((path, payload))
+                placed["n"] += 1
                 return {"digest": "0xLADDER-DIGEST", "txDigest": "0xLADDER-DIGEST"}
             raise AssertionError(f"unexpected POST path: {path}")
         with mock.patch.object(aftermath, "_post_json", side_effect=fake_post):
@@ -1185,7 +1192,8 @@ class AftermathAgentTests(unittest.TestCase):
         self.assertEqual(len(submit_calls), 1)
         self.assertEqual(submit_calls[0][0], "/api/ccxt/submit/createOrders")
         data = response.data if isinstance(response.data, dict) else {}
-        self.assertEqual(data.get("transaction_digest"), "0xLADDER-DIGEST")
+        self.assertTrue(aftermath._looks_like_sui_transaction_digest(str(data.get("transaction_digest") or "")))
+        self.assertNotEqual(data.get("transaction_digest"), "0xLADDER-DIGEST")
         self.assertEqual(data.get("verified_via"), "/api/ccxt/myPendingOrders")
         # Preview block carries the wizard's expected fields.
         preview = data.get("preview") or {}
@@ -1407,7 +1415,8 @@ class AftermathAgentTests(unittest.TestCase):
         self.assertEqual(data.get("unsubmitted_order_count"), 2)
         self.assertEqual(data.get("failed_order_count"), 0)
         self.assertEqual(data.get("failed_stage"), "submit")
-        self.assertEqual(data.get("transaction_digest"), "0xBATCH1")
+        self.assertTrue(aftermath._looks_like_sui_transaction_digest(str(data.get("transaction_digest") or "")))
+        self.assertNotEqual(data.get("transaction_digest"), "0xBATCH1")
         self.assertEqual(data.get("confirmed_volume"), "5")
         self.assertEqual(data.get("unsubmitted_volume"), "2")
         self.assertEqual(data.get("unknown_volume"), "5")
@@ -1663,6 +1672,125 @@ class AftermathAgentTests(unittest.TestCase):
         self.assertEqual(response.data.get("unsubmitted_order_count"), 2)
         self.assertEqual(response.data.get("confirmed_order_count"), 0)
         self.assertEqual((response.ladder.uncertain_child_count if response.ladder else None), 1)
+
+    def test_ladder_does_not_confirm_preexisting_identical_order(self) -> None:
+        self.set_account()
+        submit_calls: list[dict] = []
+        live_open_orders = [
+            {"id": "pre-existing-1", "price": 20.0, "remaining": 1.0, "side": "buy", "status": "open"}
+        ]
+
+        def fake_post(credentials, path, payload):
+            if path == "/api/perpetuals/all-markets":
+                return {"markets": [{"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
+                                     "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n", "lotSize": "10000n",
+                                                      "scalingFactor": 1e-6, "minOrderUsdValue": 1.0}}]}
+            if path == "/api/ccxt/accounts":
+                return [{"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563", "type": "capability", "accountNumber": "672"}]
+            if path == "/api/perpetuals/account/max-order-size":
+                return {"maxOrderSize": "100000000n"}
+            if path == "/api/ccxt/myPendingOrders":
+                return list(live_open_orders)
+            if path == "/api/ccxt/build/createOrders":
+                return {"transactionBytes": base64.b64encode(b"FAKE-TX-BYTES").decode(),
+                        "signingDigest": base64.b64encode(b"\x11" * 32).decode()}
+            if path == "/api/ccxt/submit/createOrders":
+                submit_calls.append(payload)
+                raise RuntimeError("Aftermath HTTP 502 on /api/ccxt/submit/createOrders: origin_bad_gateway Retry-After: 60")
+            raise AssertionError(f"unexpected POST path: {path}")
+
+        fake_balance = aftermath.make_success(
+            operation="balance", exchange="aftermath", account="main",
+            balance=aftermath.normalize_balance("100", "USD"),
+            portfolio_summary=CanonicalPortfolioSummary(
+                account_value="100", withdrawable="100", margin_used="0",
+                total_position_value="0", unit="USD",
+            ),
+        )
+        with mock.patch.dict(os.environ, {
+            "AFTERMATH_LADDER_SUBMISSION_MODE": "sequential",
+            "AFTERMATH_LADDER_BATCH_PAUSE_SECONDS": "0",
+        }, clear=False), \
+             mock.patch.object(aftermath, "_post_json", side_effect=fake_post), \
+             mock.patch.object(aftermath.time, "sleep", lambda s: None), \
+             mock.patch("plugins.trade.agents._aftermath_sui_transport.time.sleep", lambda s: None), \
+             mock.patch.object(aftermath, "_balance", return_value=fake_balance):
+            response = aftermath.execute({
+                "operation": "ladder", "account": "main", "execution_id": "exec-preexisting",
+                "symbol": "SOL-PERP", "side": "buy", "order_count": 2, "total_volume": "2",
+                "start_price": "20", "end_price": "21", "distribution": "uniform", "dry_run": False,
+            })
+        self.assertEqual(len(submit_calls), 1)
+        self.assertEqual(response.data.get("confirmed_order_count"), 0)
+        self.assertEqual(response.data.get("unknown_order_count"), 1)
+        self.assertEqual(response.data.get("failed_order_count"), 0)
+        self.assertEqual(response.data.get("unsubmitted_order_count"), 1)
+
+    def test_ladder_retry_after_honored_after_successful_reconcile(self) -> None:
+        self.set_account()
+        submit_calls: list[dict] = []
+        slept: list[float] = []
+        live_open_orders: list[dict] = []
+        clock = {"t": 1_000.0}
+
+        def fake_post(credentials, path, payload):
+            if path == "/api/perpetuals/all-markets":
+                return {"markets": [{"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
+                                     "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n", "lotSize": "10000n",
+                                                      "scalingFactor": 1e-6, "minOrderUsdValue": 1.0}}]}
+            if path == "/api/ccxt/accounts":
+                return [{"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563", "type": "capability", "accountNumber": "672"}]
+            if path == "/api/perpetuals/account/max-order-size":
+                return {"maxOrderSize": "100000000n"}
+            if path == "/api/ccxt/myPendingOrders":
+                return list(live_open_orders)
+            if path == "/api/ccxt/build/createOrders":
+                return {"transactionBytes": base64.b64encode(b"FAKE-TX-BYTES").decode(),
+                        "signingDigest": base64.b64encode(b"\x11" * 32).decode()}
+            if path == "/api/ccxt/submit/createOrders":
+                submit_calls.append(payload)
+                if len(submit_calls) == 1:
+                    live_open_orders.append(
+                        {"id": "new-1", "price": 20.0, "remaining": 1.0, "side": "buy", "status": "open",
+                         "clientOrderId": payload.get("clientOrderId")}
+                    )
+                    raise RuntimeError("Aftermath HTTP 502 on /api/ccxt/submit/createOrders Retry-After: 60")
+                live_open_orders.append(
+                    {"id": "new-2", "price": 21.0, "remaining": 1.0, "side": "buy", "status": "open"}
+                )
+                return {"digest": "340281565815736830386520283710126247732"}
+            raise AssertionError(f"unexpected POST path: {path}")
+
+        fake_balance = aftermath.make_success(
+            operation="balance", exchange="aftermath", account="main",
+            balance=aftermath.normalize_balance("100", "USD"),
+            portfolio_summary=CanonicalPortfolioSummary(
+                account_value="100", withdrawable="100", margin_used="0",
+                total_position_value="0", unit="USD",
+            ),
+        )
+
+        def fake_sleep(seconds):
+            slept.append(float(seconds))
+            clock["t"] += float(seconds)
+
+        with mock.patch.dict(os.environ, {
+            "AFTERMATH_LADDER_SUBMISSION_MODE": "sequential",
+            "AFTERMATH_LADDER_BATCH_PAUSE_SECONDS": "0",
+        }, clear=False), \
+             mock.patch.object(aftermath, "_post_json", side_effect=fake_post), \
+             mock.patch("plugins.trade.agents._aftermath_sui_transport.time.monotonic", side_effect=lambda: clock["t"]), \
+             mock.patch("plugins.trade.agents._aftermath_sui_transport.time.sleep", side_effect=fake_sleep), \
+             mock.patch.object(aftermath.time, "sleep", side_effect=fake_sleep), \
+             mock.patch.object(aftermath, "_balance", return_value=fake_balance):
+            response = aftermath.execute({
+                "operation": "ladder", "account": "main", "execution_id": "exec-retry-after",
+                "symbol": "SOL-PERP", "side": "buy", "order_count": 2, "total_volume": "2",
+                "start_price": "20", "end_price": "21", "distribution": "uniform", "dry_run": False,
+            })
+        self.assertGreaterEqual(len(submit_calls), 1)
+        self.assertTrue(any(s >= 59.0 for s in slept), slept)
+        self.assertNotEqual(response.data.get("transaction_digest"), "340281565815736830386520283710126247732")
 
     def test_ladder_resume_skips_confirmed_and_does_not_submit_unknown(self) -> None:
         self.set_account()
@@ -2371,7 +2499,7 @@ class AftermathAgentTests(unittest.TestCase):
             "AFTERMATH_LADDER_BATCH_PAUSE_SECONDS": "2.0",
         }, clear=False), \
              mock.patch.object(aftermath, "_post_json", side_effect=fake_post), \
-             mock.patch.object(aftermath, "_verify_ladder_children", side_effect=lambda creds, ch_id, expected: (len(expected), [{"order_id": f"o{i}"} for i, _ in enumerate(expected)], 1, [])), \
+             mock.patch.object(aftermath, "_verify_ladder_children", side_effect=lambda creds, ch_id, expected, **_kwargs: (len(expected), [{"order_id": f"o{i}"} for i, _ in enumerate(expected)], 1, [])), \
              mock.patch.object(aftermath.time, "sleep", side_effect=lambda s: sleep_calls.append(s)), \
              mock.patch.object(aftermath, "_balance", return_value=aftermath.make_success(  # type: ignore[attr-defined]
                  operation="balance", exchange="aftermath", account="main",

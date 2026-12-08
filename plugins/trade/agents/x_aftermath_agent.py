@@ -52,6 +52,19 @@ from ..canonical import (
 )
 
 from ._sui_signer import SuiSigner, SuiSigningError
+from ._aftermath_sui_transport import (
+    artifact_public_fields,
+    filter_new_live_orders,
+    honor_retry_after,
+    load_signed_transaction,
+    note_retry_after,
+    order_ids_from_live,
+    persist_signed_transaction,
+    signing_digest_b58,
+    submission_transport,
+    sui_intent_signing_digest,
+    sui_transaction_digest_b58,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -844,12 +857,13 @@ def _sui_epoch_info() -> Dict[str, Any]:
     return {"chain_identifier": chain, "epoch": int(epoch)}
 
 
-def _execute_sui_transaction(transaction_data: bytes, signature_b64: str) -> Dict[str, Any]:
+def _execute_sui_transaction(transaction_data: bytes, signature_b64: str | Sequence[str]) -> Dict[str, Any]:
     """Submit a signed Sui transaction via GraphQL executeTransaction.
 
     The schema's ``effects.status`` is the ``ExecutionStatus`` enum, so it is
     selected without a sub-selection.
     """
+    sigs = [signature_b64] if isinstance(signature_b64, str) else [str(s) for s in signature_b64]
     mutation = """
     mutation($tx: Base64!, $sigs: [Base64!]!) {
       executeTransaction(transactionDataBcs: $tx, signatures: $sigs) {
@@ -863,7 +877,7 @@ def _execute_sui_transaction(transaction_data: bytes, signature_b64: str) -> Dic
     """
     body = _sui_graphql(
         mutation,
-        {"tx": b64encode(transaction_data).decode(), "sigs": [signature_b64]},
+        {"tx": b64encode(transaction_data).decode(), "sigs": sigs},
     )
     return body.get("data") or {}
 
@@ -1530,20 +1544,60 @@ def _native_amount_float(value: Any) -> Optional[float]:
     return float(value)
 
 
+def _looks_like_sui_transaction_digest(value: str) -> bool:
+    text = str(value or "").strip()
+    if not text or text.isdigit():
+        return False
+    if len(text) < 20 or len(text) > 64:
+        return False
+    return all(ch in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" for ch in text)
+
+
+def _query_sui_transaction(digest: str) -> Dict[str, Any]:
+    """Look up a transaction by canonical digest. Empty dict means not found / unknown."""
+    digest = str(digest or "").strip()
+    if not digest:
+        return {}
+    query = """
+    query($d: String!) {
+      transaction(digest: $d) {
+        digest
+        effects {
+          status
+          digest
+          executionError { message }
+        }
+      }
+    }
+    """
+    try:
+        body = _sui_graphql(query, {"d": digest})
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Sui transaction lookup failed: %s", type(exc).__name__)
+        return {"lookup_error": type(exc).__name__}
+    data = body.get("data") if isinstance(body, Mapping) else None
+    if not isinstance(data, Mapping):
+        return {}
+    row = data.get("transaction")
+    return dict(row) if isinstance(row, Mapping) else {}
+
+
 def _sign_and_submit(
     credentials: Dict[str, str],
     route_name: str,
     build_payload: Mapping[str, Any],
+    *,
+    persist_meta: Optional[Mapping[str, Any]] = None,
+    allow_execute: bool = True,
 ) -> Dict[str, Any]:
-    """Build a transaction via ``/api/ccxt/build/{route}``, sign the returned
-    ``signingDigest`` with the agent wallet, and submit via
-    ``/api/ccxt/submit/{route}``.
+    """Build via Aftermath, sign locally, persist, then submit on the selected transport.
 
-    Returns ``{submit_path, submit_payload, submit_response}`` where
-    ``submit_payload`` is redacted before being attached to the canonical data.
+    ``allow_execute=False`` stops after persist (nonbroadcast). Live execution of
+    ``sui_direct`` still requires AFTERMATH_SUBMISSION_TRANSPORT=sui_direct.
     """
     build_path = _BUILD_ROUTES[route_name]
     submit_path = _SUBMIT_ROUTES[route_name]
+    honor_retry_after(submit_path)
     build_response = _post_json(credentials, build_path, dict(build_payload))
     if not isinstance(build_response, Mapping):
         raise RuntimeError(f"Aftermath {build_path} returned a non-object response")
@@ -1555,8 +1609,17 @@ def _sign_and_submit(
         )
     try:
         signing_digest = b64decode(signing_digest_b64, validate=False)
+        tx_bytes = b64decode(tx_bytes_b64, validate=False)
     except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"Aftermath signingDigest was not valid base64: {type(exc).__name__}") from exc
+        raise RuntimeError(f"Aftermath signingDigest/transactionBytes were not valid base64: {type(exc).__name__}") from exc
+    local_signing = sui_intent_signing_digest(tx_bytes)
+    if signing_digest != local_signing:
+        logger.debug("Aftermath signingDigest differed from local Sui intent digest of transactionBytes")
+    transaction_digest = sui_transaction_digest_b58(tx_bytes)
+    signing_digest_text = signing_digest_b58(tx_bytes)
+    sender = str((build_payload.get("metadata") or {}).get("sender") or credentials.get("address") or "")
+    if sender and credentials.get("address") and sender.lower() != str(credentials.get("address")).lower():
+        raise RuntimeError("Aftermath build sender does not match the configured agent address")
     sponsor_sig = build_response.get("sponsorSignature")
     try:
         signer = SuiSigner(credentials["private_key"])
@@ -1566,16 +1629,87 @@ def _sign_and_submit(
     signatures: List[str] = (
         [str(sponsor_sig), sender_signature] if sponsor_sig else [sender_signature]
     )
+    transport = submission_transport()
+    artifact = {
+        "execution_id": str((persist_meta or {}).get("execution_id") or ""),
+        "child_indices": list((persist_meta or {}).get("child_indices") or []),
+        "client_order_ids": list((persist_meta or {}).get("client_order_ids") or []),
+        "route_name": route_name,
+        "transport": transport,
+        "sender": sender,
+        "gas_owner": sender,
+        "transaction_digest": transaction_digest,
+        "signing_digest": signing_digest_text,
+        "transaction_bytes": tx_bytes_b64,
+        "signatures": signatures,
+        "sponsor_signature": str(sponsor_sig) if sponsor_sig else "",
+    }
+    persist_path = None
+    public = artifact_public_fields(artifact)
+    if persist_meta is not None or transport == "sui_direct":
+        persist_path = persist_signed_transaction(artifact)
+        public["persist_name"] = persist_path.name
+    if not allow_execute:
+        return {
+            "build_path": build_path,
+            "submit_path": submit_path,
+            "submit_payload": {"transactionBytes": "[REDACTED]", "signatures": []},
+            "submit_response": {"dry_run": True, "transaction_digest": transaction_digest, "signing_digest": signing_digest_text},
+            "transaction_digest": transaction_digest,
+            "signing_digest": signing_digest_text,
+            "transport": transport,
+            "artifact": public,
+            "executed": False,
+        }
     submit_payload = {
         "transactionBytes": tx_bytes_b64,
         "signatures": signatures,
     }
+    if transport == "sui_direct":
+        result = _execute_sui_transaction(tx_bytes, signatures)
+        effects = ((result.get("executeTransaction") or {}) if isinstance(result, Mapping) else {}).get("effects") or {}
+        submit_response = {
+            "transaction_digest": transaction_digest,
+            "signing_digest": signing_digest_text,
+            "effects_status": effects.get("status"),
+            "effects_digest": effects.get("digest"),
+            "digest": transaction_digest,
+            "txDigest": transaction_digest,
+        }
+        return {
+            "build_path": build_path,
+            "submit_path": "sui_graphql_executeTransaction",
+            "submit_payload": {"transactionBytes": "[REDACTED]", "signatures_count": len(signatures)},
+            "submit_response": submit_response,
+            "transaction_digest": transaction_digest,
+            "signing_digest": signing_digest_text,
+            "transport": transport,
+            "artifact": public,
+            "executed": True,
+        }
     submit_response = _post_json(credentials, submit_path, submit_payload)
+    safe_response = dict(submit_response) if isinstance(submit_response, Mapping) else {"value": submit_response}
+    # Never treat an Aftermath order id as a Sui digest.
+    raw_digest = str(safe_response.get("digest") or safe_response.get("txDigest") or "")
+    if not _looks_like_sui_transaction_digest(raw_digest):
+        safe_response["exchange_order_id"] = raw_digest
+        safe_response["digest"] = transaction_digest
+        safe_response["txDigest"] = transaction_digest
+    else:
+        safe_response["digest"] = raw_digest
+        safe_response["txDigest"] = raw_digest
+    safe_response["transaction_digest"] = transaction_digest
+    safe_response["signing_digest"] = signing_digest_text
     return {
         "build_path": build_path,
         "submit_path": submit_path,
         "submit_payload": submit_payload,
-        "submit_response": submit_response,
+        "submit_response": safe_response,
+        "transaction_digest": transaction_digest,
+        "signing_digest": signing_digest_text,
+        "transport": transport,
+        "artifact": public,
+        "executed": True,
     }
 
 
@@ -1624,6 +1758,18 @@ def _new_order(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canon
             verified=False,
             status="dry_run",
         )
+        native = build_response if isinstance(build_response, Mapping) else {}
+        tx_b64 = str(native.get("transactionBytes") or "")
+        signing_b64 = str(native.get("signingDigest") or "")
+        tx_digest = ""
+        sign_digest = ""
+        if tx_b64:
+            try:
+                tx_bytes = b64decode(tx_b64, validate=False)
+                tx_digest = sui_transaction_digest_b58(tx_bytes)
+                sign_digest = signing_digest_b58(tx_bytes)
+            except Exception:  # noqa: BLE001
+                tx_digest = ""
         return _dryrun_success(
             "new_order",
             credentials,
@@ -1632,11 +1778,16 @@ def _new_order(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canon
                 "build_path": _BUILD_ROUTES["createOrders"],
                 "payload": _safe_payload(build_payload),
                 "dry_run_note": "Aftermath transaction was built only; it was not signed or submitted.",
+                "transaction_digest": tx_digest,
+                "signing_digest": sign_digest,
+                "exchange_order_id": None,
             },
             order=result,
         )
-    submit = _sign_and_submit(credentials, "createOrders", build_payload)
+    persist_meta = request.get("persist_meta") if isinstance(request.get("persist_meta"), Mapping) else None
+    submit = _sign_and_submit(credentials, "createOrders", build_payload, persist_meta=persist_meta)
     submit_resp = submit.get("submit_response") if isinstance(submit.get("submit_response"), Mapping) else {}
+    tx_digest = str(submit.get("transaction_digest") or "")
     result = CanonicalOrderResult(
         symbol=display_symbol,
         side=side,
@@ -1647,7 +1798,7 @@ def _new_order(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canon
         submitted_price=str(request.get("price") or "market"),
         verified=True,
         status="submitted",
-        exchange_order_id=str(submit_resp.get("digest") or submit_resp.get("txDigest") or "") or None,
+        exchange_order_id=str(submit_resp.get("exchange_order_id") or "") or None,
     )
     return _live_success(
         "new_order",
@@ -1657,6 +1808,10 @@ def _new_order(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canon
             "build_path": _BUILD_ROUTES["createOrders"],
             "payload": _safe_payload(build_payload),
             "operation": "new_order",
+            "transaction_digest": tx_digest,
+            "signing_digest": str(submit.get("signing_digest") or ""),
+            "exchange_order_id": submit_resp.get("exchange_order_id"),
+            "transport": submit.get("transport"),
         },
         order=result,
     )
@@ -1692,15 +1847,18 @@ def _ladder_distribution_weights(order_count: int, distribution: str) -> List[De
 def _match_ladder_children(
     live: Sequence[Mapping[str, Any]],
     expected_children: Sequence[Mapping[str, Any]],
+    *,
+    exclude_order_ids: Optional[Sequence[str] | set[str]] = None,
 ) -> Tuple[int, List[Dict[str, Any]], List[Mapping[str, Any]]]:
-    """Match expected ladder children against live CCXT open orders.
+    """Match expected ladder children against *newly created* live orders.
 
-    Two orders match if their ``price`` and ``side`` agree and the
-    ``remaining`` size is within one part in 10^6 of the expected size.
-    Returns ``(matched_count, matched_rows, remaining_expected_children)``.
+    Pre-existing exchange order IDs in ``exclude_order_ids`` cannot confirm a
+    newly submitted child, even when price/side/quantity coincide.
     """
     if not expected_children:
         return 0, [], []
+    excluded = {str(x) for x in (exclude_order_ids or []) if str(x).strip()}
+    candidates = filter_new_live_orders(live, excluded) if excluded else list(live)
     matched: List[Dict[str, Any]] = []
     remaining: List[Mapping[str, Any]] = []
     used: set[int] = set()
@@ -1708,27 +1866,36 @@ def _match_ladder_children(
         c_price = _decimal(child.get("price"), "0")
         c_side = str(child.get("side") or "").lower()
         c_size = abs(_decimal(child.get("amount"), "0"))
+        wanted_client = str(child.get("clientOrderId") or child.get("client_order_id") or "").strip()
         matched_row: Optional[Dict[str, Any]] = None
-        for idx, order in enumerate(live):
+        for idx, order in enumerate(candidates):
             if idx in used:
+                continue
+            oid = str(order.get("id") or order.get("orderId") or "").strip()
+            if oid and oid in excluded:
+                continue
+            o_client = str(order.get("clientOrderId") or order.get("client_order_id") or "").strip()
+            if wanted_client and o_client and o_client != wanted_client:
                 continue
             o_side = str(order.get("side") or "").lower()
             if o_side != c_side:
                 continue
             o_price = _decimal(order.get("price"), "0")
-            o_size = abs(_decimal(order.get("remaining"), "0"))
+            o_size = abs(_decimal(order.get("remaining") or order.get("amount") or "0"))
             if o_price == 0 or c_price == 0:
                 continue
             if abs(o_price - c_price) / c_price > Decimal("0.000001"):
                 continue
-            if c_size > 0 and abs(o_size - c_size) / c_size > Decimal("0.01"):
+            if c_size > 0 and o_size > 0 and abs(o_size - c_size) / c_size > Decimal("0.01"):
                 continue
             used.add(idx)
             matched_row = {
-                "order_id": str(order.get("id") or order.get("orderId") or ""),
+                "order_id": oid,
                 "price": str(o_price),
                 "size": str(o_size),
                 "side": o_side,
+                "client_order_id": o_client,
+                "preexisting": False,
             }
             matched.append(matched_row)
             break
@@ -1744,19 +1911,22 @@ def _verify_ladder_children(
     *,
     attempts: int = AFTERMATH_LADDER_VERIFY_ATTEMPTS,
     delay_seconds: float = AFTERMATH_LADDER_VERIFY_DELAY_SECONDS,
+    exclude_order_ids: Optional[Sequence[str] | set[str]] = None,
 ) -> Tuple[int, List[Dict[str, Any]], int, List[Mapping[str, Any]]]:
-    """Poll live open orders until every expected child is visible or timeout.
-
-    Returns ``(matched_count, matched_rows, verify_attempts, remaining)``.
-    """
+    """Poll live open orders until every *new* expected child is visible or timeout."""
     if not ch_id or not expected_children:
         return 0, [], 0, list(expected_children)
+    excluded = list(exclude_order_ids or [])
 
     def _read() -> List[Dict[str, Any]]:
         return _open_orders_for(credentials, ch_id)
 
     def _remaining(live: Any) -> List[Mapping[str, Any]]:
-        _, _, remaining = _match_ladder_children(live if isinstance(live, Sequence) else [], expected_children)
+        _, _, remaining = _match_ladder_children(
+            live if isinstance(live, Sequence) else [],
+            expected_children,
+            exclude_order_ids=excluded,
+        )
         return list(remaining)
 
     verify_attempts, live, remaining = _poll_authoritative_state(
@@ -1765,7 +1935,11 @@ def _verify_ladder_children(
         attempts=attempts,
         delay_seconds=delay_seconds,
     )
-    matched_count, matched_rows, remaining = _match_ladder_children(live if isinstance(live, Sequence) else [], expected_children)
+    matched_count, matched_rows, remaining = _match_ladder_children(
+        live if isinstance(live, Sequence) else [],
+        expected_children,
+        exclude_order_ids=excluded,
+    )
     return matched_count, matched_rows, verify_attempts, list(remaining)
 
 
@@ -2206,6 +2380,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
             batch_expected = [expected_children[i] for i in indices]
             effective_batch_size = 1 if submission_mode == "sequential" else batch_size
             attempted_end = indices[-1]
+            preexisting_ids = order_ids_from_live(_open_orders_for(credentials, ch_id))
             client_order_id = ""
             if submission_mode == "sequential":
                 child_index = indices[0]
@@ -2227,7 +2402,13 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                     "price": batch_orders[0]["price"],
                     "dry_run": False,
                     "client_order_id": client_order_id,
+                    "persist_meta": {
+                        "execution_id": ladder_id,
+                        "child_indices": indices,
+                        "client_order_ids": [client_order_id],
+                    },
                 }
+                honor_retry_after(_SUBMIT_ROUTES["createOrders"])
                 retry_attempt = 0
                 submit_result = None
                 _emit_progress(
@@ -2242,6 +2423,8 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                     first_error = first_error or error_text
                     failed_stage = _aftermath_ladder_failure_stage(error_text)
                     retryable = failed_stage != "build" and _aftermath_ladder_retryable_submit_error(error_text)
+                    if retryable:
+                        note_retry_after(_SUBMIT_ROUTES["createOrders"], error_text)
                     child_states[child_index].update({"state": "unknown" if retryable or failed_stage != "build" else "failed", "client_order_id": client_order_id})
                     _append_aftermath_write_log(
                         {
@@ -2299,7 +2482,9 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                     else:
                         while True:
                             _emit_progress(current_child=child_index + 1, status="reconciling", client_order_id=client_order_id)
-                            accepted, rows, verify_attempts, remaining_expected = _verify_ladder_children(credentials, ch_id, batch_expected)
+                            accepted, rows, verify_attempts, remaining_expected = _verify_ladder_children(
+                                credentials, ch_id, batch_expected, exclude_order_ids=preexisting_ids
+                            )
                             if accepted == len(indices):
                                 submit_result = make_success(
                                     operation="new_order",
@@ -2429,9 +2614,13 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
             submit_response = submit.get("submit_response") if isinstance(submit, Mapping) else None
             digest = ""
             if isinstance(submit_response, Mapping):
-                digest = str(submit_response.get("digest") or submit_response.get("txDigest") or "")
+                candidate = str(submit_response.get("transaction_digest") or submit.get("transaction_digest") or "")
+                if _looks_like_sui_transaction_digest(candidate):
+                    digest = candidate
             last_digest = digest or last_digest
-            accepted, rows, verify_attempts, remaining_expected = _verify_ladder_children(credentials, ch_id, batch_expected)
+            accepted, rows, verify_attempts, remaining_expected = _verify_ladder_children(
+                credentials, ch_id, batch_expected, exclude_order_ids=preexisting_ids
+            )
             matched_rows.extend(rows)
             accepted_total += accepted
             confirmed_rows = rows[:accepted]

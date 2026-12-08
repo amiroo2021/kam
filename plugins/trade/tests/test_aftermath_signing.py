@@ -153,7 +153,9 @@ class SignAndSubmitTests(unittest.TestCase):
         sig = base64.b64decode(body["signatures"][0])
         self.assertEqual(len(sig), 97, "Aftermath submit requires 97-byte Sui UserSignature (flag+sig+pubkey)")
         self.assertEqual(sig[0], 0, "ed25519 flag byte must be 0x00")
-        self.assertEqual(submit["submit_response"]["digest"], "0xSUBMITTEDDIGEST")
+        self.assertEqual(submit["submit_response"]["exchange_order_id"], "0xSUBMITTEDDIGEST")
+        self.assertNotEqual(submit["submit_response"]["digest"], "0xSUBMITTEDDIGEST")
+        self.assertTrue(agent._looks_like_sui_transaction_digest(str(submit["submit_response"]["digest"])))
 
     def test_sponsored_path_uses_sponsor_then_sender_signature(self) -> None:
         """Aftermath may attach a sponsor signature to the build response; the
@@ -179,7 +181,8 @@ class SignAndSubmitTests(unittest.TestCase):
             submit = agent._sign_and_submit(creds, "cancelOrders", {})
         self.assertEqual(len(captured["body"]["signatures"]), 2, "sponsored flow → sponsor + sender")
         self.assertEqual(captured["body"]["signatures"][0], sponsor_sig)
-        self.assertEqual(submit["submit_response"]["digest"], "0xSPONSOREDDIGEST")
+        self.assertEqual(submit["submit_response"]["exchange_order_id"], "0xSPONSOREDDIGEST")
+        self.assertTrue(agent._looks_like_sui_transaction_digest(str(submit["submit_response"]["digest"])))
 
     def test_address_mismatch_is_not_enforced_by_agent(self) -> None:
         """The agent trusts the configured ``AFTERMATH_<ALIAS>_AGENT_ADDRESS``
@@ -196,7 +199,8 @@ class SignAndSubmitTests(unittest.TestCase):
             ),
         ):
             submit = agent._sign_and_submit(creds, "createOrders", {})
-        self.assertEqual(submit["submit_response"]["digest"], "0xOK")
+        self.assertEqual(submit["submit_response"]["exchange_order_id"], "0xOK")
+        self.assertTrue(agent._looks_like_sui_transaction_digest(str(submit["submit_response"]["digest"])))
 
     def test_missing_signing_digest_raises(self) -> None:
         priv = _fresh_suiprivkey()
