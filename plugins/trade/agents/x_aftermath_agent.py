@@ -106,6 +106,14 @@ _KNOWN_MARKET_SYMBOLS: Dict[str, str] = {
 _SYMBOL_TO_MARKET_ID: Dict[str, str] = {symbol: market_id for market_id, symbol in _KNOWN_MARKET_SYMBOLS.items()}
 
 _AFTERMATH_WRITE_LOG_PATH = Path(os.environ.get("AFTERMATH_WRITE_LOG_PATH") or "/root/.hermes/cache/aftermath/aftermath-write-diagnostics.jsonl")
+_LADDER_IN_FLIGHT: set[str] = set()
+_SUI_SIGNED_TX_RESUBMIT_IDEMPOTENT = (
+    "Sui executeTransaction of identical signed TransactionData is digest-idempotent, "
+    "but Aftermath HTTP 502 is returned by the submit proxy and does not leave those "
+    "signed bytes available. Recovery therefore rebuilds a fresh transaction under the "
+    "same child clientOrderId after authoritative reconciliation, and never assumes a "
+    "502 means the first transaction was absent."
+)
 
 
 def _sanitize_write_log_value(value: Any) -> Any:
@@ -383,7 +391,13 @@ def _post_json(credentials: Dict[str, str], path: str, payload: Dict[str, Any]) 
             error_body = exc.read().decode("utf-8", errors="replace")
         except Exception:  # noqa: BLE001
             error_body = ""
-        raise RuntimeError(f"Aftermath HTTP {exc.code} on {path}: {error_body[:500]}") from exc
+        retry_after = ""
+        try:
+            retry_after = str((exc.headers or {}).get("Retry-After") or "").strip()
+        except Exception:  # noqa: BLE001
+            retry_after = ""
+        suffix = f" Retry-After: {retry_after}" if retry_after else ""
+        raise RuntimeError(f"Aftermath HTTP {exc.code} on {path}: {error_body[:500]}{suffix}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Aftermath request failed on {path}: {exc.reason}") from exc
     try:
@@ -1333,9 +1347,10 @@ _SUBMIT_ROUTES: Dict[str, str] = {
 # createOrders PTB at this many child orders and submit multiple PTBs when N>cap.
 AFTERMATH_MAX_ORDERS_PER_PTB: int = 20
 AFTERMATH_LADDER_DEFAULT_BATCH_SIZE: int = 10
-AFTERMATH_LADDER_DEFAULT_BATCH_PAUSE_SECONDS: float = 0.25
+AFTERMATH_LADDER_DEFAULT_BATCH_PAUSE_SECONDS: float = 5.0
 AFTERMATH_LADDER_VERIFY_ATTEMPTS: int = 4
 AFTERMATH_LADDER_VERIFY_DELAY_SECONDS: float = 1.5
+AFTERMATH_LADDER_RETRY_BACKOFF_SECONDS: Tuple[float, float, float] = (15.0, 30.0, 60.0)
 
 
 def _ladder_submission_mode() -> str:
@@ -1390,6 +1405,80 @@ def _aftermath_ladder_failure_stage(error_text: str) -> str:
     if "/api/ccxt/build/" in text or "invalid clientorderid" in text or "error 2026" in text:
         return "build"
     return "submit"
+
+
+def _aftermath_ladder_retryable_submit_error(error_text: str) -> bool:
+    text = (error_text or "").lower()
+    return any(
+        token in text
+        for token in (
+            "http 429",
+            "http 502",
+            "http 503",
+            "http 504",
+            "origin_bad_gateway",
+            "bad gateway",
+            "gateway timeout",
+            "timeout",
+            "timed out",
+            "connection reset",
+            "connection aborted",
+            "temporarily unavailable",
+            "service unavailable",
+            "read timeout",
+            "network is unreachable",
+        )
+    )
+
+
+def _aftermath_retry_backoff_seconds(error_text: str, attempt: int) -> float:
+    match = re.search(r"retry-after[:\s]+(\d+(?:\.\d+)?)", error_text or "", flags=re.I)
+    if match:
+        try:
+            return max(0.0, float(match.group(1)))
+        except ValueError:
+            pass
+    idx = min(max(int(attempt), 0), len(AFTERMATH_LADDER_RETRY_BACKOFF_SECONDS) - 1)
+    return float(AFTERMATH_LADDER_RETRY_BACKOFF_SECONDS[idx])
+
+
+def _aftermath_ladder_emit_progress(callback: Any, **payload: Any) -> None:
+    if not callable(callback):
+        return
+    try:
+        callback(dict(payload))
+    except Exception:  # noqa: BLE001
+        logger.debug("Aftermath ladder progress callback failed", exc_info=True)
+
+
+def _aftermath_ladder_load_journal(execution_id: str) -> List[Dict[str, Any]]:
+    execution_id = str(execution_id or "").strip()
+    if not execution_id:
+        return []
+    records: List[Dict[str, Any]] = []
+    try:
+        with _AFTERMATH_WRITE_LOG_PATH.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if execution_id not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if str(record.get("ladder_id") or record.get("execution_id") or "").strip() != execution_id:
+                    continue
+                if record.get("operation") != "ladder_journal":
+                    continue
+                records.append(record)
+    except FileNotFoundError:
+        return []
+    except Exception:  # noqa: BLE001
+        logger.debug("Aftermath ladder journal load failed", exc_info=True)
+        return []
+    records.sort(key=lambda item: int(item.get("batch") or 0))
+    return records
 
 
 def _build_metadata(credentials: Dict[str, str], *, gas_from_address_balance: bool = True) -> Dict[str, Any]:
@@ -2031,127 +2120,342 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
     verify_attempts = 0
     remaining_expected: List[Mapping[str, Any]] = []
     used_client_order_ids: set[str] = set()
+    progress_callback = request.get("on_progress")
+    if not callable(progress_callback):
+        progress_callback = None
 
-    for plan in batch_plan:
-        batch_no = int(plan["batch"])
-        indices = list(plan["child_indices"])
-        if batch_no > 1 and batch_pause_seconds > 0:
-            time.sleep(batch_pause_seconds)
-        batch_orders = [orders[i] for i in indices]
-        batch_expected = [expected_children[i] for i in indices]
-        effective_batch_size = 1 if submission_mode == "sequential" else batch_size
-        attempted_end = indices[-1]
-        client_order_id = ""
-        if submission_mode == "sequential":
-            child_index = indices[0]
-            client_order_id = _ladder_client_order_id(ladder_id, child_index, used_client_order_ids)
-            batch_payload = {
-                "accountId": _resolve_cap_id(credentials),
-                "deallocateFreeCollateral": False,
-                "metadata": _build_metadata(credentials),
-                "orders": [batch_orders[0]],
-            }
-            child_request: Dict[str, Any] = {
-                "symbol": display_symbol,
-                "side": side,
-                "order_type": "limit",
-                "volume": batch_orders[0]["amount"],
-                "price": batch_orders[0]["price"],
-                "dry_run": False,
-                "client_order_id": client_order_id,
-            }
+    def _emit_progress(**payload: Any) -> None:
+        _aftermath_ladder_emit_progress(
+            progress_callback,
+            placed=accepted_total,
+            total=count,
+            confirmed_volume=str(confirmed_volume),
+            symbol=display_symbol,
+            **payload,
+        )
+
+    resume = bool(request.get("resume"))
+    restored_states = request.get("child_states")
+    if resume and not isinstance(restored_states, list):
+        journal_rows = _aftermath_ladder_load_journal(ladder_id)
+        if journal_rows:
+            restored_states = journal_rows[-1].get("child_states")
+    if resume and isinstance(restored_states, list):
+        for row in restored_states:
+            if not isinstance(row, dict):
+                continue
             try:
-                submit_result = _new_order(credentials, child_request)
-            except Exception as exc:  # noqa: BLE001
-                error_text = str(exc)
-                any_failed = True
-                first_error = first_error or error_text
-                failed_stage = _aftermath_ladder_failure_stage(error_text)
-                child_states[child_index].update({"state": "failed", "client_order_id": client_order_id})
-                if failed_stage == "build":
-                    failed_volume += child_sizes_q[child_index]
-                else:
-                    unknown_volume += child_sizes_q[child_index]
-                batch_record = {
-                    "batch": batch_no,
-                    "requested": len(indices),
-                    "accepted": 0,
-                    "transaction_digest": "",
-                    "verify_attempts": verify_attempts,
-                    "verification_remaining_count": len(remaining_expected),
-                    "error": error_text,
-                    "status": "failed",
-                    "verification_result": "failed" if failed_stage == "build" else "unknown",
-                    "failed_stage": failed_stage,
-                    "build_path": _BUILD_ROUTES["createOrders"],
-                    "submit_path": _SUBMIT_ROUTES["createOrders"],
-                    "build_payload": _safe_payload({**batch_payload, "orders": [{**batch_orders[0], "clientOrderId": client_order_id}]}),
-                    "child_indices": indices,
-                    "child_states": [dict(child_states[i]) for i in indices],
-                    "client_order_ids": [client_order_id],
+                idx = int(row.get("index"))
+            except (TypeError, ValueError):
+                continue
+            if idx < 0 or idx >= count:
+                continue
+            state_name = str(row.get("state") or "").strip()
+            if state_name in {"confirmed", "failed", "unknown", "unsubmitted"}:
+                child_states[idx]["state"] = state_name
+            if row.get("client_order_id"):
+                child_states[idx]["client_order_id"] = str(row.get("client_order_id"))
+                used_client_order_ids.add(str(row.get("client_order_id")))
+            if row.get("order_id"):
+                child_states[idx]["order_id"] = str(row.get("order_id"))
+        accepted_total = sum(1 for child in child_states if child.get("state") == "confirmed")
+        confirmed_volume = sum(
+            (child_sizes_q[idx] for idx, child in enumerate(child_states) if child.get("state") == "confirmed"),
+            Decimal("0"),
+        )
+        unknown_volume = sum(
+            (child_sizes_q[idx] for idx, child in enumerate(child_states) if child.get("state") == "unknown"),
+            Decimal("0"),
+        )
+        failed_volume = sum(
+            (child_sizes_q[idx] for idx, child in enumerate(child_states) if child.get("state") == "failed"),
+            Decimal("0"),
+        )
+
+    if ladder_id in _LADDER_IN_FLIGHT:
+        return make_failure(
+            operation="ladder",
+            exchange=name,
+            account=credentials.get("account", ""),
+            code="LADDER_ALREADY_RUNNING",
+            message="This Aftermath ladder is already executing. Wait for it to finish before confirming again.",
+        )
+    _LADDER_IN_FLIGHT.add(ladder_id)
+
+    try:
+        for plan in batch_plan:
+            batch_no = int(plan["batch"])
+            indices = list(plan["child_indices"])
+            if submission_mode == "sequential":
+                child_index = indices[0]
+                prior_state = str(child_states[child_index].get("state") or "unsubmitted")
+                if prior_state == "confirmed":
+                    continue
+                if prior_state in {"unknown", "failed"}:
+                    any_failed = True
+                    first_error = first_error or (
+                        "Incomplete ladder has uncertain or failed children; those children were not resubmitted."
+                    )
+                    failed_stage = "submit" if prior_state == "unknown" else "build"
+                    break
+            if batch_no > 1 and batch_pause_seconds > 0:
+                time.sleep(batch_pause_seconds)
+            batch_orders = [orders[i] for i in indices]
+            batch_expected = [expected_children[i] for i in indices]
+            effective_batch_size = 1 if submission_mode == "sequential" else batch_size
+            attempted_end = indices[-1]
+            client_order_id = ""
+            if submission_mode == "sequential":
+                child_index = indices[0]
+                client_order_id = str(child_states[child_index].get("client_order_id") or "").strip()
+                if not client_order_id:
+                    client_order_id = _ladder_client_order_id(ladder_id, child_index, used_client_order_ids)
+                child_states[child_index]["client_order_id"] = client_order_id
+                batch_payload = {
+                    "accountId": _resolve_cap_id(credentials),
+                    "deallocateFreeCollateral": False,
+                    "metadata": _build_metadata(credentials),
+                    "orders": [batch_orders[0]],
                 }
-                batch_summaries.append(batch_record)
-                _append_aftermath_write_log(
-                    {
-                        "operation": "ladder_journal",
-                        "ladder_id": ladder_id,
+                child_request: Dict[str, Any] = {
+                    "symbol": display_symbol,
+                    "side": side,
+                    "order_type": "limit",
+                    "volume": batch_orders[0]["amount"],
+                    "price": batch_orders[0]["price"],
+                    "dry_run": False,
+                    "client_order_id": client_order_id,
+                }
+                retry_attempt = 0
+                submit_result = None
+                while True:
+                    _emit_progress(
+                        current_child=child_index + 1,
+                        status="waiting for exchange",
+                        client_order_id=client_order_id,
+                    )
+                    try:
+                        submit_result = _new_order(credentials, child_request)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        error_text = str(exc)
+                        first_error = first_error or error_text
+                        failed_stage = _aftermath_ladder_failure_stage(error_text)
+                        retryable = failed_stage != "build" and _aftermath_ladder_retryable_submit_error(error_text)
+                        child_states[child_index].update({"state": "unknown" if retryable or failed_stage != "build" else "failed", "client_order_id": client_order_id})
+                        _append_aftermath_write_log(
+                            {
+                                "operation": "ladder_journal",
+                                "ladder_id": ladder_id,
+                                "execution_id": ladder_id,
+                                "batch": batch_no,
+                                "batch_size": 1,
+                                "child_indices": indices,
+                                "child_orders": [{**orders[i], "clientOrderId": client_order_id} for i in indices],
+                                "accepted_order_ids": [],
+                                "child_states": [dict(child_states[i]) for i in indices],
+                                "cumulative_confirmed_count": accepted_total,
+                                "cumulative_confirmed_volume": str(confirmed_volume),
+                                "remaining_unsubmitted_count": count - (attempted_end + 1),
+                                "remaining_unsubmitted_volume": str(sum(child_sizes_q[(attempted_end + 1):])),
+                                "transaction_digest": "",
+                                "execution_status": "unknown" if retryable else "failed",
+                                "verification_result": "unknown",
+                                "failed_stage": failed_stage,
+                                "retry_attempt": retry_attempt,
+                                "recovery_note": _SUI_SIGNED_TX_RESUBMIT_IDEMPOTENT,
+                                "request": _safe_payload({**batch_payload, "orders": [{**batch_orders[0], "clientOrderId": client_order_id}]}),
+                                "response": {"error": error_text},
+                            }
+                        )
+                        if failed_stage == "build" or not retryable:
+                            any_failed = True
+                            if failed_stage == "build":
+                                child_states[child_index]["state"] = "failed"
+                                failed_volume += child_sizes_q[child_index]
+                            else:
+                                unknown_volume += child_sizes_q[child_index]
+                            batch_summaries.append(
+                                {
+                                    "batch": batch_no,
+                                    "requested": len(indices),
+                                    "accepted": 0,
+                                    "transaction_digest": "",
+                                    "verify_attempts": verify_attempts,
+                                    "verification_remaining_count": len(remaining_expected),
+                                    "error": error_text,
+                                    "status": "failed",
+                                    "verification_result": "failed" if failed_stage == "build" else "unknown",
+                                    "failed_stage": failed_stage,
+                                    "build_path": _BUILD_ROUTES["createOrders"],
+                                    "submit_path": _SUBMIT_ROUTES["createOrders"],
+                                    "build_payload": _safe_payload({**batch_payload, "orders": [{**batch_orders[0], "clientOrderId": client_order_id}]}),
+                                    "child_indices": indices,
+                                    "child_states": [dict(child_states[i]) for i in indices],
+                                    "client_order_ids": [client_order_id],
+                                }
+                            )
+                            submit_result = None
+                            break
+                        _emit_progress(current_child=child_index + 1, status="reconciling", client_order_id=client_order_id)
+                        accepted, rows, verify_attempts, remaining_expected = _verify_ladder_children(credentials, ch_id, batch_expected)
+                        if accepted == len(indices):
+                            submit_result = make_success(
+                                operation="new_order",
+                                exchange=name,
+                                account=credentials.get("account", ""),
+                                data={"reconciled_after_transient_error": True},
+                            )
+                            object.__setattr__(
+                                submit_result,
+                                "order",
+                                CanonicalOrderResult(
+                                    symbol=display_symbol,
+                                    side=side,
+                                    order_type="limit",
+                                    requested_volume=str(batch_orders[0]["amount"]),
+                                    requested_price=str(batch_orders[0]["price"]),
+                                    submitted_volume=str(batch_orders[0]["amount"]),
+                                    submitted_price=str(batch_orders[0]["price"]),
+                                    verified=True,
+                                    status="submitted",
+                                    exchange_order_id=str((rows[0] or {}).get("order_id") or "") or None,
+                                ),
+                            )
+                            break
+                        if retry_attempt >= 3:
+                            any_failed = True
+                            unknown_volume += child_sizes_q[child_index]
+                            child_states[child_index]["state"] = "unknown"
+                            batch_summaries.append(
+                                {
+                                    "batch": batch_no,
+                                    "requested": len(indices),
+                                    "accepted": 0,
+                                    "transaction_digest": "",
+                                    "verify_attempts": verify_attempts,
+                                    "verification_remaining_count": len(remaining_expected),
+                                    "error": error_text,
+                                    "status": "failed",
+                                    "verification_result": "unknown",
+                                    "failed_stage": failed_stage,
+                                    "build_path": _BUILD_ROUTES["createOrders"],
+                                    "submit_path": _SUBMIT_ROUTES["createOrders"],
+                                    "build_payload": _safe_payload({**batch_payload, "orders": [{**batch_orders[0], "clientOrderId": client_order_id}]}),
+                                    "child_indices": indices,
+                                    "child_states": [dict(child_states[i]) for i in indices],
+                                    "client_order_ids": [client_order_id],
+                                }
+                            )
+                            submit_result = None
+                            break
+                        backoff = _aftermath_retry_backoff_seconds(error_text, retry_attempt)
+                        _emit_progress(
+                            current_child=child_index + 1,
+                            status="retry backoff",
+                            backoff_seconds=backoff,
+                            client_order_id=client_order_id,
+                        )
+                        if backoff > 0:
+                            time.sleep(backoff)
+                        retry_attempt += 1
+                        child_request["client_order_id"] = client_order_id
+                if submit_result is None:
+                    break
+                submit_response = {"digest": str(getattr(getattr(submit_result, "order", None), "exchange_order_id", "") or ""), "txDigest": str(getattr(getattr(submit_result, "order", None), "exchange_order_id", "") or "")}
+                submit = {"submit_response": submit_response}
+            else:
+                batch_payload = {
+                    "accountId": _resolve_cap_id(credentials),
+                    "deallocateFreeCollateral": False,
+                    "metadata": _build_metadata(credentials),
+                    "orders": batch_orders,
+                }
+                try:
+                    submit = _sign_and_submit(credentials, "createOrders", batch_payload)
+                except Exception as exc:  # noqa: BLE001
+                    error_text = str(exc)
+                    any_failed = True
+                    first_error = first_error or error_text
+                    failed_stage = _aftermath_ladder_failure_stage(error_text)
+                    for idx in indices:
+                        child_states[idx]["state"] = "failed" if failed_stage == "build" else "unknown"
+                    if failed_stage == "build":
+                        failed_volume += sum(child_sizes_q[i] for i in indices)
+                    else:
+                        unknown_volume += sum(child_sizes_q[i] for i in indices)
+                    batch_record = {
                         "batch": batch_no,
-                        "batch_size": 1,
-                        "child_indices": indices,
-                        "child_orders": [{**orders[i], "clientOrderId": client_order_id} for i in indices],
-                        "accepted_order_ids": [],
-                        "child_states": [dict(child_states[i]) for i in indices],
-                        "cumulative_confirmed_count": accepted_total,
-                        "cumulative_confirmed_volume": str(confirmed_volume),
-                        "remaining_unsubmitted_count": count - (attempted_end + 1),
-                        "remaining_unsubmitted_volume": str(sum(child_sizes_q[(attempted_end + 1):])),
+                        "requested": len(indices),
+                        "accepted": 0,
                         "transaction_digest": "",
-                        "execution_status": "failed",
+                        "verify_attempts": verify_attempts,
+                        "verification_remaining_count": len(remaining_expected),
+                        "error": error_text,
+                        "status": "failed",
                         "verification_result": "failed" if failed_stage == "build" else "unknown",
                         "failed_stage": failed_stage,
-                        "request": _safe_payload({**batch_payload, "orders": [{**batch_orders[0], "clientOrderId": client_order_id}]}),
-                        "response": {"error": error_text},
+                        "build_path": _BUILD_ROUTES["createOrders"],
+                        "submit_path": _SUBMIT_ROUTES["createOrders"],
+                        "build_payload": _safe_payload(batch_payload),
+                        "child_indices": indices,
+                        "child_states": [dict(child_states[i]) for i in indices],
                     }
-                )
-                break
-            submit_response = {"digest": str(getattr(getattr(submit_result, "order", None), "exchange_order_id", "") or ""), "txDigest": str(getattr(getattr(submit_result, "order", None), "exchange_order_id", "") or "")}
-            submit = {"submit_response": submit_response}
-        else:
-            batch_payload = {
-                "accountId": _resolve_cap_id(credentials),
-                "deallocateFreeCollateral": False,
-                "metadata": _build_metadata(credentials),
-                "orders": batch_orders,
-            }
-            try:
-                submit = _sign_and_submit(credentials, "createOrders", batch_payload)
-            except Exception as exc:  # noqa: BLE001
-                error_text = str(exc)
-                any_failed = True
-                first_error = first_error or error_text
-                failed_stage = _aftermath_ladder_failure_stage(error_text)
-                for idx in indices:
-                    child_states[idx]["state"] = "failed" if failed_stage == "build" else "unknown"
-                if failed_stage == "build":
-                    failed_volume += sum(child_sizes_q[i] for i in indices)
-                else:
-                    unknown_volume += sum(child_sizes_q[i] for i in indices)
+                    batch_summaries.append(batch_record)
+                    _append_aftermath_write_log(
+                        {
+                            "operation": "ladder_journal",
+                            "ladder_id": ladder_id,
+                            "batch": batch_no,
+                            "batch_size": effective_batch_size,
+                            "child_indices": indices,
+                            "child_orders": [orders[i] for i in indices],
+                            "accepted_order_ids": [],
+                            "child_states": [dict(child_states[i]) for i in indices],
+                            "cumulative_confirmed_count": accepted_total,
+                            "cumulative_confirmed_volume": str(confirmed_volume),
+                            "remaining_unsubmitted_count": count - (attempted_end + 1),
+                            "remaining_unsubmitted_volume": str(sum(child_sizes_q[(attempted_end + 1):])),
+                            "transaction_digest": "",
+                            "execution_status": "failed",
+                            "verification_result": "failed" if failed_stage == "build" else "unknown",
+                            "failed_stage": failed_stage,
+                            "request": _safe_payload(batch_payload),
+                            "response": {"error": error_text},
+                        }
+                    )
+                    break
+
+            submit_response = submit.get("submit_response") if isinstance(submit, Mapping) else None
+            digest = ""
+            if isinstance(submit_response, Mapping):
+                digest = str(submit_response.get("digest") or submit_response.get("txDigest") or "")
+            last_digest = digest or last_digest
+            accepted, rows, verify_attempts, remaining_expected = _verify_ladder_children(credentials, ch_id, batch_expected)
+            matched_rows.extend(rows)
+            accepted_total += accepted
+            confirmed_rows = rows[:accepted]
+            if accepted == len(indices):
+                confirmed_volume += sum(child_sizes_q[i] for i in indices)
+                for idx, row in zip(indices, confirmed_rows):
+                    child_states[idx].update({"state": "confirmed", "order_id": row.get("order_id", ""), "client_order_id": client_order_id})
                 batch_record = {
                     "batch": batch_no,
                     "requested": len(indices),
-                    "accepted": 0,
-                    "transaction_digest": "",
+                    "accepted": accepted,
+                    "transaction_digest": digest,
                     "verify_attempts": verify_attempts,
                     "verification_remaining_count": len(remaining_expected),
-                    "error": error_text,
-                    "status": "failed",
-                    "verification_result": "failed" if failed_stage == "build" else "unknown",
-                    "failed_stage": failed_stage,
+                    "status": "submitted",
+                    "verification_result": "verified",
+                    "failed_stage": None,
                     "build_path": _BUILD_ROUTES["createOrders"],
                     "submit_path": _SUBMIT_ROUTES["createOrders"],
                     "build_payload": _safe_payload(batch_payload),
                     "child_indices": indices,
+                    "accepted_order_ids": [row.get("order_id", "") for row in confirmed_rows if row.get("order_id")],
                     "child_states": [dict(child_states[i]) for i in indices],
+                    "client_order_ids": [child_states[i].get("client_order_id", "") for i in indices if child_states[i].get("client_order_id")],
                 }
                 batch_summaries.append(batch_record)
                 _append_aftermath_write_log(
@@ -2162,35 +2466,30 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                         "batch_size": effective_batch_size,
                         "child_indices": indices,
                         "child_orders": [orders[i] for i in indices],
-                        "accepted_order_ids": [],
+                        "accepted_order_ids": [row.get("order_id", "") for row in confirmed_rows if row.get("order_id")],
                         "child_states": [dict(child_states[i]) for i in indices],
                         "cumulative_confirmed_count": accepted_total,
                         "cumulative_confirmed_volume": str(confirmed_volume),
                         "remaining_unsubmitted_count": count - (attempted_end + 1),
                         "remaining_unsubmitted_volume": str(sum(child_sizes_q[(attempted_end + 1):])),
-                        "transaction_digest": "",
-                        "execution_status": "failed",
-                        "verification_result": "failed" if failed_stage == "build" else "unknown",
-                        "failed_stage": failed_stage,
+                        "transaction_digest": digest,
+                        "execution_status": "submitted",
+                        "verification_result": "verified",
+                        "failed_stage": None,
                         "request": _safe_payload(batch_payload),
-                        "response": {"error": error_text},
+                        "response": _sanitize_write_log_value(submit_response if isinstance(submit_response, Mapping) else {"value": submit_response}),
                     }
                 )
-                break
+                continue
 
-        submit_response = submit.get("submit_response") if isinstance(submit, Mapping) else None
-        digest = ""
-        if isinstance(submit_response, Mapping):
-            digest = str(submit_response.get("digest") or submit_response.get("txDigest") or "")
-        last_digest = digest or last_digest
-        accepted, rows, verify_attempts, remaining_expected = _verify_ladder_children(credentials, ch_id, batch_expected)
-        matched_rows.extend(rows)
-        accepted_total += accepted
-        confirmed_rows = rows[:accepted]
-        if accepted == len(indices):
-            confirmed_volume += sum(child_sizes_q[i] for i in indices)
+            any_failed = True
+            failed_stage = "verify"
+            first_error = first_error or (digest or "Aftermath verification did not confirm every child")
+            unknown_volume += sum(child_sizes_q[i] for i in indices[accepted:])
             for idx, row in zip(indices, confirmed_rows):
-                child_states[idx].update({"state": "confirmed", "order_id": row.get("order_id", ""), "client_order_id": client_order_id})
+                child_states[idx].update({"state": "confirmed", "order_id": row.get("order_id", ""), "client_order_id": child_states[idx].get("client_order_id", "")})
+            for idx in indices[accepted:]:
+                child_states[idx]["state"] = "unknown"
             batch_record = {
                 "batch": batch_no,
                 "requested": len(indices),
@@ -2198,9 +2497,9 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                 "transaction_digest": digest,
                 "verify_attempts": verify_attempts,
                 "verification_remaining_count": len(remaining_expected),
-                "status": "submitted",
-                "verification_result": "verified",
-                "failed_stage": None,
+                "status": "partial",
+                "verification_result": "partial",
+                "failed_stage": "verify",
                 "build_path": _BUILD_ROUTES["createOrders"],
                 "submit_path": _SUBMIT_ROUTES["createOrders"],
                 "build_payload": _safe_payload(batch_payload),
@@ -2225,65 +2524,17 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                     "remaining_unsubmitted_count": count - (attempted_end + 1),
                     "remaining_unsubmitted_volume": str(sum(child_sizes_q[(attempted_end + 1):])),
                     "transaction_digest": digest,
-                    "execution_status": "submitted",
-                    "verification_result": "verified",
-                    "failed_stage": None,
+                    "execution_status": "partial",
+                    "verification_result": "partial",
+                    "failed_stage": "verify",
                     "request": _safe_payload(batch_payload),
                     "response": _sanitize_write_log_value(submit_response if isinstance(submit_response, Mapping) else {"value": submit_response}),
                 }
             )
-            continue
+            break
 
-        any_failed = True
-        failed_stage = "verify"
-        first_error = first_error or (digest or "Aftermath verification did not confirm every child")
-        unknown_volume += sum(child_sizes_q[i] for i in indices[accepted:])
-        for idx, row in zip(indices, confirmed_rows):
-            child_states[idx].update({"state": "confirmed", "order_id": row.get("order_id", ""), "client_order_id": child_states[idx].get("client_order_id", "")})
-        for idx in indices[accepted:]:
-            child_states[idx]["state"] = "unknown"
-        batch_record = {
-            "batch": batch_no,
-            "requested": len(indices),
-            "accepted": accepted,
-            "transaction_digest": digest,
-            "verify_attempts": verify_attempts,
-            "verification_remaining_count": len(remaining_expected),
-            "status": "partial",
-            "verification_result": "partial",
-            "failed_stage": "verify",
-            "build_path": _BUILD_ROUTES["createOrders"],
-            "submit_path": _SUBMIT_ROUTES["createOrders"],
-            "build_payload": _safe_payload(batch_payload),
-            "child_indices": indices,
-            "accepted_order_ids": [row.get("order_id", "") for row in confirmed_rows if row.get("order_id")],
-            "child_states": [dict(child_states[i]) for i in indices],
-            "client_order_ids": [child_states[i].get("client_order_id", "") for i in indices if child_states[i].get("client_order_id")],
-        }
-        batch_summaries.append(batch_record)
-        _append_aftermath_write_log(
-            {
-                "operation": "ladder_journal",
-                "ladder_id": ladder_id,
-                "batch": batch_no,
-                "batch_size": effective_batch_size,
-                "child_indices": indices,
-                "child_orders": [orders[i] for i in indices],
-                "accepted_order_ids": [row.get("order_id", "") for row in confirmed_rows if row.get("order_id")],
-                "child_states": [dict(child_states[i]) for i in indices],
-                "cumulative_confirmed_count": accepted_total,
-                "cumulative_confirmed_volume": str(confirmed_volume),
-                "remaining_unsubmitted_count": count - (attempted_end + 1),
-                "remaining_unsubmitted_volume": str(sum(child_sizes_q[(attempted_end + 1):])),
-                "transaction_digest": digest,
-                "execution_status": "partial",
-                "verification_result": "partial",
-                "failed_stage": "verify",
-                "request": _safe_payload(batch_payload),
-                "response": _sanitize_write_log_value(submit_response if isinstance(submit_response, Mapping) else {"value": submit_response}),
-            }
-        )
-        break
+    finally:
+        _LADDER_IN_FLIGHT.discard(ladder_id)
 
     confirmed_count = sum(1 for child in child_states if child.get("state") == "confirmed")
     unknown_count = sum(1 for child in child_states if child.get("state") == "unknown")

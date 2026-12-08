@@ -94,6 +94,8 @@ BUTTON_LADDER_UNIFORM = ("Uniform", "distribution:uniform")
 BUTTON_LADDER_BUY = ("Buy", "side:buy")
 BUTTON_LADDER_SELL = ("Sell", "side:sell")
 BUTTON_LADDER_CONFIRM = ("✅ Confirm", "confirm")
+BUTTON_LADDER_INSPECT = ("Inspect incomplete ladder", "inspect")
+BUTTON_LADDER_RESUME = ("Resume unsubmitted", "resume")
 # Trade 2.0 — instrument resolution confirm / failure actions.
 BUTTON_RESOLVE_AGREE = ("Agree", "resolve:agree")
 BUTTON_RESOLVE_OTHER = ("Other...", "resolve:other")
@@ -596,13 +598,15 @@ class TradeWizard:
             return self._handle_ladder_side(chat_key, suffix)
         if state.state == "ladder_confirm":
             return self._handle_ladder_confirm(chat_key, suffix)
-        if state.state == "ladder_submitting" and state.exchange in {"pacifica", "lighter"}:
+        if state.state == "ladder_submitting" and state.exchange in {"pacifica", "lighter", "aftermath"}:
             # A duplicate Telegram Confirm must not create a second ladder.
-            venue = "Pacifica" if state.exchange == "pacifica" else "Lighter"
+            venue = {"pacifica": "Pacifica", "lighter": "Lighter"}.get(state.exchange or "", "Aftermath")
             return Screen(text=f"{venue} ladder already submitting; wait for its result.",
                           buttons=[], state="ladder_submitting")
         if state.state == "ladder_result":
             return self._handle_ladder_result(chat_key, suffix)
+        if state.state == "ladder_inspect":
+            return self._handle_aftermath_incomplete_ladder(chat_key, suffix)
         if state.state == "cancel_orders":
             return self._handle_cancel_orders(chat_key, suffix)
         if state.state == "cancel_group":
@@ -770,6 +774,8 @@ class TradeWizard:
                     )
                 )
             rows.append(row)
+        if state.exchange == "aftermath" and isinstance(state.ladder.get("incomplete"), dict):
+            rows.append([_button_row(*BUTTON_LADDER_INSPECT)])
         rows.append([_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)])
         return Screen(
             text=(
@@ -790,6 +796,10 @@ class TradeWizard:
         if suffix == "back":
             state.account = None
             return self._render_select_account(chat_key)
+        if suffix == "inspect" and state.exchange == "aftermath":
+            return self._render_aftermath_incomplete_ladder(chat_key)
+        if suffix == "resume" and state.exchange == "aftermath":
+            return self._handle_ladder_confirm(chat_key, "resume")
         if not suffix.startswith("action:"):
             return self._render_action(chat_key)
         action = suffix[len("action:"):].strip()
@@ -2833,11 +2843,20 @@ class TradeWizard:
         if suffix == "exit":
             self.reset(chat_key)
             return Screen(text="Trade closed.", buttons=[], state="closed")
-        if suffix != "confirm":
+        if suffix != "confirm" and suffix != "resume":
             return self._render_ladder_confirm(chat_key)
         state = self._state_for(chat_key)
-        total_volume = state.ladder.get("total_volume") or ""
-        execution_id = str(state.ladder.get("execution_id") or "").strip()
+        if suffix == "resume":
+            incomplete = state.ladder.get("incomplete") if isinstance(state.ladder.get("incomplete"), dict) else state.ladder
+            unknown = int((incomplete or {}).get("unknown_order_count") or 0)
+            if unknown > 0:
+                return Screen(
+                    text="Cannot resume: one or more children remain uncertain. Reconcile them before submitting anything else.",
+                    buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
+                    state="ladder_result",
+                )
+        total_volume = state.ladder.get("total_volume") or (state.ladder.get("incomplete") or {}).get("requested_volume") or ""
+        execution_id = str(state.ladder.get("execution_id") or (state.ladder.get("incomplete") or {}).get("execution_id") or "").strip()
         if not execution_id:
             import uuid as _uuid
             execution_id = _uuid.uuid4().hex
@@ -2856,20 +2875,30 @@ class TradeWizard:
             "execution_id": execution_id,
             "dry_run": False,
         }
+        if suffix == "resume":
+            request["resume"] = True
+            incomplete = state.ladder.get("incomplete") if isinstance(state.ladder.get("incomplete"), dict) else {}
+            if incomplete.get("child_states"):
+                request["child_states"] = incomplete.get("child_states")
+            for key in ("symbol", "side", "distribution", "order_count", "total_volume", "start_price", "end_price"):
+                if not request.get(key):
+                    request[key] = incomplete.get(key) or state.ladder.get(key) or ""
+        if callable(state.ladder.get("on_progress")):
+            request["on_progress"] = state.ladder.get("on_progress")
         if state.ladder.get("volume_step_lots"):
             request["size_increment"] = state.ladder.get("volume_step_lots")
         if state.ladder.get("total_volume_underlying"):
             request["total_volume_underlying"] = state.ladder.get("total_volume_underlying")
             request["volume_unit"] = state.ladder.get("qty_unit") or ""
             request["contract_size"] = state.ladder.get("contract_size") or ""
-        if state.exchange in {"pacifica", "lighter"}:
+        if state.exchange in {"pacifica", "lighter", "aftermath"}:
             # Mark before calling the blocking desk: concurrent Confirm
             # callbacks see the in-flight state instead of submitting twice.
             state.state = "ladder_submitting"
         try:
             response: CanonicalResponse = self._desk.execute(request)
         except Exception:
-            if state.exchange in {"pacifica", "lighter"}:
+            if state.exchange in {"pacifica", "lighter", "aftermath"}:
                 state.state = "ladder_result"
             raise
         state.state = "ladder_result"
@@ -3033,23 +3062,99 @@ class TradeWizard:
         else:
             error = response.error
             lines.extend(_render_error_lines(error, "Ladder submission failed."))
+        if response.exchange == "aftermath":
+            incomplete = dict(data) if isinstance(data, dict) else {}
+            if ladder_obj is not None:
+                incomplete.setdefault("requested_order_count", ladder_obj.requested_order_count)
+                incomplete.setdefault("confirmed_order_count", ladder_obj.accepted_child_count)
+                incomplete.setdefault("unknown_order_count", ladder_obj.uncertain_child_count)
+                incomplete.setdefault("failed_order_count", ladder_obj.rejected_child_count)
+                incomplete.setdefault("unsubmitted_order_count", ladder_obj.not_attempted_child_count)
+                incomplete.setdefault("requested_volume", ladder_obj.requested_volume)
+                incomplete.setdefault("confirmed_volume", ladder_obj.submitted_volume)
+            incomplete["symbol"] = state.ladder.get("symbol") or incomplete.get("symbol")
+            incomplete["side"] = state.ladder.get("side") or incomplete.get("side")
+            incomplete["distribution"] = state.ladder.get("distribution") or incomplete.get("distribution")
+            incomplete["order_count"] = state.ladder.get("order_count") or incomplete.get("requested_order_count")
+            incomplete["total_volume"] = state.ladder.get("total_volume") or incomplete.get("requested_volume")
+            incomplete["start_price"] = state.ladder.get("start_price")
+            incomplete["end_price"] = state.ladder.get("end_price")
+            incomplete["execution_id"] = execution_id
+            state.ladder["execution_id"] = execution_id
+            state.ladder["incomplete"] = incomplete
+        buttons = [[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]]
+        if response.exchange == "aftermath":
+            incomplete = state.ladder.get("incomplete") if isinstance(state.ladder.get("incomplete"), dict) else {}
+            unknown = int(incomplete.get("unknown_order_count") or 0)
+            unsubmitted = int(incomplete.get("unsubmitted_order_count") or 0)
+            buttons.append([_button_row(*BUTTON_LADDER_INSPECT)])
+            if unknown == 0 and unsubmitted > 0:
+                buttons.append([_button_row(*BUTTON_LADDER_RESUME)])
         return Screen(
             text="\n".join(lines).rstrip(),
-            buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
+            buttons=buttons,
             state="ladder_result",
         )
 
     def _handle_ladder_result(self, chat_key: Tuple[Any, ...], suffix: str) -> Screen:
         """Back from ladder result goes to the account action menu (not full restart)."""
+        if suffix == "inspect":
+            return self._render_aftermath_incomplete_ladder(chat_key)
+        if suffix == "resume":
+            return self._handle_ladder_confirm(chat_key, "resume")
         if suffix == "back":
             state = self._state_for(chat_key)
+            incomplete = state.ladder.get("incomplete") if isinstance(state.ladder.get("incomplete"), dict) else None
+            execution_id = state.ladder.get("execution_id")
             state.ladder.clear()
             state.flow = None
+            if incomplete:
+                state.ladder["incomplete"] = incomplete
+                if execution_id:
+                    state.ladder["execution_id"] = execution_id
             return self._render_action(chat_key)
         if suffix == "exit":
             self.reset(chat_key)
             return Screen(text="Trade closed.", buttons=[], state="closed")
         return self._render_action(chat_key)
+
+    def _render_aftermath_incomplete_ladder(self, chat_key: Tuple[Any, ...]) -> Screen:
+        state = self._state_for(chat_key)
+        state.state = "ladder_inspect"
+        data = state.ladder.get("incomplete") if isinstance(state.ladder.get("incomplete"), dict) else {}
+        unknown = int(data.get("unknown_order_count") or 0)
+        unsubmitted = int(data.get("unsubmitted_order_count") or 0)
+        lines = [
+            "Aftermath incomplete ladder",
+            "",
+            f"Ladder ID: {data.get('ladder_id') or data.get('execution_id') or state.ladder.get('execution_id') or '—'}",
+            f"Symbol: {data.get('symbol') or state.symbol or '—'}",
+            f"Side: {data.get('side') or '—'}",
+            f"Distribution: {data.get('distribution') or '—'}",
+            f"Requested: {data.get('requested_order_count') or data.get('order_count') or '—'} / {data.get('requested_volume') or data.get('total_volume') or '—'}",
+            f"Confirmed: {data.get('confirmed_order_count') or 0} / {data.get('confirmed_volume') or '0'}",
+            f"Unknown: {unknown} / {data.get('unknown_volume') or '0'}",
+            f"Failed: {data.get('failed_order_count') or 0} / {data.get('failed_volume') or '0'}",
+            f"Unsubmitted: {unsubmitted} / {data.get('unsubmitted_volume') or '0'}",
+            f"Remaining quantity: {data.get('unsubmitted_volume') or '0'}",
+        ]
+        if unknown:
+            lines.append("")
+            lines.append("Unknown children will not be submitted. Resume is blocked until they are reconciled.")
+        buttons = [[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]]
+        if unknown == 0 and unsubmitted > 0:
+            buttons.append([_button_row(*BUTTON_LADDER_RESUME)])
+        return Screen(text="\n".join(lines), buttons=buttons, state="ladder_inspect")
+
+    def _handle_aftermath_incomplete_ladder(self, chat_key: Tuple[Any, ...], suffix: str) -> Screen:
+        if suffix == "back":
+            return self._render_action(chat_key)
+        if suffix == "resume":
+            return self._handle_ladder_confirm(chat_key, "resume")
+        if suffix == "exit":
+            self.reset(chat_key)
+            return Screen(text="Trade closed.", buttons=[], state="closed")
+        return self._render_aftermath_incomplete_ladder(chat_key)
 
     def _render_cancel_orders(self, chat_key: Tuple[Any, ...], refresh: bool) -> Screen:
         state = self._state_for(chat_key)
@@ -5670,6 +5775,109 @@ async def _edit_query_text(query: Any, text: str, keyboard: Any = None) -> None:
         pass
 
 
+def _aftermath_ladder_progress_text(payload: Optional[Mapping[str, Any]] = None) -> str:
+    info = dict(payload or {})
+    placed = info.get("placed") or 0
+    total = info.get("total") or 0
+    volume = info.get("confirmed_volume") or "0"
+    current = info.get("current_child") or (int(placed) + 1 if total else 0)
+    status = str(info.get("status") or "waiting for exchange")
+    symbol = str(info.get("symbol") or "BTC")
+    backoff = info.get("backoff_seconds")
+    lines = [
+        f"Placing ladder: {placed}/{total}",
+        f"Confirmed volume: {volume} {symbol}",
+        f"Current child: {current}",
+        f"Status: {status}",
+    ]
+    if backoff:
+        lines.append(f"Backoff: {backoff}s")
+    return "\n".join(lines)
+
+
+async def _dispatch_aftermath_ladder_in_background(
+    adapter: Any, query: Any, chat_key: Tuple[Any, ...], suffix: str
+) -> None:
+    state = _WIZARD._state_for(chat_key)
+    if getattr(state, "state", None) == "ladder_submitting" or state.ladder.get("in_flight"):
+        await _edit_query_text(query, "⏳ Aftermath ladder already submitting; wait for its result.")
+        return
+    state.ladder["in_flight"] = True
+    await _edit_query_text(query, _aftermath_ladder_progress_text({"status": "waiting for exchange"}), None)
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    def on_progress(info: Any) -> None:
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, dict(info or {}))
+        except Exception:
+            pass
+
+    state.ladder["on_progress"] = on_progress
+
+    async def _job() -> None:
+        last = 0.0
+        pump_task: Optional[asyncio.Task[Any]] = None
+
+        async def _pump() -> None:
+            nonlocal last
+            while True:
+                info = await queue.get()
+                if info is None:
+                    return
+                now = time.monotonic()
+                if now - last < _CANCEL_PROGRESS_MIN_INTERVAL_S:
+                    continue
+                last = now
+                await _edit_query_text(query, _aftermath_ladder_progress_text(info))
+
+        pump_task = asyncio.create_task(_pump())
+        screen: Optional[Screen] = None
+        try:
+            screen = await asyncio.to_thread(_WIZARD.handle_callback, chat_key, suffix)
+        except Exception:
+            logger.exception("trade wizard: background Aftermath ladder failed")
+        finally:
+            try:
+                await queue.put(None)
+                if pump_task is not None:
+                    await asyncio.wait_for(pump_task, timeout=2)
+            except Exception:
+                if pump_task is not None:
+                    pump_task.cancel()
+            state.ladder.pop("on_progress", None)
+            state.ladder["in_flight"] = False
+        if screen is None:
+            await _edit_query_text(query, "❌ Aftermath ladder failed.")
+            return
+        from plugins.platforms.telegram.adapter import InlineKeyboardButton, InlineKeyboardMarkup
+        rows = []
+        for row in screen.buttons:
+            button_row = []
+            for btn in row:
+                if not isinstance(btn, dict):
+                    continue
+                label = str(btn.get("text", ""))
+                suffix_data = str(btn.get("callback_data", ""))
+                if not label or not suffix_data:
+                    continue
+                button_row.append(InlineKeyboardButton(label, callback_data=f"trade:{suffix_data}"))
+            if button_row:
+                rows.append(button_row)
+        keyboard = InlineKeyboardMarkup(rows) if rows else None
+        try:
+            await query.edit_message_text(text=screen.text, reply_markup=keyboard)
+        except Exception:
+            query_message = getattr(query, "message", None)
+            chat_id = _chat_id_from_message(query_message)
+            if chat_id is not None:
+                metadata = _metadata_from_message(query_message)
+                await _send_screen(adapter, str(chat_id), screen, metadata=metadata)
+
+    asyncio.create_task(_job())
+
+
 async def _dispatch_cancel_group_in_background(adapter: Any, query: Any, chat_key: Tuple[Any, ...]) -> None:
     """Ack + ⏳ immediately; run cancel off the Telegram update path."""
     state = _WIZARD._state_for(chat_key)
@@ -5816,10 +6024,18 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
             return
 
         # ladder_confirm + confirm → show progress before the long write.
-        if suffix == "confirm":
+        if suffix in {"confirm", "resume"}:
             try:
                 state = _WIZARD._state_for(chat_key)
-                if getattr(state, "state", None) == "ladder_confirm":
+                current = getattr(state, "state", None)
+                if (
+                    state.exchange == "aftermath"
+                    and suffix in {"confirm", "resume"}
+                    and current in {"ladder_confirm", "ladder_result", "ladder_inspect", "action"}
+                ):
+                    await _dispatch_aftermath_ladder_in_background(adapter, query, chat_key, suffix)
+                    return
+                if suffix == "confirm" and current == "ladder_confirm":
                     await query.edit_message_text(
                         text=(
                             "⏳ Submitting ladder…\n"
@@ -5828,7 +6044,7 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
                         ),
                         reply_markup=None,
                     )
-                elif getattr(state, "state", None) == "cancel_group_confirm":
+                elif suffix == "confirm" and current == "cancel_group_confirm":
                     await _dispatch_cancel_group_in_background(adapter, query, chat_key)
                     return
             except Exception:
