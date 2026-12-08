@@ -1546,12 +1546,13 @@ class AftermathAgentTests(unittest.TestCase):
         self.assertEqual((response.ladder.accepted_child_count if response.ladder else None), 1)
         self.assertEqual((response.ladder.uncertain_child_count if response.ladder else None), 0)
 
-    def test_ladder_sequential_502_retries_same_client_order_id_then_confirms(self) -> None:
+    def test_ladder_sequential_502_does_not_resubmit_when_unseen_then_confirms_on_delayed_readback(self) -> None:
         self.set_account()
         build_calls: list[dict] = []
         submit_calls: list[dict] = []
         slept: list[float] = []
         live_open_orders: list[dict] = []
+        verify_calls = {"n": 0}
 
         def fake_post(credentials, path, payload):
             if path == "/api/perpetuals/all-markets":
@@ -1570,16 +1571,15 @@ class AftermathAgentTests(unittest.TestCase):
                         "signingDigest": base64.b64encode(b"\x11" * 32).decode()}
             if path == "/api/ccxt/submit/createOrders":
                 submit_calls.append(payload)
-                if len(submit_calls) == 1:
-                    raise RuntimeError("Aftermath HTTP 502 on /api/ccxt/submit/createOrders: origin_bad_gateway")
-                live_open_orders.append({"id": "live-retry", "price": 20.0, "remaining": 1.0, "side": "buy", "status": "open"})
-                return {"digest": "0xRETRY", "txDigest": "0xRETRY"}
+                raise RuntimeError("Aftermath HTTP 502 on /api/ccxt/submit/createOrders: origin_bad_gateway")
             raise AssertionError(f"unexpected POST path: {path}")
 
         def verify(credentials, ch_id, expected_children, **_kwargs):
-            if live_open_orders:
-                return 1, [{"order_id": "live-retry", "price": "20", "size": "1", "side": "buy"}], 1, []
-            return 0, [], 1, list(expected_children)
+            verify_calls["n"] += 1
+            if verify_calls["n"] == 1:
+                return 0, [], 1, list(expected_children)
+            live_open_orders.append({"id": "delayed-1", "price": 20.0, "remaining": 1.0, "side": "buy", "status": "open"})
+            return 1, [{"order_id": "delayed-1", "price": "20", "size": "1", "side": "buy"}], 1, []
 
         fake_balance = aftermath.make_success(
             operation="balance", exchange="aftermath", account="main",
@@ -1604,10 +1604,11 @@ class AftermathAgentTests(unittest.TestCase):
             })
         self.assertTrue(response.success, msg=str(response))
         self.assertEqual(slept, [15.0])
-        self.assertEqual(len(submit_calls), 2)
-        self.assertEqual(build_calls[0]["orders"][0]["clientOrderId"], build_calls[1]["orders"][0]["clientOrderId"])
+        self.assertEqual(len(submit_calls), 1)
+        self.assertEqual(len(build_calls), 1)
         self.assertEqual(response.data.get("unknown_order_count"), 0)
         self.assertEqual(response.data.get("failed_order_count"), 0)
+        self.assertEqual(response.data.get("confirmed_order_count"), 1)
 
     def test_ladder_sequential_persistent_502_stops_unknown_not_failed(self) -> None:
         self.set_account()
@@ -1656,7 +1657,7 @@ class AftermathAgentTests(unittest.TestCase):
             })
         self.assertFalse(response.success)
         self.assertEqual(slept, [15.0, 30.0, 60.0])
-        self.assertEqual(len(submit_calls), 4)
+        self.assertEqual(len(submit_calls), 1)
         self.assertEqual(response.data.get("unknown_order_count"), 1)
         self.assertEqual(response.data.get("failed_order_count"), 0)
         self.assertEqual(response.data.get("unsubmitted_order_count"), 2)

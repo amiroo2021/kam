@@ -110,9 +110,11 @@ _LADDER_IN_FLIGHT: set[str] = set()
 _SUI_SIGNED_TX_RESUBMIT_IDEMPOTENT = (
     "Sui executeTransaction of identical signed TransactionData is digest-idempotent, "
     "but Aftermath HTTP 502 is returned by the submit proxy and does not leave those "
-    "signed bytes available. Recovery therefore rebuilds a fresh transaction under the "
-    "same child clientOrderId after authoritative reconciliation, and never assumes a "
-    "502 means the first transaction was absent."
+    "signed bytes available. Aftermath clientOrderId is a caller tag scoped to "
+    "(marketId, accountId) and is not unique on-chain, so it is not an idempotency key. "
+    "After an ambiguous submit without a digest, only an authoritative open-order match "
+    "may confirm the child. Absence from open orders or history does not authorize a "
+    "fresh submission."
 )
 
 
@@ -1477,7 +1479,7 @@ def _aftermath_ladder_load_journal(execution_id: str) -> List[Dict[str, Any]]:
     except Exception:  # noqa: BLE001
         logger.debug("Aftermath ladder journal load failed", exc_info=True)
         return []
-    records.sort(key=lambda item: int(item.get("batch") or 0))
+    records.sort(key=lambda item: str(item.get("utc_timestamp") or ""))
     return records
 
 
@@ -2228,138 +2230,136 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                 }
                 retry_attempt = 0
                 submit_result = None
-                while True:
-                    _emit_progress(
-                        current_child=child_index + 1,
-                        status="waiting for exchange",
-                        client_order_id=client_order_id,
+                _emit_progress(
+                    current_child=child_index + 1,
+                    status="waiting for exchange",
+                    client_order_id=client_order_id,
+                )
+                try:
+                    submit_result = _new_order(credentials, child_request)
+                except Exception as exc:  # noqa: BLE001
+                    error_text = str(exc)
+                    first_error = first_error or error_text
+                    failed_stage = _aftermath_ladder_failure_stage(error_text)
+                    retryable = failed_stage != "build" and _aftermath_ladder_retryable_submit_error(error_text)
+                    child_states[child_index].update({"state": "unknown" if retryable or failed_stage != "build" else "failed", "client_order_id": client_order_id})
+                    _append_aftermath_write_log(
+                        {
+                            "operation": "ladder_journal",
+                            "ladder_id": ladder_id,
+                            "execution_id": ladder_id,
+                            "batch": batch_no,
+                            "batch_size": 1,
+                            "child_indices": indices,
+                            "child_orders": [{**orders[i], "clientOrderId": client_order_id} for i in indices],
+                            "accepted_order_ids": [],
+                            "child_states": [dict(child_states[i]) for i in indices],
+                            "cumulative_confirmed_count": accepted_total,
+                            "cumulative_confirmed_volume": str(confirmed_volume),
+                            "remaining_unsubmitted_count": count - (attempted_end + 1),
+                            "remaining_unsubmitted_volume": str(sum(child_sizes_q[(attempted_end + 1):])),
+                            "transaction_digest": "",
+                            "execution_status": "unknown" if retryable else "failed",
+                            "verification_result": "unknown",
+                            "failed_stage": failed_stage,
+                            "retry_attempt": retry_attempt,
+                            "recovery_note": _SUI_SIGNED_TX_RESUBMIT_IDEMPOTENT,
+                            "request": _safe_payload({**batch_payload, "orders": [{**batch_orders[0], "clientOrderId": client_order_id}]}),
+                            "response": {"error": error_text},
+                        }
                     )
-                    try:
-                        submit_result = _new_order(credentials, child_request)
-                        break
-                    except Exception as exc:  # noqa: BLE001
-                        error_text = str(exc)
-                        first_error = first_error or error_text
-                        failed_stage = _aftermath_ladder_failure_stage(error_text)
-                        retryable = failed_stage != "build" and _aftermath_ladder_retryable_submit_error(error_text)
-                        child_states[child_index].update({"state": "unknown" if retryable or failed_stage != "build" else "failed", "client_order_id": client_order_id})
-                        _append_aftermath_write_log(
+                    if failed_stage == "build" or not retryable:
+                        any_failed = True
+                        if failed_stage == "build":
+                            child_states[child_index]["state"] = "failed"
+                            failed_volume += child_sizes_q[child_index]
+                        else:
+                            unknown_volume += child_sizes_q[child_index]
+                        batch_summaries.append(
                             {
-                                "operation": "ladder_journal",
-                                "ladder_id": ladder_id,
-                                "execution_id": ladder_id,
                                 "batch": batch_no,
-                                "batch_size": 1,
-                                "child_indices": indices,
-                                "child_orders": [{**orders[i], "clientOrderId": client_order_id} for i in indices],
-                                "accepted_order_ids": [],
-                                "child_states": [dict(child_states[i]) for i in indices],
-                                "cumulative_confirmed_count": accepted_total,
-                                "cumulative_confirmed_volume": str(confirmed_volume),
-                                "remaining_unsubmitted_count": count - (attempted_end + 1),
-                                "remaining_unsubmitted_volume": str(sum(child_sizes_q[(attempted_end + 1):])),
+                                "requested": len(indices),
+                                "accepted": 0,
                                 "transaction_digest": "",
-                                "execution_status": "unknown" if retryable else "failed",
-                                "verification_result": "unknown",
+                                "verify_attempts": verify_attempts,
+                                "verification_remaining_count": len(remaining_expected),
+                                "error": error_text,
+                                "status": "failed",
+                                "verification_result": "failed" if failed_stage == "build" else "unknown",
                                 "failed_stage": failed_stage,
-                                "retry_attempt": retry_attempt,
-                                "recovery_note": _SUI_SIGNED_TX_RESUBMIT_IDEMPOTENT,
-                                "request": _safe_payload({**batch_payload, "orders": [{**batch_orders[0], "clientOrderId": client_order_id}]}),
-                                "response": {"error": error_text},
+                                "build_path": _BUILD_ROUTES["createOrders"],
+                                "submit_path": _SUBMIT_ROUTES["createOrders"],
+                                "build_payload": _safe_payload({**batch_payload, "orders": [{**batch_orders[0], "clientOrderId": client_order_id}]}),
+                                "child_indices": indices,
+                                "child_states": [dict(child_states[i]) for i in indices],
+                                "client_order_ids": [client_order_id],
                             }
                         )
-                        if failed_stage == "build" or not retryable:
-                            any_failed = True
-                            if failed_stage == "build":
-                                child_states[child_index]["state"] = "failed"
-                                failed_volume += child_sizes_q[child_index]
-                            else:
+                        submit_result = None
+                    else:
+                        while True:
+                            _emit_progress(current_child=child_index + 1, status="reconciling", client_order_id=client_order_id)
+                            accepted, rows, verify_attempts, remaining_expected = _verify_ladder_children(credentials, ch_id, batch_expected)
+                            if accepted == len(indices):
+                                submit_result = make_success(
+                                    operation="new_order",
+                                    exchange=name,
+                                    account=credentials.get("account", ""),
+                                    data={"reconciled_after_transient_error": True},
+                                )
+                                object.__setattr__(
+                                    submit_result,
+                                    "order",
+                                    CanonicalOrderResult(
+                                        symbol=display_symbol,
+                                        side=side,
+                                        order_type="limit",
+                                        requested_volume=str(batch_orders[0]["amount"]),
+                                        requested_price=str(batch_orders[0]["price"]),
+                                        submitted_volume=str(batch_orders[0]["amount"]),
+                                        submitted_price=str(batch_orders[0]["price"]),
+                                        verified=True,
+                                        status="submitted",
+                                        exchange_order_id=str((rows[0] or {}).get("order_id") or "") or None,
+                                    ),
+                                )
+                                break
+                            if retry_attempt >= 3:
+                                any_failed = True
                                 unknown_volume += child_sizes_q[child_index]
-                            batch_summaries.append(
-                                {
-                                    "batch": batch_no,
-                                    "requested": len(indices),
-                                    "accepted": 0,
-                                    "transaction_digest": "",
-                                    "verify_attempts": verify_attempts,
-                                    "verification_remaining_count": len(remaining_expected),
-                                    "error": error_text,
-                                    "status": "failed",
-                                    "verification_result": "failed" if failed_stage == "build" else "unknown",
-                                    "failed_stage": failed_stage,
-                                    "build_path": _BUILD_ROUTES["createOrders"],
-                                    "submit_path": _SUBMIT_ROUTES["createOrders"],
-                                    "build_payload": _safe_payload({**batch_payload, "orders": [{**batch_orders[0], "clientOrderId": client_order_id}]}),
-                                    "child_indices": indices,
-                                    "child_states": [dict(child_states[i]) for i in indices],
-                                    "client_order_ids": [client_order_id],
-                                }
+                                child_states[child_index]["state"] = "unknown"
+                                batch_summaries.append(
+                                    {
+                                        "batch": batch_no,
+                                        "requested": len(indices),
+                                        "accepted": 0,
+                                        "transaction_digest": "",
+                                        "verify_attempts": verify_attempts,
+                                        "verification_remaining_count": len(remaining_expected),
+                                        "error": error_text,
+                                        "status": "failed",
+                                        "verification_result": "unknown",
+                                        "failed_stage": failed_stage,
+                                        "build_path": _BUILD_ROUTES["createOrders"],
+                                        "submit_path": _SUBMIT_ROUTES["createOrders"],
+                                        "build_payload": _safe_payload({**batch_payload, "orders": [{**batch_orders[0], "clientOrderId": client_order_id}]}),
+                                        "child_indices": indices,
+                                        "child_states": [dict(child_states[i]) for i in indices],
+                                        "client_order_ids": [client_order_id],
+                                    }
+                                )
+                                submit_result = None
+                                break
+                            backoff = _aftermath_retry_backoff_seconds(error_text, retry_attempt)
+                            _emit_progress(
+                                current_child=child_index + 1,
+                                status="reconciling",
+                                backoff_seconds=backoff,
+                                client_order_id=client_order_id,
                             )
-                            submit_result = None
-                            break
-                        _emit_progress(current_child=child_index + 1, status="reconciling", client_order_id=client_order_id)
-                        accepted, rows, verify_attempts, remaining_expected = _verify_ladder_children(credentials, ch_id, batch_expected)
-                        if accepted == len(indices):
-                            submit_result = make_success(
-                                operation="new_order",
-                                exchange=name,
-                                account=credentials.get("account", ""),
-                                data={"reconciled_after_transient_error": True},
-                            )
-                            object.__setattr__(
-                                submit_result,
-                                "order",
-                                CanonicalOrderResult(
-                                    symbol=display_symbol,
-                                    side=side,
-                                    order_type="limit",
-                                    requested_volume=str(batch_orders[0]["amount"]),
-                                    requested_price=str(batch_orders[0]["price"]),
-                                    submitted_volume=str(batch_orders[0]["amount"]),
-                                    submitted_price=str(batch_orders[0]["price"]),
-                                    verified=True,
-                                    status="submitted",
-                                    exchange_order_id=str((rows[0] or {}).get("order_id") or "") or None,
-                                ),
-                            )
-                            break
-                        if retry_attempt >= 3:
-                            any_failed = True
-                            unknown_volume += child_sizes_q[child_index]
-                            child_states[child_index]["state"] = "unknown"
-                            batch_summaries.append(
-                                {
-                                    "batch": batch_no,
-                                    "requested": len(indices),
-                                    "accepted": 0,
-                                    "transaction_digest": "",
-                                    "verify_attempts": verify_attempts,
-                                    "verification_remaining_count": len(remaining_expected),
-                                    "error": error_text,
-                                    "status": "failed",
-                                    "verification_result": "unknown",
-                                    "failed_stage": failed_stage,
-                                    "build_path": _BUILD_ROUTES["createOrders"],
-                                    "submit_path": _SUBMIT_ROUTES["createOrders"],
-                                    "build_payload": _safe_payload({**batch_payload, "orders": [{**batch_orders[0], "clientOrderId": client_order_id}]}),
-                                    "child_indices": indices,
-                                    "child_states": [dict(child_states[i]) for i in indices],
-                                    "client_order_ids": [client_order_id],
-                                }
-                            )
-                            submit_result = None
-                            break
-                        backoff = _aftermath_retry_backoff_seconds(error_text, retry_attempt)
-                        _emit_progress(
-                            current_child=child_index + 1,
-                            status="retry backoff",
-                            backoff_seconds=backoff,
-                            client_order_id=client_order_id,
-                        )
-                        if backoff > 0:
-                            time.sleep(backoff)
-                        retry_attempt += 1
-                        child_request["client_order_id"] = client_order_id
+                            if backoff > 0:
+                                time.sleep(backoff)
+                            retry_attempt += 1
                 if submit_result is None:
                     break
                 submit_response = {"digest": str(getattr(getattr(submit_result, "order", None), "exchange_order_id", "") or ""), "txDigest": str(getattr(getattr(submit_result, "order", None), "exchange_order_id", "") or "")}
