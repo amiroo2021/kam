@@ -1385,13 +1385,14 @@ class AftermathAgentTests(unittest.TestCase):
             ),
         )
 
+        progress_events: list[dict] = []
         with mock.patch.object(aftermath, "_post_json", side_effect=fake_post), \
              mock.patch.object(aftermath.time, "sleep", side_effect=lambda s: slept.append(s)), \
              mock.patch.object(aftermath, "_balance", return_value=fake_balance):
             response = aftermath.execute({
                 "operation": "ladder", "account": "main", "symbol": "SOL-PERP", "side": "sell",
                 "order_count": 12, "total_volume": "12", "start_price": "20", "end_price": "32",
-                "distribution": "uniform", "dry_run": False,
+                "distribution": "uniform", "dry_run": False, "on_progress": progress_events.append,
             })
 
         self.assertTrue(response.success, msg=str(response))
@@ -1421,6 +1422,9 @@ class AftermathAgentTests(unittest.TestCase):
         self.assertEqual(data.get("confirmed_volume"), "5")
         self.assertEqual(data.get("unsubmitted_volume"), "2")
         self.assertEqual(data.get("unknown_volume"), "5")
+        verified_milestones = [event for event in progress_events if event.get("milestone")]
+        self.assertEqual([event.get("placed") for event in verified_milestones], [5])
+        self.assertEqual(verified_milestones[0].get("confirmed_volume"), "5")
         batches = data.get("batches") or []
         self.assertEqual(len(batches), 2)
         self.assertEqual(batches[0].get("status"), "submitted")
@@ -1652,6 +1656,7 @@ class AftermathAgentTests(unittest.TestCase):
                 total_position_value="0", unit="USD",
             ),
         )
+        progress_events: list[dict] = []
         with mock.patch.dict(os.environ, {
             "AFTERMATH_LADDER_SUBMISSION_MODE": "sequential",
             "AFTERMATH_LADDER_BATCH_PAUSE_SECONDS": "0",
@@ -1664,6 +1669,7 @@ class AftermathAgentTests(unittest.TestCase):
                 "operation": "ladder", "account": "main", "execution_id": "exec-persistent",
                 "symbol": "SOL-PERP", "side": "buy", "order_count": 3, "total_volume": "3",
                 "start_price": "20", "end_price": "22", "distribution": "uniform", "dry_run": False,
+                "on_progress": progress_events.append,
             })
         self.assertFalse(response.success)
         self.assertEqual(slept, [15.0, 30.0, 60.0])
@@ -1673,6 +1679,7 @@ class AftermathAgentTests(unittest.TestCase):
         self.assertEqual(response.data.get("unsubmitted_order_count"), 2)
         self.assertEqual(response.data.get("confirmed_order_count"), 0)
         self.assertEqual((response.ladder.uncertain_child_count if response.ladder else None), 1)
+        self.assertIn("reconciling", [event.get("status") for event in progress_events])
 
     def test_ladder_does_not_confirm_preexisting_identical_order(self) -> None:
         self.set_account()
@@ -2220,6 +2227,7 @@ class AftermathAgentTests(unittest.TestCase):
             build_calls: list = []
             submit_calls: list = []
             live_open_orders: list[dict] = []
+            progress_events: list[dict] = []
 
             def fake_post(credentials, path, payload):
                 if path == "/api/perpetuals/all-markets":
@@ -2286,6 +2294,7 @@ class AftermathAgentTests(unittest.TestCase):
                     "operation": "ladder", "account": "main", "symbol": "SOL-PERP", "side": "buy",
                     "order_count": count, "total_volume": str(count), "start_price": "20", "end_price": "32",
                     "distribution": "uniform", "dry_run": False,
+                    "on_progress": progress_events.append,
                 })
 
             self.assertTrue(response.success, msg=f"count={count}: {response}")
@@ -2307,6 +2316,11 @@ class AftermathAgentTests(unittest.TestCase):
             self.assertEqual(data.get("unsubmitted_order_count"), 0)
             self.assertEqual(data.get("unknown_order_count"), 0)
             self.assertEqual(data.get("failed_order_count"), 0)
+            if count == 50:
+                milestones = [event for event in progress_events if event.get("milestone")]
+                self.assertEqual([event.get("placed") for event in milestones], list(range(1, 51)))
+                self.assertEqual([event.get("total") for event in milestones], [50] * 50)
+                self.assertTrue(all(event.get("status") == "batch verified" for event in milestones))
 
     def test_ladder_execution_id_controls_unique_ladder_ids_and_client_order_ids(self) -> None:
         request = {
@@ -2397,9 +2411,10 @@ class AftermathAgentTests(unittest.TestCase):
             if path.startswith("/api/ccxt/submit/createOrders"):
                 timeline.append("submit")
                 submit_calls.append(payload)
+                batch_id = len(submit_calls)
                 for i, order in enumerate(list(pending_submit_orders)):
                     live_open_orders.append({
-                        "id": f"B1-{i}",
+                        "id": f"B{batch_id}-{i}",
                         "price": float(order["price"]),
                         "remaining": float(order["amount"]),
                         "side": str(order["side"]),
@@ -2418,6 +2433,7 @@ class AftermathAgentTests(unittest.TestCase):
             timeline.clear()
             live_open_orders.clear()
             pending_submit_orders.clear()
+            progress_events: list[dict] = []
             with mock.patch.dict(os.environ, {
                 "AFTERMATH_LADDER_SUBMISSION_MODE": "batch",
                 "AFTERMATH_LADDER_BATCH_SIZE": "10",
@@ -2432,44 +2448,52 @@ class AftermathAgentTests(unittest.TestCase):
                  )):
                 response = aftermath.execute({
                     "operation": "ladder", "account": "main", "symbol": "SOL-PERP", "side": "buy",
-                    "order_count": 10, "total_volume": "10", "start_price": "20", "end_price": "29",
+                    "order_count": 50, "total_volume": "50", "start_price": "20", "end_price": "69",
                     "distribution": "uniform", "dry_run": False, "execution_id": execution_id,
+                    "on_progress": progress_events.append,
                 })
-            return response, [str(order.get("clientOrderId") or "") for order in build_calls[0]["orders"]]
+            return response, [str(order.get("clientOrderId") or "") for call in build_calls for order in call["orders"]], progress_events
 
-        response, ids_a = run_ladder("exec-batch-10")
+        response, ids_a, progress_events = run_ladder("exec-batch-50")
         self.assertTrue(response.success, msg=str(response))
-        self.assertEqual(timeline, ["persist", "submit"])
-        self.assertEqual(len(build_calls), 1)
-        self.assertEqual(len(submit_calls), 1)
-        expected = [aftermath._ladder_client_order_id("exec-batch-10", idx, set()) for idx in range(10)]
-        # Re-derive with a shared used-set like production.
+        self.assertEqual(timeline, [item for _ in range(5) for item in ("persist", "submit")])
+        self.assertEqual(len(build_calls), 5)
+        self.assertEqual(len(submit_calls), 5)
+        milestones = [event for event in progress_events if event.get("milestone")]
+        self.assertEqual([event.get("placed") for event in milestones], [10, 20, 30, 40, 50])
+        self.assertEqual([event.get("batch") for event in milestones], [1, 2, 3, 4, 5])
+        self.assertEqual([event.get("total") for event in milestones], [50] * 5)
+        self.assertEqual([event.get("child_start") for event in milestones], [1, 11, 21, 31, 41])
+        self.assertEqual([event.get("child_end") for event in milestones], [10, 20, 30, 40, 50])
+        self.assertEqual([event.get("confirmed_volume") for event in milestones], sorted(
+            [event.get("confirmed_volume") for event in milestones], key=Decimal
+        ))
+        expected = [aftermath._ladder_client_order_id("exec-batch-50", idx, set()) for idx in range(50)]
         used: set[str] = set()
-        expected = [aftermath._ladder_client_order_id("exec-batch-10", idx, used) for idx in range(10)]
+        expected = [aftermath._ladder_client_order_id("exec-batch-50", idx, used) for idx in range(50)]
         self.assertEqual(ids_a, expected)
-        self.assertEqual(len(persist_records), 1)
-        self.assertEqual(persist_records[0].get("client_order_ids"), ids_a)
-        self.assertEqual(persist_records[0].get("child_indices"), list(range(10)))
+        self.assertEqual(len(persist_records), 5)
+        self.assertEqual([cid for rec in persist_records for cid in rec.get("client_order_ids", [])], ids_a)
         data = response.data if isinstance(response.data, dict) else {}
         child_states = data.get("child_states") or []
         self.assertEqual([str(row.get("client_order_id") or "") for row in child_states], ids_a)
-        self.assertEqual((data.get("batches") or [])[0].get("client_order_ids"), ids_a)
+        self.assertEqual((data.get("batches") or [])[0].get("client_order_ids"), ids_a[:10])
         batch_journals = [row for row in journal_records if row.get("operation") == "ladder_journal" and row.get("batch") == 1]
         self.assertTrue(batch_journals)
         journal_ids = [str(row.get("client_order_id") or "") for row in batch_journals[0].get("child_states") or []]
-        self.assertEqual(journal_ids, ids_a)
+        self.assertEqual(journal_ids, ids_a[:10])
         self.assertTrue(all(order.get("clientOrderId") for order in batch_journals[0].get("child_orders") or []))
 
-        _, ids_b = run_ladder("exec-batch-10-other")
+        _, ids_b, _ = run_ladder("exec-batch-50-other")
         self.assertNotEqual(ids_a, ids_b)
         self.assertEqual(len(set(ids_a) & set(ids_b)), 0)
 
-        reused: set[str] = set(ids_a)
+        reused: set[str] = set(ids_a[:10])
         restored = [{"index": idx, "state": "unsubmitted", "client_order_id": ids_a[idx]} for idx in range(10)]
         stamped = aftermath._stamp_ladder_child_client_order_ids(
-            "exec-batch-10", restored, [{"chId": "x"} for _ in range(10)], [{} for _ in range(10)], reused,
+            "exec-batch-50", restored, [{"chId": "x"} for _ in range(10)], [{} for _ in range(10)], reused,
         )
-        self.assertEqual(stamped, ids_a)
+        self.assertEqual(stamped, ids_a[:10])
 
     def test_ladder_build_rejection_accounts_for_failed_and_unsubmitted_children(self) -> None:
         self.set_account()

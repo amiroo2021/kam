@@ -39,10 +39,11 @@ import asyncio
 import logging
 import re
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from difflib import SequenceMatcher
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import quote, unquote
 
 from .canonical import (
@@ -5853,19 +5854,40 @@ async def _edit_query_text(query: Any, text: str, keyboard: Any = None) -> None:
 
 def _aftermath_ladder_progress_text(payload: Optional[Mapping[str, Any]] = None) -> str:
     info = dict(payload or {})
-    placed = info.get("placed") or 0
-    total = info.get("total") or 0
+    placed = int(info.get("placed") or 0)
+    total = int(info.get("total") or 0)
     volume = info.get("confirmed_volume") or "0"
-    current = info.get("current_child") or (int(placed) + 1 if total else 0)
+    target_volume = info.get("quantized_total_volume")
     status = str(info.get("status") or "waiting for exchange")
     symbol = str(info.get("symbol") or "BTC")
-    backoff = info.get("backoff_seconds")
+    batch = int(info.get("batch") or 0)
+    total_batches = int(info.get("total_batches") or 0)
+    child_start = info.get("child_start")
+    child_end = info.get("child_end")
+    elapsed = int(float(info.get("elapsed_seconds") or 0))
+    percent = min(100, max(0, round(100 * placed / total))) if total else 0
+    bar_fill = round(percent / 10)
     lines = [
-        f"Placing ladder: {placed}/{total}",
+        f"Placing ladder: {placed}/{total} ({percent}%)",
+        f"[{'█' * bar_fill}{'░' * (10 - bar_fill)}]",
         f"Confirmed volume: {volume} {symbol}",
-        f"Current child: {current}",
-        f"Status: {status}",
     ]
+    if target_volume:
+        lines.append(f"Target volume: {target_volume} {symbol}")
+    if batch and total_batches:
+        lines.append(f"Batch: {batch}/{total_batches}")
+    if child_start is not None and child_end is not None:
+        lines.append(f"Children: {child_start}–{child_end}")
+    elif total:
+        lines.append(f"Current child: {min(placed + 1, total)}")
+    lines.extend([
+        f"Unknown: {int(info.get('unknown') or 0)}",
+        f"Failed: {int(info.get('failed') or 0)}",
+        f"Unsubmitted: {int(info.get('unsubmitted') or 0)}",
+        f"Status: {status}",
+        f"Elapsed: {elapsed}s",
+    ])
+    backoff = info.get("backoff_seconds")
     if backoff:
         lines.append(f"Backoff: {backoff}s")
     return "\n".join(lines)
@@ -5879,14 +5901,40 @@ async def _dispatch_aftermath_ladder_in_background(
         await _edit_query_text(query, "⏳ Aftermath ladder already submitting; wait for its result.")
         return
     state.ladder["in_flight"] = True
-    await _edit_query_text(query, _aftermath_ladder_progress_text({"status": "waiting for exchange"}), None)
+    initial_count = _int_count(state.ladder.get("order_count"))
+    initial_volume = str(
+        state.ladder.get("quantized_total_volume")
+        or state.ladder.get("total_volume")
+        or (state.ladder.get("incomplete") or {}).get("requested_volume")
+        or "0"
+    )
+    initial_symbol = str(state.ladder.get("symbol") or state.symbol or "BTC")
+    await _edit_query_text(query, _aftermath_ladder_progress_text({
+        "status": "preparing ladder",
+        "placed": 0,
+        "total": initial_count,
+        "confirmed_volume": "0",
+        "quantized_total_volume": initial_volume,
+        "symbol": initial_symbol,
+        "unsubmitted": initial_count,
+    }), None)
 
     loop = asyncio.get_running_loop()
-    queue: asyncio.Queue = asyncio.Queue()
+    wake = asyncio.Event()
+    latest_progress: List[Optional[Dict[str, Any]]] = [None]
+    milestones: Deque[Dict[str, Any]] = deque()
+    stopping = [False]
+
+    def _store_progress(info: Dict[str, Any]) -> None:
+        if info.get("milestone"):
+            milestones.append(info)
+        else:
+            latest_progress[0] = info
+        wake.set()
 
     def on_progress(info: Any) -> None:
         try:
-            loop.call_soon_threadsafe(queue.put_nowait, dict(info or {}))
+            loop.call_soon_threadsafe(_store_progress, dict(info or {}))
         except Exception:
             pass
 
@@ -5899,14 +5947,26 @@ async def _dispatch_aftermath_ladder_in_background(
         async def _pump() -> None:
             nonlocal last
             while True:
-                info = await queue.get()
+                await wake.wait()
+                delay = _CANCEL_PROGRESS_MIN_INTERVAL_S - (time.monotonic() - last)
+                if last and delay > 0:
+                    await asyncio.sleep(delay)
+                if milestones:
+                    info = milestones.popleft()
+                else:
+                    info = latest_progress[0]
+                    latest_progress[0] = None
+                wake.clear()
+                if milestones or latest_progress[0] is not None:
+                    wake.set()
                 if info is None:
-                    return
-                now = time.monotonic()
-                if now - last < _CANCEL_PROGRESS_MIN_INTERVAL_S:
+                    if stopping[0]:
+                        return
                     continue
-                last = now
+                last = time.monotonic()
                 await _edit_query_text(query, _aftermath_ladder_progress_text(info))
+                if stopping[0] and not milestones and latest_progress[0] is None:
+                    return
 
         pump_task = asyncio.create_task(_pump())
         screen: Optional[Screen] = None
@@ -5915,13 +5975,10 @@ async def _dispatch_aftermath_ladder_in_background(
         except Exception:
             logger.exception("trade wizard: background Aftermath ladder failed")
         finally:
-            try:
-                await queue.put(None)
-                if pump_task is not None:
-                    await asyncio.wait_for(pump_task, timeout=2)
-            except Exception:
-                if pump_task is not None:
-                    pump_task.cancel()
+            stopping[0] = True
+            wake.set()
+            if pump_task is not None:
+                await pump_task
             state.ladder.pop("on_progress", None)
             state.ladder["in_flight"] = False
         if screen is None:

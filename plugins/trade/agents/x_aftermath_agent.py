@@ -1829,6 +1829,7 @@ def _sign_and_submit(
     *,
     persist_meta: Optional[Mapping[str, Any]] = None,
     allow_execute: bool = True,
+    progress_callback: Any = None,
 ) -> Dict[str, Any]:
     """Build via Aftermath, sign locally, persist, then submit on the selected transport.
 
@@ -1838,6 +1839,7 @@ def _sign_and_submit(
     build_path = _BUILD_ROUTES[route_name]
     submit_path = _SUBMIT_ROUTES[route_name]
     honor_retry_after(submit_path)
+    _aftermath_ladder_emit_progress(progress_callback, status="building")
     build_response = _post_json(credentials, build_path, dict(build_payload))
     if not isinstance(build_response, Mapping):
         raise RuntimeError(f"Aftermath {build_path} returned a non-object response")
@@ -1861,6 +1863,7 @@ def _sign_and_submit(
     if sender and credentials.get("address") and sender.lower() != str(credentials.get("address")).lower():
         raise RuntimeError("Aftermath build sender does not match the configured agent address")
     sponsor_sig = build_response.get("sponsorSignature")
+    _aftermath_ladder_emit_progress(progress_callback, status="signing")
     try:
         signer = SuiSigner(credentials["private_key"])
     except SuiSigningError as exc:
@@ -1909,6 +1912,7 @@ def _sign_and_submit(
         "signatures": signatures,
     }
     if transport == "sui_direct":
+        _aftermath_ladder_emit_progress(progress_callback, status="submitting")
         result = _execute_sui_transaction(tx_bytes, signatures)
         effects = ((result.get("executeTransaction") or {}) if isinstance(result, Mapping) else {}).get("effects") or {}
         submit_response = {
@@ -1930,6 +1934,7 @@ def _sign_and_submit(
             "artifact": public,
             "executed": True,
         }
+    _aftermath_ladder_emit_progress(progress_callback, status="submitting")
     submit_response = _post_json(credentials, submit_path, submit_payload)
     safe_response = dict(submit_response) if isinstance(submit_response, Mapping) else {"value": submit_response}
     # Never treat an Aftermath order id as a Sui digest.
@@ -2028,7 +2033,14 @@ def _new_order(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canon
             order=result,
         )
     persist_meta = request.get("persist_meta") if isinstance(request.get("persist_meta"), Mapping) else None
-    submit = _sign_and_submit(credentials, "createOrders", build_payload, persist_meta=persist_meta)
+    submit = _sign_and_submit(
+        credentials,
+        "createOrders",
+        build_payload,
+        persist_meta=persist_meta,
+        progress_callback=(lambda payload: _aftermath_ladder_emit_progress(request.get("on_progress"), **payload))
+        if callable(request.get("on_progress")) else None,
+    )
     submit_resp = submit.get("submit_response") if isinstance(submit.get("submit_response"), Mapping) else {}
     tx_digest = str(submit.get("transaction_digest") or "")
     result = CanonicalOrderResult(
@@ -2593,15 +2605,26 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
     if not callable(progress_callback):
         progress_callback = None
 
+    progress_started_at = time.monotonic()
+    total_batches = len(batch_plan)
+    progress_context: Dict[str, Any] = {}
+
     def _emit_progress(**payload: Any) -> None:
-        _aftermath_ladder_emit_progress(
-            progress_callback,
-            placed=accepted_total,
-            total=count,
-            confirmed_volume=str(confirmed_volume),
-            symbol=display_symbol,
-            **payload,
-        )
+        common = {
+            "placed": accepted_total,
+            "total": count,
+            "confirmed_volume": str(confirmed_volume),
+            "quantized_total_volume": str(sum(child_sizes_q, Decimal("0"))),
+            "symbol": display_symbol,
+            "total_batches": total_batches,
+            "unknown": sum(1 for child in child_states if child.get("state") == "unknown"),
+            "failed": sum(1 for child in child_states if child.get("state") == "failed"),
+            "unsubmitted": sum(1 for child in child_states if child.get("state") == "unsubmitted"),
+            "elapsed_seconds": max(0, time.monotonic() - progress_started_at),
+        }
+        common.update(progress_context)
+        common.update(payload)
+        _aftermath_ladder_emit_progress(progress_callback, **common)
 
     resume = bool(request.get("resume"))
     restored_states = request.get("child_states")
@@ -2648,8 +2671,10 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         ladder_id, child_states, orders, expected_children, used_client_order_ids,
     )
     pending_unsubmitted = sum(1 for child in child_states if child.get("state") == "unsubmitted")
+    _emit_progress(status="gas preflight", current_child=1 if count else 0)
     gas_error = _validate_sui_direct_ladder_gas(credentials, pending_unsubmitted)
     if gas_error is not None:
+        _emit_progress(status="gas preflight rejected", error=str(getattr(gas_error, "message", "")))
         return gas_error
 
     if ladder_id in _LADDER_IN_FLIGHT:
@@ -2666,6 +2691,13 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         for plan in batch_plan:
             batch_no = int(plan["batch"])
             indices = list(plan["child_indices"])
+            progress_context.clear()
+            progress_context.update({
+                "batch": batch_no,
+                "child_start": indices[0] + 1,
+                "child_end": indices[-1] + 1,
+                "current_child": indices[0] + 1,
+            })
             if submission_mode == "sequential":
                 child_index = indices[0]
                 prior_state = str(child_states[child_index].get("state") or "unsubmitted")
@@ -2679,6 +2711,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                     failed_stage = "submit" if prior_state == "unknown" else "build"
                     break
             if batch_no > 1 and batch_pause_seconds > 0:
+                _emit_progress(status="inter-batch waiting", backoff_seconds=batch_pause_seconds)
                 time.sleep(batch_pause_seconds)
             batch_orders = [orders[i] for i in indices]
             batch_expected = [expected_children[i] for i in indices]
@@ -2711,6 +2744,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                         "child_indices": indices,
                         "client_order_ids": [client_order_id],
                     },
+                    "on_progress": lambda payload: _emit_progress(**payload),
                 }
                 honor_retry_after(_SUBMIT_ROUTES["createOrders"])
                 retry_attempt = 0
@@ -2874,6 +2908,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                                 if order.get("clientOrderId")
                             ],
                         },
+                        progress_callback=lambda payload: _emit_progress(**payload),
                     )
                 except Exception as exc:  # noqa: BLE001
                     error_text = str(exc)
@@ -2935,6 +2970,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                 if _looks_like_sui_transaction_digest(candidate):
                     digest = candidate
             last_digest = digest or last_digest
+            _emit_progress(status="verifying")
             accepted, rows, verify_attempts, remaining_expected = _verify_ladder_children(
                 credentials, ch_id, batch_expected, exclude_order_ids=preexisting_ids, transaction_digest=digest
             )
@@ -2986,12 +3022,14 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                         "response": _sanitize_write_log_value(submit_response if isinstance(submit_response, Mapping) else {"value": submit_response}),
                     }
                 )
+                _emit_progress(status="batch verified", milestone=True)
                 continue
 
             any_failed = True
             failed_stage = "verify"
             first_error = first_error or (digest or "Aftermath verification did not confirm every child")
             unknown_volume += sum(child_sizes_q[i] for i in indices[accepted:])
+            confirmed_volume += sum(child_sizes_q[i] for i in indices[:accepted])
             for idx, row in zip(indices, confirmed_rows):
                 child_states[idx].update({"state": "confirmed", "order_id": row.get("order_id", ""), "client_order_id": child_states[idx].get("client_order_id", "")})
             for idx in indices[accepted:]:
@@ -3037,6 +3075,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                     "response": _sanitize_write_log_value(submit_response if isinstance(submit_response, Mapping) else {"value": submit_response}),
                 }
             )
+            _emit_progress(status="partial verification", milestone=True)
             break
 
     finally:
