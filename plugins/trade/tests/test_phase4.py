@@ -561,6 +561,9 @@ class TestPositionsManagementWizard(unittest.TestCase):
             "symbol": "HYPE",
             "side": "sell",
             "price": "65",
+            # TP/SL writes submit live (dry_run=False) so an exchange-side
+            # DRY_RUN default can never silently swallow a confirmed change.
+            "dry_run": False,
         })
 
     def test_positions_management_tp_unverified_result_is_not_green_success(self):
@@ -983,6 +986,7 @@ class TestLadderExecution(unittest.TestCase):
         fake_exchange = FakeExchange([self._response_for_orders(5)])
         candidate = self._candidate(price_increment="0.1", size_increment="0.01")
         self.patch("plugins.trade.agents.x_hyperliquid_agent._build_exchange_client", lambda account: (fake_exchange, "0x1111111111111111111111111111111111111111", "secret"))
+        self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_perp_market_candidates", lambda: [candidate])
         self.patch("plugins.trade.agents.x_hyperliquid_agent._resolve_instrument_candidate", lambda requested, candidates: (candidate, ""))
         self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_open_orders_snapshot", lambda wallet: self._snapshot_from_exchange(fake_exchange))
         response = hl.execute({
@@ -1099,6 +1103,7 @@ class TestLadderExecution(unittest.TestCase):
         fake_exchange = FakeExchange([self._response_for_orders(5)])
         candidate = self._candidate(price_increment="0.1", size_increment="0.01")
         self.patch("plugins.trade.agents.x_hyperliquid_agent._build_exchange_client", lambda account: (fake_exchange, "0x1111111111111111111111111111111111111111", "secret"))
+        self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_perp_market_candidates", lambda: [candidate])
         self.patch("plugins.trade.agents.x_hyperliquid_agent._resolve_instrument_candidate", lambda requested, candidates: (candidate, ""))
         self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_open_orders_snapshot", lambda wallet: self._snapshot_from_exchange(fake_exchange))
         response = hl.execute({
@@ -1131,6 +1136,7 @@ class TestLadderExecution(unittest.TestCase):
             with self.subTest(side=scenario["side"]):
                 fake_exchange = FakeExchange([self._response_for_orders(5)])
                 self.patch("plugins.trade.agents.x_hyperliquid_agent._build_exchange_client", lambda account, fx=fake_exchange: (fx, "0x1111111111111111111111111111111111111111", "secret"))
+                self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_perp_market_candidates", lambda: [candidate])
                 self.patch("plugins.trade.agents.x_hyperliquid_agent._resolve_instrument_candidate", lambda requested, candidates, cand=candidate: (cand, ""))
                 self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_open_orders_snapshot", lambda wallet, fx=fake_exchange: self._snapshot_from_exchange(fx))
                 response = hl.execute({
@@ -1155,6 +1161,7 @@ class TestLadderExecution(unittest.TestCase):
         fake_exchange = FakeExchange([self._response_for_orders(2)])
         candidate = self._candidate(price_increment="1", size_increment="0.01")
         self.patch("plugins.trade.agents.x_hyperliquid_agent._build_exchange_client", lambda account: (fake_exchange, "0x1111111111111111111111111111111111111111", "secret"))
+        self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_perp_market_candidates", lambda: [candidate])
         self.patch("plugins.trade.agents.x_hyperliquid_agent._resolve_instrument_candidate", lambda requested, candidates: (candidate, ""))
         self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_open_orders_snapshot", lambda wallet: self._snapshot_from_exchange(fake_exchange))
         response = hl.execute({
@@ -1193,6 +1200,7 @@ class TestLadderExecution(unittest.TestCase):
             with self.subTest(order_count=order_count):
                 fake_exchange = FakeExchange([self._response_for_orders(size, oid_offset=10_000 + (batch_index * 1_000)) for batch_index, size in enumerate(expected_batches)])
                 self.patch("plugins.trade.agents.x_hyperliquid_agent._build_exchange_client", lambda account, fx=fake_exchange: (fx, "0x1111111111111111111111111111111111111111", "secret"))
+                self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_perp_market_candidates", lambda: [candidate])
                 self.patch("plugins.trade.agents.x_hyperliquid_agent._resolve_instrument_candidate", lambda requested, candidates, cand=candidate: (cand, ""))
                 self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_open_orders_snapshot", lambda wallet, fx=fake_exchange: self._snapshot_from_exchange(fx))
                 response = hl.execute({
@@ -1220,6 +1228,7 @@ class TestLadderExecution(unittest.TestCase):
         ])
         candidate = self._candidate(price_increment="1", size_increment="1")
         self.patch("plugins.trade.agents.x_hyperliquid_agent._build_exchange_client", lambda account: (fake_exchange, "0x1111111111111111111111111111111111111111", "secret"))
+        self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_perp_market_candidates", lambda: [candidate])
         self.patch("plugins.trade.agents.x_hyperliquid_agent._resolve_instrument_candidate", lambda requested, candidates: (candidate, ""))
         self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_open_orders_snapshot", lambda wallet: [])
         response = hl.execute({
@@ -1281,6 +1290,7 @@ class TestLadderExecution(unittest.TestCase):
         ])
         candidate = self._candidate(price_increment="1", size_increment="1")
         self.patch("plugins.trade.agents.x_hyperliquid_agent._build_exchange_client", lambda account: (fake_exchange, "0x1111111111111111111111111111111111111111", "secret"))
+        self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_perp_market_candidates", lambda: [candidate])
         self.patch("plugins.trade.agents.x_hyperliquid_agent._resolve_instrument_candidate", lambda requested, candidates: (candidate, ""))
         self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_open_orders_snapshot", lambda wallet: [])
         response = hl.execute({
@@ -1311,6 +1321,7 @@ class TestLadderExecution(unittest.TestCase):
         ])
         candidate = self._candidate(price_increment="1", size_increment="1")
         self.patch("plugins.trade.agents.x_hyperliquid_agent._build_exchange_client", lambda account: (fake_exchange, "0x1111111111111111111111111111111111111111", "secret"))
+        self.patch("plugins.trade.agents.x_hyperliquid_agent._fetch_perp_market_candidates", lambda: [candidate])
         self.patch("plugins.trade.agents.x_hyperliquid_agent._resolve_instrument_candidate", lambda requested, candidates: (candidate, ""))
         response = hl.execute({
             "operation": "ladder",

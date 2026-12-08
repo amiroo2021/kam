@@ -185,6 +185,9 @@ class TestPhase3NewOrderWizard(unittest.TestCase):
                 "order_type": "limit",
                 "volume": "0.01",
                 "price": "61000",
+                # The wizard submits live (dry_run=False) so an exchange-side
+                # DRY_RUN default can never silently swallow a confirmed order.
+                "dry_run": False,
             },
         )
         self.assertIn("✅ Order Submitted", result.text)
@@ -268,6 +271,8 @@ class TestPhase3NewOrderWizard(unittest.TestCase):
                 "total_volume": "10",
                 "start_price": "64000",
                 "end_price": "60000",
+                # Ladders submit live (dry_run=False) for the same reason.
+                "dry_run": False,
             },
         )
         self.assertIn("Ladder", result.text)

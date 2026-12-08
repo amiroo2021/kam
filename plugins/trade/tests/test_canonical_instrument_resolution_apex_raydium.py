@@ -58,8 +58,16 @@ class _ApexResolveBase(unittest.TestCase):
         for k in list(os.environ):
             if k.startswith("APEX_"):
                 os.environ.pop(k, None)
+        # resolve_instrument still constructs an SDK client unless this is
+        # mocked. The live constructor POSTs to Apex; the test network guard
+        # must never see that.
+        self._client_patch = mock.patch.object(
+            apex, "_client_for_credentials", return_value=mock.Mock()
+        )
+        self._client_patch.start()
 
     def tearDown(self) -> None:
+        self._client_patch.stop()
         for k in list(os.environ):
             if k.startswith("APEX_"):
                 os.environ.pop(k, None)
@@ -262,7 +270,11 @@ class TestRaydiumCanonicalResolution(unittest.TestCase):
     def test_close_resolved_empty_positions_is_position_not_found(self) -> None:
         with mock.patch.object(ray, "_resolve_symbol_metadata",
                                return_value=self._ray_meta("PERP_SOL_USDC", "SOL")), \
-             mock.patch.object(ray, "_find_current_position", return_value=None):
+             mock.patch.object(ray, "_private_get", return_value={"data": {"rows": []}}), \
+             mock.patch.object(ray, "_fetch_symbol_rules", return_value={}), \
+             mock.patch.object(ray, "_lookup_credentials", return_value={
+                 "account": "phantom", "account_id": "1", "api_key": "k", "secret_key": "s"
+             }):
             r = ray.execute({"operation": "close_position", "account": "phantom", "symbol": "SOL"})
         self.assertFalse(r.success)
         self.assertEqual(r.error.code, "POSITION_NOT_FOUND")
