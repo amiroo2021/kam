@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -2585,6 +2586,84 @@ class AftermathAgentTests(unittest.TestCase):
         self.assertIn("Failed stage: build", screen.text)
         self.assertIn("Code: LADDER_BUILD_FAILED", screen.text)
         self.assertNotIn("Ladder Submission Failed", screen.text)
+
+    def test_wizard_reports_complete_aftermath_ladder_despite_qty_rounding(self) -> None:
+        class FakeDesk:
+            def execute(self, request):
+                ladder = aftermath.CanonicalLadderResult(  # type: ignore[attr-defined]
+                    symbol="BTC",
+                    side="buy",
+                    distribution="half_gaussian",
+                    requested_order_count=50,
+                    submitted_order_count=50,
+                    requested_volume="1.1",
+                    submitted_volume="1.099976",
+                    batch_count=5,
+                    verified=True,
+                    partial=False,
+                    status="submitted",
+                    accepted_child_count=50,
+                    omitted_order_count=0,
+                    rejected_child_count=0,
+                    uncertain_child_count=0,
+                    not_attempted_child_count=0,
+                )
+                response = aftermath.make_success(  # type: ignore[attr-defined]
+                    operation="ladder",
+                    exchange="aftermath",
+                    account="bitget",
+                    ladder=ladder,
+                )
+                object.__setattr__(response, "data", {
+                    "requested_order_count": 50,
+                    "requested_volume": "1.1",
+                    "confirmed_order_count": 50,
+                    "confirmed_volume": "1.099976",
+                    "unknown_order_count": 0,
+                    "failed_order_count": 0,
+                    "unsubmitted_order_count": 0,
+                    "quantization": {"quantized_total_volume": "1.099976", "requested_volume": "1.1"},
+                    "ladder_id": "7a8b15bbf121480bac7c79e73507525f",
+                    "transaction_digest": "91PATfHTn3LGpa7exHR6FSZq7gvvr33sczux99oH5fS",
+                    "last_successful_digest": "91PATfHTn3LGpa7exHR6FSZq7gvvr33sczux99oH5fS",
+                })
+                return response
+
+        from plugins.trade import wizard as trade_wizard
+        self.assertTrue(trade_wizard._aftermath_ladder_fully_complete({
+            "requested_order_count": 50,
+            "confirmed_order_count": 50,
+            "unknown_order_count": 0,
+            "failed_order_count": 0,
+            "unsubmitted_order_count": 0,
+            "requested_volume": "1.1",
+            "confirmed_volume": "1.099976",
+        }))
+        wizard = TradeWizard(tradedesk=FakeDesk())  # type: ignore[arg-type]
+        chat_key = ("chat", "aftermath-complete-rounding")
+        state = wizard._state_for(chat_key)
+        state.exchange = "aftermath"
+        state.account = "bitget"
+        state.symbol = "BTC"
+        state.state = "ladder"
+        state.ladder = {
+            "symbol": "BTC",
+            "side": "buy",
+            "distribution": "half_gaussian",
+            "order_count": 50,
+            "total_volume": "1.1",
+            "start_price": "47500",
+            "end_price": "38000",
+        }
+        screen = wizard._handle_ladder_confirm(chat_key, "confirm")
+        self.assertIn("☑ Ladder Successfully Placed", screen.text)
+        self.assertIn("Confirmed: 50 orders / 1.099976", screen.text)
+        self.assertNotIn("Aftermath incomplete ladder", screen.text)
+        self.assertNotIn("Inspect incomplete ladder", json.dumps(screen.buttons))
+        self.assertNotIn("Resume unsubmitted", json.dumps(screen.buttons))
+        self.assertIsNone(wizard._state_for(chat_key).ladder.get("incomplete"))
+        action = wizard._render_action(chat_key)
+        self.assertNotIn("Inspect incomplete ladder", json.dumps(action.buttons))
 
     def test_wizard_reuses_execution_id_for_same_ladder_state(self) -> None:
         requests = []

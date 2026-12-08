@@ -96,6 +96,38 @@ BUTTON_LADDER_SELL = ("Sell", "side:sell")
 BUTTON_LADDER_CONFIRM = ("✅ Confirm", "confirm")
 BUTTON_LADDER_INSPECT = ("Inspect incomplete ladder", "inspect")
 BUTTON_LADDER_RESUME = ("Resume unsubmitted", "resume")
+
+
+def _int_count(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _aftermath_ladder_fully_complete(data: Optional[Mapping[str, Any]] = None, ladder_obj: Any = None) -> bool:
+    """True when every intended child is confirmed.
+
+    Completion is by child counts, not by comparing requested volume to the
+    venue-rounded executable total (lot-size flooring can drop dust).
+    """
+    payload = dict(data or {})
+    requested = payload.get("requested_order_count")
+    confirmed = payload.get("confirmed_order_count")
+    if requested is None and ladder_obj is not None:
+        requested = getattr(ladder_obj, "requested_order_count", None)
+    if confirmed is None and ladder_obj is not None:
+        confirmed = getattr(ladder_obj, "accepted_child_count", None) or getattr(ladder_obj, "submitted_order_count", None)
+    unknown = _int_count(payload.get("unknown_order_count"), _int_count(getattr(ladder_obj, "uncertain_child_count", 0)))
+    failed = _int_count(payload.get("failed_order_count"), _int_count(getattr(ladder_obj, "rejected_child_count", 0)))
+    unsubmitted = _int_count(payload.get("unsubmitted_order_count"), _int_count(getattr(ladder_obj, "not_attempted_child_count", 0)))
+    requested_n = _int_count(requested)
+    confirmed_n = _int_count(confirmed)
+    if requested_n > 0 and confirmed_n == requested_n and unknown == 0 and failed == 0 and unsubmitted == 0:
+        return True
+    if ladder_obj is not None and bool(getattr(ladder_obj, "verified", False)) and not bool(getattr(ladder_obj, "partial", False)):
+        return True
+    return False
 # Trade 2.0 — instrument resolution confirm / failure actions.
 BUTTON_RESOLVE_AGREE = ("Agree", "resolve:agree")
 BUTTON_RESOLVE_OTHER = ("Other...", "resolve:other")
@@ -775,7 +807,9 @@ class TradeWizard:
                 )
             rows.append(row)
         if state.exchange == "aftermath" and isinstance(state.ladder.get("incomplete"), dict):
-            rows.append([_button_row(*BUTTON_LADDER_INSPECT)])
+            incomplete = state.ladder.get("incomplete") or {}
+            if not _aftermath_ladder_fully_complete(incomplete):
+                rows.append([_button_row(*BUTTON_LADDER_INSPECT)])
         rows.append([_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)])
         return Screen(
             text=(
@@ -2949,6 +2983,24 @@ class TradeWizard:
                 lines.append("Note: Some orders were not verified or remain uncertain; check history before any retry.")
             if ladder_obj.exchange_reason:
                 lines.append(f"Exchange errors: {ladder_obj.exchange_reason}")
+        elif response.exchange == "aftermath" and ladder_obj is not None and _aftermath_ladder_fully_complete(data, ladder_obj):
+            requested_volume = data.get("requested_volume") or ladder_obj.requested_volume
+            confirmed_volume = data.get("confirmed_volume") or data.get("quantization", {}).get("quantized_total_volume") or ladder_obj.submitted_volume
+            if isinstance(data.get("quantization"), dict) and data["quantization"].get("quantized_total_volume"):
+                confirmed_volume = data.get("confirmed_volume") or data["quantization"]["quantized_total_volume"]
+            lines.extend([
+                "",
+                "☑ Ladder Successfully Placed",
+                f"Requested: {data.get('requested_order_count', ladder_obj.requested_order_count)} orders / {requested_volume}",
+                f"Confirmed: {data.get('confirmed_order_count', ladder_obj.accepted_child_count or 0)} orders / {confirmed_volume}",
+                f"Unknown: {data.get('unknown_order_count', 0)}",
+                f"Failed: {data.get('failed_order_count', 0)}",
+                f"Unsubmitted: {data.get('unsubmitted_order_count', 0)}",
+            ])
+            if data.get("last_successful_digest") or data.get("transaction_digest"):
+                lines.append(f"Last successful digest: {data.get('last_successful_digest') or data.get('transaction_digest')}")
+            if data.get("ladder_id") or data.get("execution_id"):
+                lines.append(f"Ladder ID: {data.get('ladder_id') or data.get('execution_id')}")
         elif response.exchange == "aftermath" and ladder_obj is not None and getattr(ladder_obj, "partial", False):
             lines.extend([
                 "",
@@ -3082,33 +3134,37 @@ class TradeWizard:
             error = response.error
             lines.extend(_render_error_lines(error, "Ladder submission failed."))
         if response.exchange == "aftermath":
-            incomplete = dict(data) if isinstance(data, dict) else {}
-            if ladder_obj is not None:
-                incomplete.setdefault("requested_order_count", ladder_obj.requested_order_count)
-                incomplete.setdefault("confirmed_order_count", ladder_obj.accepted_child_count)
-                incomplete.setdefault("unknown_order_count", ladder_obj.uncertain_child_count)
-                incomplete.setdefault("failed_order_count", ladder_obj.rejected_child_count)
-                incomplete.setdefault("unsubmitted_order_count", ladder_obj.not_attempted_child_count)
-                incomplete.setdefault("requested_volume", ladder_obj.requested_volume)
-                incomplete.setdefault("confirmed_volume", ladder_obj.submitted_volume)
-            incomplete["symbol"] = state.ladder.get("symbol") or incomplete.get("symbol")
-            incomplete["side"] = state.ladder.get("side") or incomplete.get("side")
-            incomplete["distribution"] = state.ladder.get("distribution") or incomplete.get("distribution")
-            incomplete["order_count"] = state.ladder.get("order_count") or incomplete.get("requested_order_count")
-            incomplete["total_volume"] = state.ladder.get("total_volume") or incomplete.get("requested_volume")
-            incomplete["start_price"] = state.ladder.get("start_price")
-            incomplete["end_price"] = state.ladder.get("end_price")
-            incomplete["execution_id"] = execution_id
-            state.ladder["execution_id"] = execution_id
-            state.ladder["incomplete"] = incomplete
+            if _aftermath_ladder_fully_complete(data, ladder_obj):
+                state.ladder.pop("incomplete", None)
+            else:
+                incomplete = dict(data) if isinstance(data, dict) else {}
+                if ladder_obj is not None:
+                    incomplete.setdefault("requested_order_count", ladder_obj.requested_order_count)
+                    incomplete.setdefault("confirmed_order_count", ladder_obj.accepted_child_count)
+                    incomplete.setdefault("unknown_order_count", ladder_obj.uncertain_child_count)
+                    incomplete.setdefault("failed_order_count", ladder_obj.rejected_child_count)
+                    incomplete.setdefault("unsubmitted_order_count", ladder_obj.not_attempted_child_count)
+                    incomplete.setdefault("requested_volume", ladder_obj.requested_volume)
+                    incomplete.setdefault("confirmed_volume", ladder_obj.submitted_volume)
+                incomplete["symbol"] = state.ladder.get("symbol") or incomplete.get("symbol")
+                incomplete["side"] = state.ladder.get("side") or incomplete.get("side")
+                incomplete["distribution"] = state.ladder.get("distribution") or incomplete.get("distribution")
+                incomplete["order_count"] = state.ladder.get("order_count") or incomplete.get("requested_order_count")
+                incomplete["total_volume"] = state.ladder.get("total_volume") or incomplete.get("requested_volume")
+                incomplete["start_price"] = state.ladder.get("start_price")
+                incomplete["end_price"] = state.ladder.get("end_price")
+                incomplete["execution_id"] = execution_id
+                state.ladder["execution_id"] = execution_id
+                state.ladder["incomplete"] = incomplete
         buttons = [[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]]
         if response.exchange == "aftermath":
             incomplete = state.ladder.get("incomplete") if isinstance(state.ladder.get("incomplete"), dict) else {}
             unknown = int(incomplete.get("unknown_order_count") or 0)
             unsubmitted = int(incomplete.get("unsubmitted_order_count") or 0)
-            buttons.append([_button_row(*BUTTON_LADDER_INSPECT)])
-            if unknown == 0 and unsubmitted > 0 and str(incomplete.get("failed_stage") or "") != "gas":
-                buttons.append([_button_row(*BUTTON_LADDER_RESUME)])
+            if incomplete and not _aftermath_ladder_fully_complete(incomplete, ladder_obj):
+                buttons.append([_button_row(*BUTTON_LADDER_INSPECT)])
+                if unknown == 0 and unsubmitted > 0 and str(incomplete.get("failed_stage") or "") != "gas":
+                    buttons.append([_button_row(*BUTTON_LADDER_RESUME)])
         return Screen(
             text="\n".join(lines).rstrip(),
             buttons=buttons,
@@ -3127,7 +3183,7 @@ class TradeWizard:
             execution_id = state.ladder.get("execution_id")
             state.ladder.clear()
             state.flow = None
-            if incomplete:
+            if incomplete and not _aftermath_ladder_fully_complete(incomplete):
                 state.ladder["incomplete"] = incomplete
                 if execution_id:
                     state.ladder["execution_id"] = execution_id
@@ -3143,8 +3199,9 @@ class TradeWizard:
         data = state.ladder.get("incomplete") if isinstance(state.ladder.get("incomplete"), dict) else {}
         unknown = int(data.get("unknown_order_count") or 0)
         unsubmitted = int(data.get("unsubmitted_order_count") or 0)
+        title = "☑ Ladder Successfully Placed" if _aftermath_ladder_fully_complete(data) else "Aftermath incomplete ladder"
         lines = [
-            "Aftermath incomplete ladder",
+            title,
             "",
             f"Ladder ID: {data.get('ladder_id') or data.get('execution_id') or state.ladder.get('execution_id') or '—'}",
             f"Symbol: {data.get('symbol') or state.symbol or '—'}",
@@ -3161,7 +3218,7 @@ class TradeWizard:
             lines.append("")
             lines.append("Unknown children will not be submitted. Resume is blocked until they are reconciled.")
         buttons = [[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]]
-        if unknown == 0 and unsubmitted > 0:
+        if unknown == 0 and unsubmitted > 0 and not _aftermath_ladder_fully_complete(data):
             buttons.append([_button_row(*BUTTON_LADDER_RESUME)])
         return Screen(text="\n".join(lines), buttons=buttons, state="ladder_inspect")
 
