@@ -15,8 +15,9 @@ import re
 import time
 from base64 import b64decode, b64encode
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _RETRY_AFTER_UNTIL: Dict[str, float] = {}
@@ -201,3 +202,162 @@ def submission_transport() -> str:
     if raw in {"sui_direct", "aftermath_api"}:
         return raw
     return "aftermath_api"
+
+
+AFTERMATH_SUI_DIRECT_MAX_ORDERS_PER_PTB = 10
+
+_POSTED_ORDER = "PostedOrder"
+_FILLED_TAKER = "FilledTakerOrder"
+_FILLED_MAKER = "FilledMakerOrders"
+_FILL_RECEIPT = "OrderbookFillReceipt"
+_CANCELED_ORDER = "CanceledOrder"
+_REDUCED_ORDER = "ReducedOrder"
+
+
+def event_type_name(event: Mapping[str, Any]) -> str:
+    if not isinstance(event, Mapping):
+        return ""
+    contents = event.get("contents") if isinstance(event.get("contents"), Mapping) else None
+    type_obj = (contents or {}).get("type") if contents else event.get("type")
+    if isinstance(type_obj, Mapping):
+        text = str(type_obj.get("repr") or type_obj.get("name") or "")
+    else:
+        text = str(type_obj or event.get("type") or "")
+    return text.rsplit("::", 1)[-1]
+
+
+def event_payload(event: Mapping[str, Any]) -> Dict[str, Any]:
+    if not isinstance(event, Mapping):
+        return {}
+    contents = event.get("contents") if isinstance(event.get("contents"), Mapping) else None
+    raw = None
+    if contents and isinstance(contents.get("json"), Mapping):
+        raw = contents.get("json")
+    elif isinstance(event.get("json"), Mapping):
+        raw = event.get("json")
+    elif isinstance(event.get("parsedJson"), Mapping):
+        raw = event.get("parsedJson")
+    return dict(raw) if isinstance(raw, Mapping) else {}
+
+
+def _norm_id(value: Any) -> str:
+    text = str(value or "").strip()
+    if text.endswith("n") and text[:-1].isdigit():
+        text = text[:-1]
+    return text
+
+
+def _intish(value: Any) -> int:
+    text = _norm_id(value)
+    try:
+        return int(Decimal(text))
+    except Exception:
+        return 0
+
+
+def map_events_to_children(
+    events: Sequence[Mapping[str, Any]],
+    expected_children: Sequence[Mapping[str, Any]],
+    *,
+    account_id: Optional[str] = None,
+    market_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Map Aftermath Move events to ladder children.
+
+    Transaction SUCCESS is not enough: each child must match a PostedOrder
+    and/or fill event. Unmatched children stay unknown.
+    """
+    posted_by_client: Dict[str, Dict[str, Any]] = {}
+    posted_by_order: Dict[str, Dict[str, Any]] = {}
+    fill_size: Dict[str, int] = {}
+    remaining_size: Dict[str, int] = {}
+    taker_fills: List[Dict[str, Any]] = []
+    wanted_account = _norm_id(account_id)
+    wanted_market = str(market_id or "").strip().lower()
+
+    for event in events or []:
+        kind = event_type_name(event)
+        payload = event_payload(event)
+        ch = str(payload.get("ch_id") or payload.get("marketId") or payload.get("market_id") or "").strip().lower()
+        if wanted_market and ch and ch != wanted_market:
+            continue
+        acct = _norm_id(payload.get("account_id") or payload.get("accountId") or payload.get("taker_account_id"))
+        if kind == _POSTED_ORDER:
+            if wanted_account and acct and acct != wanted_account:
+                continue
+            client = _norm_id(payload.get("client_order_id") or payload.get("clientOrderId"))
+            oid = _norm_id(payload.get("order_id") or payload.get("orderId"))
+            row = {
+                "order_id": oid,
+                "client_order_id": client,
+                "order_size": _intish(payload.get("order_size") or payload.get("size")),
+                "payload": payload,
+            }
+            if client:
+                posted_by_client[client] = row
+            if oid:
+                posted_by_order[oid] = row
+        elif kind == _FILL_RECEIPT:
+            oid = _norm_id(payload.get("order_id") or payload.get("orderId"))
+            if oid:
+                fill_size[oid] = fill_size.get(oid, 0) + _intish(payload.get("size"))
+        elif kind == _FILLED_MAKER:
+            for item in payload.get("events") or payload.get("fills") or []:
+                if not isinstance(item, Mapping):
+                    continue
+                oid = _norm_id(item.get("order_id") or item.get("orderId"))
+                if not oid:
+                    continue
+                fill_size[oid] = fill_size.get(oid, 0) + _intish(item.get("size"))
+                rem = item.get("sizeRemaining") or item.get("size_remaining")
+                if rem is not None:
+                    remaining_size[oid] = _intish(rem)
+        elif kind == _FILLED_TAKER:
+            taker_fills.append(payload)
+
+    results: List[Dict[str, Any]] = []
+    used_orders: set[str] = set()
+    for index, child in enumerate(expected_children):
+        client = _norm_id(child.get("clientOrderId") or child.get("client_order_id"))
+        posted = posted_by_client.get(client) if client else None
+        if posted is None:
+            # unique unused posted row matching size if only one left
+            posted = None
+        oid = str((posted or {}).get("order_id") or "")
+        filled = fill_size.get(oid, 0) if oid else 0
+        posted_size = int((posted or {}).get("order_size") or 0)
+        rem = remaining_size.get(oid)
+        if rem is None and posted_size:
+            rem = max(0, posted_size - filled)
+        state = "unknown"
+        if posted and filled <= 0:
+            state = "resting"
+        elif posted and rem is not None and rem > 0 and filled > 0:
+            state = "partial"
+        elif posted and filled > 0 and (rem == 0 or rem is None):
+            state = "filled"
+        elif not posted and taker_fills:
+            # Immediate taker fill: consume one unused taker fill.
+            state = "filled"
+            taker_fills.pop(0)
+        if oid:
+            used_orders.add(oid)
+        results.append({
+            "index": int(child.get("index", index)),
+            "state": state,
+            "order_id": oid or None,
+            "client_order_id": client or None,
+            "filled_size": filled,
+            "remaining_size": rem,
+            "source": "effects",
+        })
+    confirmed = [r for r in results if r["state"] in {"resting", "filled", "partial"}]
+    unknown = [r for r in results if r["state"] == "unknown"]
+    return {
+        "children": results,
+        "confirmed": confirmed,
+        "unknown": unknown,
+        "posted_count": len(posted_by_client) or len(posted_by_order),
+        "confirmed_count": len(confirmed),
+        "unknown_count": len(unknown),
+    }

@@ -53,10 +53,12 @@ from ..canonical import (
 
 from ._sui_signer import SuiSigner, SuiSigningError
 from ._aftermath_sui_transport import (
+    AFTERMATH_SUI_DIRECT_MAX_ORDERS_PER_PTB,
     artifact_public_fields,
     filter_new_live_orders,
     honor_retry_after,
     load_signed_transaction,
+    map_events_to_children,
     note_retry_after,
     order_ids_from_live,
     persist_signed_transaction,
@@ -1379,12 +1381,16 @@ def _ladder_submission_mode() -> str:
 def _ladder_batch_size() -> int:
     raw = _read_env("AFTERMATH_LADDER_BATCH_SIZE")
     if not raw:
-        return min(AFTERMATH_LADDER_DEFAULT_BATCH_SIZE, AFTERMATH_MAX_ORDERS_PER_PTB)
-    try:
-        value = int(raw)
-    except ValueError:
         value = AFTERMATH_LADDER_DEFAULT_BATCH_SIZE
-    return max(1, min(value, AFTERMATH_MAX_ORDERS_PER_PTB))
+    else:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = AFTERMATH_LADDER_DEFAULT_BATCH_SIZE
+    cap = AFTERMATH_MAX_ORDERS_PER_PTB
+    if submission_transport() == "sui_direct":
+        cap = min(cap, AFTERMATH_SUI_DIRECT_MAX_ORDERS_PER_PTB)
+    return max(1, min(value, cap))
 
 
 def _ladder_batch_pause_seconds() -> float:
@@ -1566,6 +1572,12 @@ def _query_sui_transaction(digest: str) -> Dict[str, Any]:
           status
           digest
           executionError { message }
+          events(first: 50) {
+            nodes {
+              sequenceNumber
+              contents { json type { repr } }
+            }
+          }
         }
       }
     }
@@ -1580,6 +1592,49 @@ def _query_sui_transaction(digest: str) -> Dict[str, Any]:
         return {}
     row = data.get("transaction")
     return dict(row) if isinstance(row, Mapping) else {}
+
+
+def _effects_execution_status(tx: Mapping[str, Any]) -> str:
+    effects = tx.get("effects") if isinstance(tx, Mapping) else None
+    if not isinstance(effects, Mapping):
+        return "UNKNOWN"
+    status = effects.get("status")
+    if isinstance(status, Mapping):
+        if status.get("success") is True:
+            return "SUCCESS"
+        if status.get("success") is False or status.get("failure") or status.get("error"):
+            return "FAILURE"
+        inner = str(status.get("status") or "").upper()
+        if inner == "SUCCESS":
+            return "SUCCESS"
+        if inner in {"FAILURE", "FAILED"}:
+            return "FAILURE"
+        return "UNKNOWN"
+    text = str(status or "").upper()
+    if text == "SUCCESS":
+        return "SUCCESS"
+    if text in {"FAILURE", "FAILED"}:
+        return "FAILURE"
+    return "UNKNOWN"
+
+
+def _effects_event_nodes(tx: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    effects = tx.get("effects") if isinstance(tx, Mapping) else None
+    if not isinstance(effects, Mapping):
+        return []
+    events = effects.get("events")
+    if isinstance(events, Mapping):
+        nodes = events.get("nodes") or events.get("edges") or []
+        out: List[Dict[str, Any]] = []
+        for node in nodes:
+            if isinstance(node, Mapping) and isinstance(node.get("node"), Mapping):
+                out.append(dict(node["node"]))
+            elif isinstance(node, Mapping):
+                out.append(dict(node))
+        return out
+    if isinstance(events, list):
+        return [dict(e) for e in events if isinstance(e, Mapping)]
+    return []
 
 
 def _sign_and_submit(
@@ -1912,11 +1967,58 @@ def _verify_ladder_children(
     attempts: int = AFTERMATH_LADDER_VERIFY_ATTEMPTS,
     delay_seconds: float = AFTERMATH_LADDER_VERIFY_DELAY_SECONDS,
     exclude_order_ids: Optional[Sequence[str] | set[str]] = None,
+    transaction_digest: Optional[str] = None,
 ) -> Tuple[int, List[Dict[str, Any]], int, List[Mapping[str, Any]]]:
-    """Poll live open orders until every *new* expected child is visible or timeout."""
-    if not ch_id or not expected_children:
-        return 0, [], 0, list(expected_children)
+    """Confirm children from transaction effects, then supplementary open orders."""
+    if not expected_children:
+        return 0, [], 0, []
     excluded = list(exclude_order_ids or [])
+    digest = str(transaction_digest or "").strip()
+    account_id = str(credentials.get("account_id") or "")
+
+    if digest and _looks_like_sui_transaction_digest(digest):
+        tx = _query_sui_transaction(digest)
+        last_status = _effects_execution_status(tx)
+        if last_status == "FAILURE":
+            return 0, [], 1, list(expected_children)
+        if last_status == "SUCCESS":
+            mapped = map_events_to_children(
+                _effects_event_nodes(tx),
+                expected_children,
+                account_id=account_id,
+                market_id=ch_id,
+            )
+            mapped_rows = []
+            leftover = []
+            for child, row in zip(expected_children, mapped.get("children") or []):
+                if row.get("state") in {"resting", "filled", "partial"}:
+                    mapped_rows.append({
+                        "order_id": row.get("order_id") or "",
+                        "price": str(child.get("price") or ""),
+                        "size": str(child.get("amount") or child.get("size") or ""),
+                        "side": str(child.get("side") or ""),
+                        "client_order_id": row.get("client_order_id") or "",
+                        "effects_state": row.get("state"),
+                        "preexisting": False,
+                    })
+                else:
+                    leftover.append(child)
+            if not leftover:
+                return len(mapped_rows), mapped_rows, 1, []
+            extra_count, extra_rows, extra_attempts, still = _verify_ladder_children(
+                credentials,
+                ch_id,
+                leftover,
+                attempts=attempts,
+                delay_seconds=delay_seconds,
+                exclude_order_ids=excluded,
+                transaction_digest=None,
+            )
+            return len(mapped_rows) + extra_count, mapped_rows + extra_rows, extra_attempts, list(still)
+        # UNKNOWN / delayed indexing: supplementary open-order poll below.
+
+    if not ch_id:
+        return 0, [], 0, list(expected_children)
 
     def _read() -> List[Dict[str, Any]]:
         return _open_orders_for(credentials, ch_id)
@@ -2557,7 +2659,20 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                     "orders": batch_orders,
                 }
                 try:
-                    submit = _sign_and_submit(credentials, "createOrders", batch_payload)
+                    submit = _sign_and_submit(
+                        credentials,
+                        "createOrders",
+                        batch_payload,
+                        persist_meta={
+                            "execution_id": ladder_id,
+                            "child_indices": indices,
+                            "client_order_ids": [
+                                str(order.get("clientOrderId") or "")
+                                for order in batch_orders
+                                if order.get("clientOrderId")
+                            ],
+                        },
+                    )
                 except Exception as exc:  # noqa: BLE001
                     error_text = str(exc)
                     any_failed = True
@@ -2619,7 +2734,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                     digest = candidate
             last_digest = digest or last_digest
             accepted, rows, verify_attempts, remaining_expected = _verify_ladder_children(
-                credentials, ch_id, batch_expected, exclude_order_ids=preexisting_ids
+                credentials, ch_id, batch_expected, exclude_order_ids=preexisting_ids, transaction_digest=digest
             )
             matched_rows.extend(rows)
             accepted_total += accepted
