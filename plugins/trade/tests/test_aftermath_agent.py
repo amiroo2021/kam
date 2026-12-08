@@ -1195,6 +1195,111 @@ class AftermathAgentTests(unittest.TestCase):
         matched = data.get("matched_children") or []
         self.assertEqual(len(matched), 3)
 
+    def test_ladder_verifies_after_delayed_indexing_before_next_batch(self) -> None:
+        """The ladder must keep polling until the first batch is indexed,
+        then continue to later batches without duplicate submissions."""
+        self.set_account()
+        os.environ["AFTERMATH_LADDER_BATCH_SIZE"] = "5"
+        os.environ["AFTERMATH_LADDER_BATCH_PAUSE_SECONDS"] = "0"
+        submit_calls: list = []
+        build_calls: list = []
+        live_open_orders: list[dict] = []
+        pending_submit_orders: list[dict] = []
+        slept: list[float] = []
+        pending_delay_reads = 0
+        base_market = "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a"
+
+        def fake_post(credentials, path, payload):
+            nonlocal pending_delay_reads
+            if path == "/api/perpetuals/all-markets":
+                return {
+                    "markets": [
+                        {
+                            "objectId": base_market,
+                            "marketParams": {
+                                "baseAssetSymbol": "SOLUSD",
+                                "tickSize": "10000n",
+                                "lotSize": "10000n",
+                                "scalingFactor": 1e-6,
+                                "minOrderUsdValue": 1.0,
+                            },
+                        }
+                    ]
+                }
+            if path == "/api/perpetuals/account/max-order-size":
+                return {"maxOrderSize": "100000000n"}
+            if path == "/api/ccxt/accounts":
+                return [
+                    {"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563", "type": "capability", "accountNumber": "672"},
+                ]
+            if path == "/api/ccxt/myPendingOrders":
+                if pending_delay_reads > 0:
+                    pending_delay_reads -= 1
+                    return []
+                return list(live_open_orders)
+            if path.startswith("/api/ccxt/build/createOrders"):
+                build_calls.append(payload)
+                orders = payload.get("orders", [])
+                self.assertLessEqual(len(orders), 5)
+                pending_submit_orders[:] = [dict(order) for order in orders]
+                return {
+                    "transactionBytes": base64.b64encode(b"FAKE-TX-BYTES").decode(),
+                    "signingDigest": base64.b64encode(b"deadbeefdeadbeefdeadbeefdeadbeef").decode(),
+                }
+            if path.startswith("/api/ccxt/submit/createOrders"):
+                submit_calls.append(payload)
+                batch_no = len(submit_calls)
+                for i, order in enumerate(list(pending_submit_orders)):
+                    live_open_orders.append({
+                        "id": f"B{batch_no}-{i}",
+                        "price": float(order["price"]),
+                        "remaining": float(order["amount"]),
+                        "side": str(order["side"]),
+                        "status": "open",
+                        "symbol": "SOL/USD:USDC",
+                    })
+                pending_delay_reads = 1
+                return {"digest": f"0xBATCH{batch_no}", "txDigest": f"0xBATCH{batch_no}"}
+            raise AssertionError(f"unexpected POST path: {path}")
+
+        with mock.patch.object(aftermath, "_post_json", side_effect=fake_post), \
+             mock.patch.object(aftermath.time, "sleep", side_effect=lambda s: slept.append(s)), \
+             mock.patch.object(aftermath, "_balance", return_value=aftermath.make_success(  # type: ignore[attr-defined]
+                 operation="balance", exchange="aftermath", account="main",
+                 balance=aftermath.normalize_balance("100", "USD"),  # type: ignore[attr-defined]
+             )):
+            response = aftermath.execute({
+                "operation": "ladder", "account": "main", "symbol": "SOL-PERP", "side": "buy",
+                "order_count": 12, "total_volume": "12", "start_price": "20", "end_price": "32",
+                "distribution": "uniform", "dry_run": False,
+            })
+
+        self.assertTrue(response.success, msg=str(response))
+        ld = response.ladder
+        assert ld is not None
+        self.assertEqual(ld.requested_order_count, 12)
+        self.assertEqual(ld.accepted_child_count, 12)
+        self.assertEqual(ld.submitted_order_count, 12)
+        self.assertEqual(ld.batch_count, 3)
+        self.assertTrue(ld.verified)
+        self.assertEqual(ld.status, "submitted")
+        self.assertEqual(len(build_calls), 3)
+        self.assertEqual(len(submit_calls), 3)
+        self.assertEqual(len(live_open_orders), 12)
+        self.assertEqual(slept, [1.5, 1.5, 1.5])
+        data = response.data if isinstance(response.data, dict) else {}
+        self.assertEqual(data.get("batch_size"), 5)
+        self.assertEqual(data.get("verify_attempts"), 2)
+        self.assertEqual(data.get("confirmed_order_count"), 12)
+        self.assertEqual(data.get("unknown_order_count"), 0)
+        self.assertEqual(data.get("unsubmitted_order_count"), 0)
+        self.assertEqual(data.get("failed_order_count"), 0)
+        self.assertEqual(data.get("failure_code"), None)
+        batches = data.get("batches") or []
+        self.assertEqual(len(batches), 3)
+        self.assertTrue(all(batch.get("verify_attempts") == 2 for batch in batches))
+        self.assertTrue(all(batch.get("verification_remaining_count") == 0 for batch in batches))
+
     def test_ladder_batches_sequentially_and_stops_on_ambiguous_failure(self) -> None:
         """The ladder must preserve the original child plan, submit in fixed
         batches, verify each batch before continuing, and stop safely on an
@@ -1619,6 +1724,173 @@ class AftermathAgentTests(unittest.TestCase):
         self.assertIn("action:balance", str(action.buttons))
         balance = wizard.handle_callback(chat_key, "action:balance")
         self.assertIn("Balance: 42.00 USD", balance.text)
+
+    def test_ladder_sequential_submission_uses_individual_create_order_path(self) -> None:
+        """Sequential mode must submit one child at a time through the working
+        single-order path while preserving the full ladder shape."""
+        self.set_account()
+        base_market = "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a"
+        for count in (10, 20, 50, 100, 250):
+            build_calls: list = []
+            submit_calls: list = []
+            live_open_orders: list[dict] = []
+
+            def fake_post(credentials, path, payload):
+                if path == "/api/perpetuals/all-markets":
+                    return {
+                        "markets": [
+                            {
+                                "objectId": base_market,
+                                "marketParams": {
+                                    "baseAssetSymbol": "SOLUSD",
+                                    "tickSize": "10000n",
+                                    "lotSize": "10000n",
+                                    "scalingFactor": 1e-6,
+                                    "minOrderUsdValue": 1.0,
+                                },
+                            }
+                        ]
+                    }
+                if path == "/api/perpetuals/account/max-order-size":
+                    return {"maxOrderSize": "100000000n"}
+                if path == "/api/ccxt/accounts":
+                    return [
+                        {"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563", "type": "capability", "accountNumber": "672"},
+                    ]
+                if path == "/api/ccxt/myPendingOrders":
+                    return list(live_open_orders)
+                if path.startswith("/api/ccxt/build/createOrders"):
+                    build_calls.append(payload)
+                    orders = payload.get("orders", [])
+                    self.assertEqual(len(orders), 1)
+                    self.assertTrue(orders[0].get("clientOrderId"))
+                    return {
+                        "transactionBytes": base64.b64encode(b"FAKE-TX-BYTES").decode(),
+                        "signingDigest": base64.b64encode(b"deadbeefdeadbeefdeadbeefdeadbeef").decode(),
+                    }
+                if path.startswith("/api/ccxt/submit/createOrders"):
+                    submit_calls.append(payload)
+                    order = dict(build_calls[-1]["orders"][0])
+                    live_open_orders.append({
+                        "id": f"SEQ-{len(submit_calls)}",
+                        "price": float(order["price"]),
+                        "remaining": float(order["amount"]),
+                        "side": str(order["side"]),
+                        "status": "open",
+                        "symbol": "SOL/USD:USDC",
+                    })
+                    return {"digest": f"0xSEQ{len(submit_calls)}", "txDigest": f"0xSEQ{len(submit_calls)}"}
+                raise AssertionError(f"unexpected POST path: {path}")
+
+            with mock.patch.dict(os.environ, {
+                "AFTERMATH_LADDER_SUBMISSION_MODE": "sequential",
+                "AFTERMATH_LADDER_BATCH_SIZE": "10",
+                "AFTERMATH_LADDER_BATCH_PAUSE_SECONDS": "0",
+            }, clear=False), \
+                 mock.patch.object(aftermath, "_post_json", side_effect=fake_post), \
+                 mock.patch.object(aftermath.time, "sleep", side_effect=lambda s: None), \
+                 mock.patch.object(aftermath, "_balance", return_value=aftermath.make_success(  # type: ignore[attr-defined]
+                     operation="balance", exchange="aftermath", account="main",
+                     balance=aftermath.normalize_balance("100", "USD"),  # type: ignore[attr-defined]
+                 )):
+                response = aftermath.execute({
+                    "operation": "ladder", "account": "main", "symbol": "SOL-PERP", "side": "buy",
+                    "order_count": count, "total_volume": str(count), "start_price": "20", "end_price": "32",
+                    "distribution": "uniform", "dry_run": False,
+                })
+
+            self.assertTrue(response.success, msg=f"count={count}: {response}")
+            ld = response.ladder
+            assert ld is not None
+            self.assertEqual(ld.requested_order_count, count)
+            self.assertEqual(ld.submitted_order_count, count)
+            self.assertEqual(ld.accepted_child_count, count)
+            self.assertEqual(ld.batch_count, count)
+            self.assertTrue(ld.verified)
+            self.assertEqual(ld.status, "submitted")
+            self.assertEqual(len(build_calls), count)
+            self.assertEqual(len(submit_calls), count)
+            self.assertEqual(len(live_open_orders), count)
+            data = response.data if isinstance(response.data, dict) else {}
+            self.assertEqual(data.get("submission_mode"), "sequential")
+            self.assertEqual(data.get("batch_size"), 10)
+            self.assertEqual(data.get("confirmed_order_count"), count)
+            self.assertEqual(data.get("unsubmitted_order_count"), 0)
+            self.assertEqual(data.get("unknown_order_count"), 0)
+            self.assertEqual(data.get("failed_order_count"), 0)
+
+    def test_wizard_reports_aftermath_verification_timeout_details(self) -> None:
+        class FakeDesk:
+            def execute(self, request):
+                ladder = aftermath.CanonicalLadderResult(  # type: ignore[attr-defined]
+                    symbol="SOL",
+                    side="buy",
+                    distribution="uniform",
+                    requested_order_count=50,
+                    submitted_order_count=0,
+                    requested_volume="50",
+                    submitted_volume="0",
+                    batch_count=1,
+                    verified=False,
+                    partial=False,
+                    status="failed",
+                    accepted_child_count=0,
+                    omitted_order_count=50,
+                    rejected_child_count=0,
+                    uncertain_child_count=50,
+                    not_attempted_child_count=40,
+                )
+                response = aftermath.make_failure(  # type: ignore[attr-defined]
+                    operation="ladder",
+                    exchange="aftermath",
+                    account="main",
+                    code="LADDER_VERIFICATION_TIMEOUT",
+                    message="Aftermath verification did not confirm every child after 4 attempts",
+                    ladder=ladder,
+                )
+                object.__setattr__(response, "data", {
+                    "requested_order_count": 50,
+                    "requested_volume": "50",
+                    "confirmed_order_count": 0,
+                    "confirmed_volume": "0",
+                    "unknown_order_count": 50,
+                    "unknown_volume": "50",
+                    "failed_order_count": 0,
+                    "failed_volume": "0",
+                    "unsubmitted_order_count": 40,
+                    "unsubmitted_volume": "40",
+                    "failed_stage": "verify",
+                    "verify_attempts": 4,
+                    "failure_code": "LADDER_VERIFICATION_TIMEOUT",
+                    "first_error": "Aftermath verification did not confirm every child after 4 attempts",
+                    "transaction_digest": "0xBATCH1",
+                    "batches": [{"batch": 1, "status": "partial", "verification_result": "partial"}],
+                    "failures": [{"batch": 1, "error": "Aftermath verification did not confirm every child after 4 attempts"}],
+                })
+                return response
+
+        wizard = TradeWizard(tradedesk=FakeDesk())  # type: ignore[arg-type]
+        chat_key = ("chat", "aftermath-verify-timeout")
+        state = wizard._state_for(chat_key)
+        state.exchange = "aftermath"
+        state.account = "main"
+        state.symbol = "SOL"
+        state.state = "ladder"
+        state.ladder = {
+            "symbol": "SOL-PERP",
+            "side": "buy",
+            "distribution": "uniform",
+            "order_count": 50,
+            "total_volume": "50",
+            "start_price": "20",
+            "end_price": "32",
+        }
+        screen = wizard._handle_ladder_confirm(chat_key, "confirm")
+        self.assertIn("Ladder Verification Timed Out", screen.text)
+        self.assertIn("Failed batch: 1", screen.text)
+        self.assertIn("Verification attempts: 4", screen.text)
+        self.assertIn("Code: LADDER_VERIFICATION_TIMEOUT", screen.text)
+        self.assertNotIn("LADDER_BUILD_FAILED", screen.text)
 
     def test_private_key_not_exposed_in_accounts_or_errors(self) -> None:
         secret = "suiprivkey1thismustnotleak"
