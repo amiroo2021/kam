@@ -56,7 +56,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 import base58
 
@@ -1387,6 +1387,80 @@ def _signed_cancel_order(
     return False, last_reason
 
 
+def _pacifica_book_side(side: str) -> str:
+    """Map wizard/canonical side to Pacifica book side.
+
+    Display aggregation uses bid -> buy and ask -> sell. Cancel must
+    use the same mapping. buy/long/bid -> bid; sell/short/ask -> ask.
+    """
+    token = str(side or "").strip().lower()
+    if token in {"buy", "long", "bid"}:
+        return "bid"
+    if token in {"sell", "short", "ask"}:
+        return "ask"
+    raise ValueError("side must be buy or sell")
+
+
+def _order_id_from_row(row: Mapping[str, Any]) -> Optional[int]:
+    if not isinstance(row, Mapping):
+        return None
+    for key in ("order_id", "orderId", "id"):
+        raw = row.get(key)
+        if raw in (None, ""):
+            continue
+        try:
+            value = int(str(raw).strip())
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return None
+
+
+def _select_open_limit_targets(
+    orders: List[Dict[str, Any]],
+    listed_symbol: str,
+    book_side: str,
+) -> List[int]:
+    """Select native order_ids using the same filters as display groups."""
+    wanted_symbol = str(listed_symbol or "").strip().upper()
+    wanted_side = str(book_side or "").strip().lower()
+    out: List[int] = []
+    seen: set = set()
+    for row in orders:
+        if not isinstance(row, dict):
+            continue
+        if not _is_open_limit_order(row):
+            continue
+        row_symbol = str(row.get("symbol") or "").strip().upper()
+        row_side = str(row.get("side") or "").strip().lower()
+        if row_symbol != wanted_symbol or row_side != wanted_side:
+            continue
+        order_id = _order_id_from_row(row)
+        if order_id is None or order_id in seen:
+            continue
+        seen.add(order_id)
+        out.append(order_id)
+    return out
+
+
+def _count_open_limit_by_side(
+    orders: List[Dict[str, Any]],
+    listed_symbol: str,
+) -> Dict[str, int]:
+    wanted = str(listed_symbol or "").strip().upper()
+    counts = {"bid": 0, "ask": 0}
+    for row in orders:
+        if not isinstance(row, dict) or not _is_open_limit_order(row):
+            continue
+        if str(row.get("symbol") or "").strip().upper() != wanted:
+            continue
+        side = str(row.get("side") or "").strip().lower()
+        if side in counts:
+            counts[side] += 1
+    return counts
+
+
 def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     """Cancel every open limit order for ``(symbol, side)`` on the account.
 
@@ -1451,7 +1525,7 @@ def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> Canoni
             code="INSTRUMENT_RESOLUTION_UNAVAILABLE",
             message=sanitize_error_message(str(exc)),
         )
-    pacific_side = "bid" if canonical_side == "long" else "ask"
+    pacific_side = _pacifica_book_side(canonical_side)
 
     # --- 1. snapshot open orders ---
     try:
@@ -1463,35 +1537,47 @@ def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> Canoni
             message=sanitize_error_message(str(exc)),
         )
 
-    # --- 2. identify targets ---
-    target_ids: List[int] = []
-    for row in before:
-        if not isinstance(row, dict):
-            continue
-        row_symbol = str(row.get("symbol") or "").strip().upper()
-        row_side = str(row.get("side") or "").strip().lower()
-        if row_symbol != canonical or row_side != pacific_side:
-            continue
-        raw_id = row.get("order_id")
-        try:
-            order_id = int(str(raw_id))
-        except (TypeError, ValueError):
-            continue
-        target_ids.append(order_id)
+    # --- 2. identify targets (same symbol/side rules as display) ---
+    target_ids = _select_open_limit_targets(before, canonical, pacific_side)
+    same_symbol = _count_open_limit_by_side(before, canonical)
 
-    # Empty target set: the user confirmed a cancel of a group that
-    # is already gone (race with another client, or a stale wizard
-    # view). This is a verified, no-op success.
+    # Empty target set is NOT a verified success. Display uses bid=buy
+    # / ask=sell; a mapping bug here used to report remaining=0 Passed.
     if not target_ids:
-        return make_success(
+        opposite = "ask" if pacific_side == "bid" else "bid"
+        reason = (
+            "No matching open %s %s (%s) limit orders. Snapshot: %s open "
+            "limit orders; %s bid=%s ask=%s."
+            % (
+                canonical,
+                canonical_side,
+                pacific_side,
+                len(before),
+                canonical,
+                same_symbol.get("bid", 0),
+                same_symbol.get("ask", 0),
+            )
+        )
+        status = "selection_mismatch" if same_symbol.get(opposite, 0) else "already_absent"
+        return make_failure(
             operation="cancel_order_group", exchange=name, account=creds["account"],
+            code="NO_MATCHING_ORDERS",
+            message=reason,
             cancel_group=CanonicalCancelGroupResult(
                 symbol=symbol, side=canonical_side,
                 targeted_order_count=0, cancelled_order_count=0,
                 confirmed_absent_count=0, remaining_target_count=0,
-                verified=True, partial=False, status="success",
+                verified=False, partial=False, status=status,
                 batch_count=0, batches=[],
+                requested_cancel_count=0,
+                exchange_reason=reason,
             ),
+            data={
+                "snapshot_open_limit": len(before),
+                "symbol_bid": same_symbol.get("bid", 0),
+                "symbol_ask": same_symbol.get("ask", 0),
+                "book_side": pacific_side,
+            },
         )
 
     # --- 3. cancel each target in parallel ---
@@ -1502,7 +1588,7 @@ def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> Canoni
     per_order_outcome: Dict[int, Tuple[bool, str]] = {}
 
     def _cancel_one(order_id: int) -> Tuple[int, bool, str]:
-        ok, reason = _signed_cancel_order(creds, symbol, order_id)
+        ok, reason = _signed_cancel_order(creds, canonical, order_id)
         return order_id, ok, reason
 
     with ThreadPoolExecutor(max_workers=PACIFICA_CANCEL_CONCURRENCY) as pool:
@@ -1551,24 +1637,15 @@ def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> Canoni
                 targeted_order_count=len(target_ids),
                 cancelled_order_count=accepted,
                 confirmed_absent_count=0,
-                remaining_target_count=len(target_ids) - accepted,
+                remaining_target_count=len(target_ids),
                 verified=False, partial=True, status="partial",
                 batch_count=len(batches), batches=batches,
+                requested_cancel_count=len(target_ids),
+                exchange_reason=snapshot_error,
             ),
         )
 
-    still_open_ids = set()
-    for row in after_open:
-        if not isinstance(row, dict):
-            continue
-        row_symbol = str(row.get("symbol") or "").strip().upper()
-        row_side = str(row.get("side") or "").strip().lower()
-        if row_symbol != canonical or row_side != pacific_side:
-            continue
-        try:
-            still_open_ids.add(int(str(row.get("order_id"))))
-        except (TypeError, ValueError):
-            continue
+    still_open_ids = set(_select_open_limit_targets(after_open, canonical, pacific_side))
 
     confirmed_absent = sum(1 for oid in target_ids if oid not in still_open_ids)
     remaining = len(target_ids) - confirmed_absent
@@ -1586,6 +1663,8 @@ def _execute_cancel_order_group(account: str, request: Dict[str, Any]) -> Canoni
         status="success" if verified else "partial",
         batch_count=len(batches),
         batches=batches,
+        requested_cancel_count=len(target_ids),
+        verified_cancel_count=confirmed_absent,
     )
     if verified:
         return make_success(

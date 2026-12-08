@@ -399,7 +399,17 @@ class TestPacificaCancelOrderGroupSide(unittest.TestCase):
 
     def test_cancel_order_group_accepts_sell_side(self) -> None:
         open_orders = [
-            {"symbol": "ZEC", "side": "ask", "order_id": 191},
+            {
+                "symbol": "ZEC",
+                "side": "ask",
+                "order_id": 191,
+                "order_type": "limit",
+                "price": "400",
+                "initial_amount": "1",
+                "filled_amount": "0",
+                "cancelled_amount": "0",
+                "stop_parent_order_id": None,
+            },
         ]
 
         with mock.patch.object(pacifica, "_lookup_credentials", return_value={"account": "amiroo", "address": "addr"}), \

@@ -3384,7 +3384,7 @@ class TradeWizard:
             remaining = int(result.remaining_target_count or 0)
             failed = max(0, remaining)
             status = str(result.status or "").strip().lower()
-            verified = bool(result.verified) and remaining == 0
+            verified = bool(result.verified) and remaining == 0 and targeted > 0
             if status == "dry_run":
                 title = "🧪 Cancellation Preview"
             elif verified and targeted > 0 and cancelled > 0:
