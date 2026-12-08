@@ -151,7 +151,7 @@ class AftermathAgentTests(unittest.TestCase):
         if path == "/api/perpetuals/markets/prices":
             return {"marketsPrices": [{"marketId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a", "basePrice": 19, "midPrice": 20, "markPrice": 21}]}
         if path == "/api/perpetuals/account/max-order-size":
-            # Cap at 100 SOL per order — large enough that no test ladder trips it.
+            # Large enough that ladder capacity checks don't trip in tests.
             return {"maxOrderSize": "100000000n"}
         if path == "/api/ccxt/accounts":
             # Capability object ID (the on-chain object Aftermath's build paths want).
@@ -1195,82 +1195,123 @@ class AftermathAgentTests(unittest.TestCase):
         matched = data.get("matched_children") or []
         self.assertEqual(len(matched), 3)
 
-    def test_ladder_packs_into_multiple_batches_when_total_exceeds_cap(self) -> None:
-        """When the live withdrawable forces a per-batch cap below the
-        ladder's total notional, the agent must split into ≥2 batches while
-        preserving every child price and size.
-        """
+    def test_ladder_batches_sequentially_and_stops_on_ambiguous_failure(self) -> None:
+        """The ladder must preserve the original child plan, submit in fixed
+        batches, verify each batch before continuing, and stop safely on an
+        ambiguous 502 without auto-resubmitting the remaining children."""
         self.set_account()
+        os.environ["AFTERMATH_LADDER_BATCH_SIZE"] = "5"
+        os.environ["AFTERMATH_LADDER_BATCH_PAUSE_SECONDS"] = "0"
         submit_calls: list = []
+        live_open_orders: list[dict] = []
+        build_calls: list = []
+        slept: list[float] = []
+        pending_submit_orders: list[dict] = []
+        base_market = "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a"
 
         def fake_post(credentials, path, payload):
             if path == "/api/perpetuals/all-markets":
                 return {
                     "markets": [
-                        {"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
-                         "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n",
-                                          "lotSize": "10000n", "scalingFactor": 1e-6,
-                                          "minOrderUsdValue": 1.0}}
+                        {
+                            "objectId": base_market,
+                            "marketParams": {
+                                "baseAssetSymbol": "SOLUSD",
+                                "tickSize": "10000n",
+                                "lotSize": "10000n",
+                                "scalingFactor": 1e-6,
+                                "minOrderUsdValue": 1.0,
+                            },
+                        }
                     ]
                 }
+            if path == "/api/perpetuals/account/max-order-size":
+                return {"maxOrderSize": "100000000n"}
             if path == "/api/ccxt/accounts":
                 return [
-                    {"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563",
-                     "type": "capability", "accountNumber": "672"},
+                    {"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563", "type": "capability", "accountNumber": "672"},
                 ]
             if path == "/api/ccxt/myPendingOrders":
-                # Verification: each expected child exists with matching price/size.
-                return [
-                    {"id": f"L{i}", "price": 20.0 + i, "remaining": 1.0,
-                     "side": "sell", "status": "open"}
-                    for i in range(3)
-                ]
-            if path.startswith("/api/ccxt/build/"):
-                # ONE-PTB attempt carries all 3 children → fail to simulate
-                # the per-PTB cap; subsequent fallback batches succeed.
-                if len(payload.get("orders", [])) == 3:
-                    raise RuntimeError(
-                        "Aftermath HTTP 500 on /api/ccxt/build/createOrders: "
-                        "Error with ID: #simulated_one_ptb_cap"
-                    )
+                return list(live_open_orders)
+            if path.startswith("/api/ccxt/build/createOrders"):
+                build_calls.append(payload)
+                orders = payload.get("orders", [])
+                self.assertLessEqual(len(orders), 5)
+                pending_submit_orders[:] = [dict(order) for order in orders]
                 return {
                     "transactionBytes": base64.b64encode(b"FAKE-TX-BYTES").decode(),
                     "signingDigest": base64.b64encode(b"deadbeefdeadbeefdeadbeefdeadbeef").decode(),
                 }
-            if path.startswith("/api/ccxt/submit/"):
-                submit_calls.append((path, payload))
-                return {"digest": "0xFAKEDIGEST", "txDigest": "0xFAKEDIGEST"}
+            if path.startswith("/api/ccxt/submit/createOrders"):
+                submit_calls.append(payload)
+                batch_no = len(submit_calls)
+                orders = list(pending_submit_orders)
+                if batch_no == 1:
+                    for i, order in enumerate(orders):
+                        live_open_orders.append({
+                            "id": f"B{batch_no}-{i}",
+                            "price": float(order["price"]),
+                            "remaining": float(order["amount"]),
+                            "side": str(order["side"]),
+                            "status": "open",
+                        })
+                    return {"digest": f"0xBATCH{batch_no}", "txDigest": f"0xBATCH{batch_no}"}
+                raise RuntimeError(
+                    "Aftermath HTTP 502 on /api/ccxt/submit/createOrders: Cloudflare origin_bad_gateway"
+                )
             raise AssertionError(f"unexpected POST path: {path}")
 
-        # Withdrawable $10 → cap ≈ $8.50 → ladder 3 orders of $7 each ($21
-        # total). ONE-PTB attempt fails (simulated per-PTB cap); fallback
-        # packs into 3 single-order batches.
         fake_balance = aftermath.make_success(
             operation="balance", exchange="aftermath", account="main",
             balance=aftermath.normalize_balance("100", "USD"),
             portfolio_summary=CanonicalPortfolioSummary(
-                account_value="100", withdrawable="10", margin_used="90",
+                account_value="100", withdrawable="100", margin_used="0",
                 total_position_value="0", unit="USD",
             ),
         )
 
         with mock.patch.object(aftermath, "_post_json", side_effect=fake_post), \
+             mock.patch.object(aftermath.time, "sleep", side_effect=lambda s: slept.append(s)), \
              mock.patch.object(aftermath, "_balance", return_value=fake_balance):
             response = aftermath.execute({
                 "operation": "ladder", "account": "main", "symbol": "SOL-PERP", "side": "sell",
-                "order_count": 3, "total_volume": "3", "start_price": "20", "end_price": "22",
+                "order_count": 12, "total_volume": "12", "start_price": "20", "end_price": "32",
                 "distribution": "uniform", "dry_run": False,
             })
+
         self.assertTrue(response.success, msg=str(response))
         ld = response.ladder
-        self.assertEqual(ld.requested_order_count, 3)
-        self.assertEqual(ld.submitted_order_count, 3)
-        self.assertEqual(ld.accepted_child_count, 3)
-        self.assertEqual(ld.batch_count, 3, "$21 ladder packs into 3 batches of $7 each")
-        self.assertEqual(len(submit_calls), 3)
-        # Every batch must use the createOrders build/submit path.
-        for path, _ in submit_calls:
-            self.assertEqual(path, "/api/ccxt/submit/createOrders")
+        assert ld is not None
+        self.assertEqual(ld.requested_order_count, 12)
+        self.assertEqual(ld.accepted_child_count, 5)
+        self.assertEqual(ld.submitted_order_count, 5)
+        self.assertEqual(ld.batch_count, 2)
+        self.assertTrue(ld.partial)
+        self.assertEqual(ld.status, "partial")
+        self.assertEqual(ld.not_attempted_child_count, 2)
+        self.assertEqual(ld.uncertain_child_count, 5)
+        self.assertEqual(len(build_calls), 2)
+        self.assertEqual(len(submit_calls), 2)
+        self.assertEqual(len(live_open_orders), 5)
+        self.assertEqual(slept, [])
+        data = response.data if isinstance(response.data, dict) else {}
+        self.assertEqual(data.get("batch_size"), 5)
+        self.assertEqual(data.get("confirmed_order_count"), 5)
+        self.assertEqual(data.get("unknown_order_count"), 5)
+        self.assertEqual(data.get("unsubmitted_order_count"), 2)
+        self.assertEqual(data.get("failed_order_count"), 0)
+        self.assertEqual(data.get("failed_stage"), "submit")
+        self.assertEqual(data.get("transaction_digest"), "0xBATCH1")
+        self.assertEqual(data.get("confirmed_volume"), "5")
+        self.assertEqual(data.get("unsubmitted_volume"), "2")
+        self.assertEqual(data.get("unknown_volume"), "5")
+        batches = data.get("batches") or []
+        self.assertEqual(len(batches), 2)
+        self.assertEqual(batches[0].get("status"), "submitted")
+        self.assertEqual(batches[1].get("status"), "failed")
+        self.assertEqual(batches[0].get("accepted"), 5)
+        self.assertEqual(batches[1].get("accepted"), 0)
+        self.assertIn("Cloudflare origin_bad_gateway", str(batches[1].get("error") or ""))
 
     def test_cancel_build_payload_uses_plain_decimal_order_ids(self) -> None:
         """Aftermath's /api/ccxt/build/cancelOrders rejects order ids with the

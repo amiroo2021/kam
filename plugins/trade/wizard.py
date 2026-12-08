@@ -2908,6 +2908,35 @@ class TradeWizard:
                 lines.append("Note: Some orders were not verified or remain uncertain; check history before any retry.")
             if ladder_obj.exchange_reason:
                 lines.append(f"Exchange errors: {ladder_obj.exchange_reason}")
+        elif response.exchange == "aftermath" and ladder_obj is not None and getattr(ladder_obj, "partial", False):
+            lines.extend([
+                "",
+                "⚠️ Ladder Partially Placed",
+                f"Requested: {requested} orders / {data.get('requested_volume') or ladder_obj.requested_volume}",
+                f"Confirmed placed: {data.get('confirmed_order_count', ladder_obj.accepted_child_count or 0)} orders / {data.get('confirmed_volume', ladder_obj.submitted_volume)}",
+                f"Unsubmitted: {data.get('unsubmitted_order_count', ladder_obj.not_attempted_child_count or 0)} orders / {data.get('unsubmitted_volume', '0')}",
+                f"Unknown: {data.get('unknown_order_count', ladder_obj.uncertain_child_count or 0)} orders / {data.get('unknown_volume', '0')}",
+                f"Failed: {data.get('failed_order_count', ladder_obj.rejected_child_count or 0)} orders / {data.get('failed_volume', '0')}",
+                f"Failed stage: {data.get('failed_stage') or 'verify'}",
+            ])
+            if data.get("transaction_digest"):
+                lines.append(f"Digest: {data.get('transaction_digest')}")
+            if data.get("failure_code"):
+                lines.append(f"Code: {data.get('failure_code')}")
+            if data.get("ladder_id"):
+                lines.append(f"Ladder ID: {data.get('ladder_id')}")
+            if data.get("first_error"):
+                lines.append(f"Detail: {data.get('first_error')}")
+            failures = data.get("failures") if isinstance(data, dict) else None
+            if isinstance(failures, list) and failures:
+                shown = failures[:5]
+                lines.append(f"Failures ({len(failures)}):")
+                for item in shown:
+                    if isinstance(item, dict):
+                        code = item.get("error") or item.get("code") or item.get("retcode") or "failed"
+                        lines.append(f"- {code}")
+                    else:
+                        lines.append(f"- {item}")
         elif response.success and (response.ladder is not None or requested is not None or succeeded is not None):
             lines.extend(["", "Submitted."])
             if requested is not None:

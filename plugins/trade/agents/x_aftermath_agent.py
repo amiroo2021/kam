@@ -25,6 +25,7 @@ import os
 import re
 import secrets
 import time
+import uuid
 from datetime import datetime, timezone
 import urllib.error
 import urllib.request
@@ -1331,6 +1332,45 @@ _SUBMIT_ROUTES: Dict[str, str] = {
 # HTTP 500 (PTB size / computation limit on Sui). We therefore cap each
 # createOrders PTB at this many child orders and submit multiple PTBs when N>cap.
 AFTERMATH_MAX_ORDERS_PER_PTB: int = 20
+AFTERMATH_LADDER_DEFAULT_BATCH_SIZE: int = 10
+AFTERMATH_LADDER_DEFAULT_BATCH_PAUSE_SECONDS: float = 0.25
+
+
+def _ladder_batch_size() -> int:
+    raw = _read_env("AFTERMATH_LADDER_BATCH_SIZE")
+    if not raw:
+        return min(AFTERMATH_LADDER_DEFAULT_BATCH_SIZE, AFTERMATH_MAX_ORDERS_PER_PTB)
+    try:
+        value = int(raw)
+    except ValueError:
+        value = AFTERMATH_LADDER_DEFAULT_BATCH_SIZE
+    return max(1, min(value, AFTERMATH_MAX_ORDERS_PER_PTB))
+
+
+def _ladder_batch_pause_seconds() -> float:
+    raw = _read_env("AFTERMATH_LADDER_BATCH_PAUSE_SECONDS")
+    if not raw:
+        return max(0.0, float(AFTERMATH_LADDER_DEFAULT_BATCH_PAUSE_SECONDS))
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return max(0.0, float(AFTERMATH_LADDER_DEFAULT_BATCH_PAUSE_SECONDS))
+
+
+def _ladder_id(operation: Mapping[str, Any], credentials: Mapping[str, str], count: int) -> str:
+    seed = "|".join([
+        str(credentials.get("account", "")),
+        str(credentials.get("account_id", "")),
+        str(operation.get("symbol") or ""),
+        str(operation.get("side") or ""),
+        str(operation.get("order_count") or count),
+        str(operation.get("total_volume") or ""),
+        str(operation.get("start_price") or ""),
+        str(operation.get("end_price") or ""),
+        str(operation.get("distribution") or ""),
+        uuid.uuid4().hex,
+    ])
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()
 
 
 def _build_metadata(credentials: Dict[str, str], *, gas_from_address_balance: bool = True) -> Dict[str, Any]:
@@ -1886,23 +1926,47 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         object.__setattr__(err_response, "data", dryrun_data)
         return err_response
     # ---- LIVE branch -----------------------------------------------------
-    # Aftermath's /api/ccxt/build/createOrders accepts multiple orders in a
-    # single PTB when the wizard's distribution and Aftermath's risk checks
-    # all line up. If Aftermath's CCXT build endpoint rejects the whole
-    # ladder (the endpoint returns opaque HTTP 500 with no per-child
-    # reason), fall back to N individual single-order PTBs so the wizard
-    # can still report which exact children landed and which didn't. Child
-    # prices and sizes are never altered — every fallback PTB carries the
-    # generated child exactly as the wizard produced it.
-    matched_rows: List[Dict[str, Any]] = []
+    batch_size = _ladder_batch_size()
+    batch_pause_seconds = _ladder_batch_pause_seconds()
+    ladder_id = _ladder_id(request, credentials, count)
+    batch_plan = [
+        {
+            "batch": batch_no,
+            "start_index": start,
+            "end_index": min(start + batch_size, count) - 1,
+            "child_indices": list(range(start, min(start + batch_size, count))),
+            "notional_usd": str(
+                sum(child_prices_q[i] * child_sizes_q[i] for i in range(start, min(start + batch_size, count)))
+            ),
+        }
+        for batch_no, start in enumerate(range(0, count, batch_size), start=1)
+    ]
     batch_summaries: List[Dict[str, Any]] = []
+    child_states: List[Dict[str, Any]] = [
+        {
+            "index": idx,
+            "price": str(child_prices_q[idx]),
+            "size": str(child_sizes_q[idx]),
+            "state": "unsubmitted",
+        }
+        for idx in range(count)
+    ]
+    matched_rows: List[Dict[str, Any]] = []
     accepted_total = 0
+    confirmed_volume = Decimal("0")
+    unknown_volume = Decimal("0")
+    failed_volume = Decimal("0")
     last_digest = ""
-    any_failed = False
     first_error: Optional[str] = None
+    failed_stage = "submit"
+    any_failed = False
+    attempted_end = -1
 
-    def _submit_indices(indices: List[int], batch_no: int) -> Dict[str, Any]:
-        nonlocal accepted_total, last_digest, any_failed, first_error
+    for plan in batch_plan:
+        batch_no = int(plan["batch"])
+        indices = list(plan["child_indices"])
+        if batch_no > 1 and batch_pause_seconds > 0:
+            time.sleep(batch_pause_seconds)
         batch_orders = [orders[i] for i in indices]
         batch_expected = [expected_children[i] for i in indices]
         batch_payload: Dict[str, Any] = {
@@ -1911,80 +1975,169 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
             "metadata": _build_metadata(credentials),
             "orders": batch_orders,
         }
+        attempted_end = indices[-1]
         try:
             submit = _sign_and_submit(credentials, "createOrders", batch_payload)
         except Exception as exc:  # noqa: BLE001
+            error_text = str(exc)
             any_failed = True
-            if first_error is None:
-                first_error = str(exc)
-            logger.warning(
-                "Aftermath ladder batch %d failed: %s",
-                batch_no,
-                _redact_credentials(str(exc), credentials),
-            )
-            return {
+            first_error = first_error or error_text
+            failed_stage = "submit"
+            for idx in indices:
+                child_states[idx]["state"] = "unknown"
+            unknown_volume += sum(child_sizes_q[i] for i in indices)
+            batch_record = {
                 "batch": batch_no,
                 "requested": len(indices),
                 "accepted": 0,
                 "transaction_digest": "",
-                "error": str(exc),
+                "error": error_text,
                 "status": "failed",
+                "verification_result": "unknown",
+                "failed_stage": "submit",
                 "build_path": _BUILD_ROUTES["createOrders"],
                 "submit_path": _SUBMIT_ROUTES["createOrders"],
                 "build_payload": _safe_payload(batch_payload),
+                "child_indices": indices,
+                "child_states": [dict(child_states[i]) for i in indices],
             }
+            batch_summaries.append(batch_record)
+            _append_aftermath_write_log(
+                {
+                    "operation": "ladder_journal",
+                    "ladder_id": ladder_id,
+                    "batch": batch_no,
+                    "batch_size": batch_size,
+                    "child_indices": indices,
+                    "child_orders": [orders[i] for i in indices],
+                    "accepted_order_ids": [],
+                    "child_states": [dict(child_states[i]) for i in indices],
+                    "cumulative_confirmed_count": accepted_total,
+                    "cumulative_confirmed_volume": str(confirmed_volume),
+                    "remaining_unsubmitted_count": count - (attempted_end + 1),
+                    "remaining_unsubmitted_volume": str(sum(child_sizes_q[(attempted_end + 1):])),
+                    "transaction_digest": "",
+                    "execution_status": "failed",
+                    "verification_result": "unknown",
+                    "failed_stage": "submit",
+                    "request": _safe_payload(batch_payload),
+                    "response": {"error": error_text},
+                }
+            )
+            break
+
         submit_response = submit.get("submit_response") if isinstance(submit, Mapping) else None
         digest = ""
         if isinstance(submit_response, Mapping):
             digest = str(submit_response.get("digest") or submit_response.get("txDigest") or "")
         last_digest = digest or last_digest
         accepted, rows = _verify_ladder_children(credentials, ch_id, batch_expected)
-        accepted_total += accepted
         matched_rows.extend(rows)
-        if accepted != len(indices):
-            any_failed = True
-        return {
+        accepted_total += accepted
+        confirmed_rows = rows[:accepted]
+        if accepted == len(indices):
+            confirmed_volume += sum(child_sizes_q[i] for i in indices)
+            for idx, row in zip(indices, confirmed_rows):
+                child_states[idx].update({"state": "confirmed", "order_id": row.get("order_id", "")})
+            batch_record = {
+                "batch": batch_no,
+                "requested": len(indices),
+                "accepted": accepted,
+                "transaction_digest": digest,
+                "status": "submitted",
+                "verification_result": "verified",
+                "failed_stage": None,
+                "build_path": _BUILD_ROUTES["createOrders"],
+                "submit_path": _SUBMIT_ROUTES["createOrders"],
+                "build_payload": _safe_payload(batch_payload),
+                "child_indices": indices,
+                "accepted_order_ids": [row.get("order_id", "") for row in confirmed_rows if row.get("order_id")],
+                "child_states": [dict(child_states[i]) for i in indices],
+            }
+            batch_summaries.append(batch_record)
+            _append_aftermath_write_log(
+                {
+                    "operation": "ladder_journal",
+                    "ladder_id": ladder_id,
+                    "batch": batch_no,
+                    "batch_size": batch_size,
+                    "child_indices": indices,
+                    "child_orders": [orders[i] for i in indices],
+                    "accepted_order_ids": [row.get("order_id", "") for row in confirmed_rows if row.get("order_id")],
+                    "child_states": [dict(child_states[i]) for i in indices],
+                    "cumulative_confirmed_count": accepted_total,
+                    "cumulative_confirmed_volume": str(confirmed_volume),
+                    "remaining_unsubmitted_count": count - (attempted_end + 1),
+                    "remaining_unsubmitted_volume": str(sum(child_sizes_q[(attempted_end + 1):])),
+                    "transaction_digest": digest,
+                    "execution_status": "submitted",
+                    "verification_result": "verified",
+                    "failed_stage": None,
+                    "request": _safe_payload(batch_payload),
+                    "response": _sanitize_write_log_value(submit_response if isinstance(submit_response, Mapping) else {"value": submit_response}),
+                }
+            )
+            continue
+
+        any_failed = True
+        failed_stage = "verify"
+        first_error = first_error or (digest or "Aftermath verification did not confirm every child")
+        unknown_volume += sum(child_sizes_q[i] for i in indices[accepted:])
+        for idx, row in zip(indices, confirmed_rows):
+            child_states[idx].update({"state": "confirmed", "order_id": row.get("order_id", "")})
+        for idx in indices[accepted:]:
+            child_states[idx]["state"] = "unknown"
+        batch_record = {
             "batch": batch_no,
             "requested": len(indices),
             "accepted": accepted,
             "transaction_digest": digest,
-            "status": "submitted" if accepted == len(indices) else "partial",
+            "status": "partial",
+            "verification_result": "partial",
+            "failed_stage": "verify",
             "build_path": _BUILD_ROUTES["createOrders"],
             "submit_path": _SUBMIT_ROUTES["createOrders"],
             "build_payload": _safe_payload(batch_payload),
+            "child_indices": indices,
+            "accepted_order_ids": [row.get("order_id", "") for row in confirmed_rows if row.get("order_id")],
+            "child_states": [dict(child_states[i]) for i in indices],
         }
-
-    # Step 1: try the entire ladder in ONE PTB.
-    one_ptb_result = _submit_indices(list(range(count)), batch_no=1)
-    if one_ptb_result.get("status") == "submitted":
-        batch_summaries.append(one_ptb_result)
-    else:
-        # ONE-PTB attempt failed at build/submit. Aftermath's ``createOrders``
-        # build endpoint doesn't expose per-child rejection reasons, so if the
-        # whole ladder fails in one PTB the failure reason is opaque. Fall
-        # back to submitting each child as its own single-order PTB so the
-        # wizard can report which exact children landed and which didn't.
-        # We do NOT alter the child prices/sizes — every child keeps its
-        # generated price and size.
-        first_one_ptb_error = one_ptb_result.get("error") or first_error
-        accepted_total = 0
-        matched_rows = []
-        last_digest = ""
-        any_failed = False
-        first_error = first_one_ptb_error
-        logger.info(
-            "Aftermath ladder single-PTB attempt failed (%s); falling back to "
-            "%d individual single-order PTBs.",
-            first_one_ptb_error, count,
+        batch_summaries.append(batch_record)
+        _append_aftermath_write_log(
+            {
+                "operation": "ladder_journal",
+                "ladder_id": ladder_id,
+                "batch": batch_no,
+                "batch_size": batch_size,
+                "child_indices": indices,
+                "child_orders": [orders[i] for i in indices],
+                "accepted_order_ids": [row.get("order_id", "") for row in confirmed_rows if row.get("order_id")],
+                "child_states": [dict(child_states[i]) for i in indices],
+                "cumulative_confirmed_count": accepted_total,
+                "cumulative_confirmed_volume": str(confirmed_volume),
+                "remaining_unsubmitted_count": count - (attempted_end + 1),
+                "remaining_unsubmitted_volume": str(sum(child_sizes_q[(attempted_end + 1):])),
+                "transaction_digest": digest,
+                "execution_status": "partial",
+                "verification_result": "partial",
+                "failed_stage": "verify",
+                "request": _safe_payload(batch_payload),
+                "response": _sanitize_write_log_value(submit_response if isinstance(submit_response, Mapping) else {"value": submit_response}),
+            }
         )
-        for batch_no, idx in enumerate(range(count), start=1):
-            summary = _submit_indices([idx], batch_no)
-            batch_summaries.append(summary)
+        break
+
     verified = accepted_total == count and accepted_total > 0 and not any_failed
-    submitted_volume = sum(child_sizes_q[:accepted_total]) if accepted_total else Decimal("0")
-    # Build a flat failures list for the wizard's existing ``data["failures"]``
-    # rendering. Each failure carries the batch index, error message, and the
-    # sanitized build payload so the user can see exactly what was rejected.
+    submitted_volume = confirmed_volume
+    not_attempted_count = max(0, count - (attempted_end + 1)) if batch_summaries else count
+    not_attempted_volume = sum(child_sizes_q[(attempted_end + 1):]) if batch_summaries else sum(child_sizes_q)
+    uncertain_count = max(0, count - accepted_total - not_attempted_count) if any_failed and accepted_total > 0 else 0
+    rejected_count = 0
+    partial = accepted_total > 0 and (not_attempted_count > 0 or uncertain_count > 0 or rejected_count > 0)
+    all_failed = accepted_total == 0 and any_failed and bool(first_error)
+    failure_code = None
+    if all_failed and first_error and any(token in first_error.lower() for token in ("502", "503", "timeout", "origin_bad_gateway", "submit")):
+        failure_code = "LADDER_SUBMISSION_UNKNOWN"
     failures_list = [
         {
             "batch": b.get("batch"),
@@ -1996,7 +2149,6 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         for b in batch_summaries
         if b.get("status") in {"failed", "partial"}
     ]
-    all_failed = accepted_total == 0 and any_failed and bool(first_error)
     ladder = CanonicalLadderResult(
         symbol=display_symbol,
         side=side,
@@ -2007,101 +2159,115 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         submitted_volume=str(submitted_volume),
         batch_count=len(batch_summaries),
         verified=verified,
+        partial=partial,
         status="submitted" if verified else ("partial" if accepted_total > 0 else "failed"),
         accepted_child_count=accepted_total,
         omitted_order_count=max(0, count - accepted_total),
         child_order_ids=[r["order_id"] for r in matched_rows if r.get("order_id")],
         batches=batch_summaries,
+        rejected_child_count=rejected_count,
+        uncertain_child_count=uncertain_count,
+        not_attempted_child_count=not_attempted_count,
+    )
+    final_data = {
+        "build_path": _BUILD_ROUTES["createOrders"],
+        "submit_path": _SUBMIT_ROUTES["createOrders"],
+        "operation": "ladder",
+        "requested_order_count": count,
+        "submitted_order_count": accepted_total,
+        "confirmed_order_count": accepted_total,
+        "unknown_order_count": uncertain_count,
+        "unsubmitted_order_count": not_attempted_count,
+        "failed_order_count": rejected_count,
+        "verified": verified,
+        "partial": partial,
+        "verified_via": "/api/ccxt/myPendingOrders",
+        "failures": failures_list,
+        "first_error": first_error,
+        "failed_stage": failed_stage if any_failed else None,
+        "failure_code": failure_code,
+        "batch_size": batch_size,
+        "batch_pause_seconds": batch_pause_seconds,
+        "batch_plan": batch_plan,
+        "batches": batch_summaries,
+        "child_orders": orders,
+        "child_states": child_states,
+        "transaction_digest": last_digest,
+        "accepted_order_ids": ladder.child_order_ids or [],
+        "matched_children": matched_rows,
+        "confirmed_volume": str(confirmed_volume),
+        "unknown_volume": str(unknown_volume),
+        "failed_volume": str(failed_volume),
+        "unsubmitted_volume": str(not_attempted_volume),
+        "quantization": {
+            "tick_increment": str(tick_inc),
+            "lot_increment": str(lot_inc),
+            "requested_volume": str(total_volume),
+            "quantized_total_volume": str(sum(child_sizes_q)),
+        },
+        "preview": {
+            "symbol": display_symbol,
+            "side": side,
+            "orders": count,
+            "total_size": str(total_volume),
+            "min_price": str(min(child_prices_q)),
+            "max_price": str(max(child_prices_q)),
+            "vwap": str(_ladder_vwap(child_prices_q, child_sizes_q)),
+            "distribution": distribution,
+        },
+        "ladder_id": ladder_id,
+        "not_attempted_child_count": not_attempted_count,
+        "uncertain_child_count": uncertain_count,
+        "rejected_child_count": rejected_count,
+    }
+    _append_aftermath_write_log(
+        {
+            "operation": "ladder_journal",
+            "ladder_id": ladder_id,
+            "batch": 0,
+            "batch_size": batch_size,
+            "child_indices": list(range(count)),
+            "child_orders": orders,
+            "accepted_order_ids": ladder.child_order_ids or [],
+            "child_states": child_states,
+            "cumulative_confirmed_count": accepted_total,
+            "cumulative_confirmed_volume": str(confirmed_volume),
+            "remaining_unsubmitted_count": not_attempted_count,
+            "remaining_unsubmitted_volume": str(not_attempted_volume),
+            "transaction_digest": last_digest,
+            "execution_status": "submitted" if verified else ("partial" if partial else ("failed" if all_failed else "unknown")),
+            "verification_result": "verified" if verified else ("partial" if partial else "unknown"),
+            "failed_stage": failed_stage if any_failed else None,
+            "request": {
+                "symbol": display_symbol,
+                "side": side,
+                "distribution": distribution,
+                "requested_order_count": count,
+                "requested_volume": str(total_volume),
+                "batch_size": batch_size,
+                "batch_pause_seconds": batch_pause_seconds,
+                "ladder_id": ladder_id,
+            },
+            "response": _sanitize_write_log_value(final_data),
+        }
     )
     if all_failed:
-        # Surface the first concrete HTTP/build error to the wizard so the
-        # "Succeeded: 0 / Failed: 10" view becomes "Error: <real reason>".
-        err_payload = (
-            first_error
-            or "Aftermath rejected every batch; no transactions were submitted."
-        )
+        err_payload = first_error or "Aftermath rejected every batch; no transactions were submitted."
         error_response = make_failure(
-            operation="ladder", exchange=name, account=credentials.get("account", ""),
-            code="LADDER_BUILD_FAILED",
+            operation="ladder",
+            exchange=name,
+            account=credentials.get("account", ""),
+            code=str(failure_code or "LADDER_BUILD_FAILED"),
             message=err_payload,
             ladder=ladder,
         )
-        # Attach the rich diagnostic payload. CanonicalResponse is a frozen
-        # dataclass so we use object.__setattr__ to set ``data`` exactly once.
-        object.__setattr__(error_response, "data", {
-            "build_path": _BUILD_ROUTES["createOrders"],
-            "submit_path": _SUBMIT_ROUTES["createOrders"],
-            "operation": "ladder",
-            "requested_order_count": count,
-            "submitted_order_count": 0,
-            "verified": False,
-            "first_error": first_error,
-            "failures": failures_list,
-            "child_orders": orders,
-            "quantization": {
-                "tick_increment": str(tick_inc),
-                "lot_increment": str(lot_inc),
-                "requested_volume": str(total_volume),
-                "quantized_total_volume": str(sum(child_sizes_q)),
-            },
-            "preview": {
-                "symbol": display_symbol,
-                "side": side,
-                "orders": count,
-                "total_size": str(total_volume),
-                "min_price": str(min(child_prices_q)),
-                "max_price": str(max(child_prices_q)),
-                "vwap": str(_ladder_vwap(child_prices_q, child_sizes_q)),
-                "distribution": distribution,
-            },
-            "batches": batch_summaries,
-        })
+        object.__setattr__(error_response, "data", final_data)
         return error_response
     return _live_success(
         "ladder",
         credentials,
-        {"submit_path": _SUBMIT_ROUTES["createOrders"], "submit_response": {"digest": last_digest},
-         "build_path": _BUILD_ROUTES["createOrders"]},
-        data={
-            "build_path": _BUILD_ROUTES["createOrders"],
-            "submit_path": _SUBMIT_ROUTES["createOrders"],
-            "payload": _safe_payload(build_payload),
-            "operation": "ladder",
-            # Wizard-friendly aliases — the existing ladder_result renderer
-            # in wizard.py reads ``requested`` / ``succeeded`` / ``failed`` /
-            # ``failures`` from ``response.data``.
-            "requested": count,
-            "succeeded": accepted_total,
-            "failed": max(0, count - accepted_total),
-            "failures": failures_list,
-            "transaction_digest": last_digest,
-            "requested_order_count": count,
-            "submitted_order_count": accepted_total,
-            "verified": verified,
-            "verified_via": "/api/ccxt/myPendingOrders",
-            "matched_children": matched_rows,
-            "batch_count": len(batch_summaries),
-            "min_order_usd_value": str(min_order_usd_value),
-            "first_error": first_error,
-            "quantization": {
-                "tick_increment": str(tick_inc),
-                "lot_increment": str(lot_inc),
-                "requested_volume": str(total_volume),
-                "quantized_total_volume": str(sum(child_sizes_q)),
-            },
-            "preview": {
-                "symbol": display_symbol,
-                "side": side,
-                "orders": count,
-                "total_size": str(total_volume),
-                "min_price": str(min(child_prices_q)),
-                "max_price": str(max(child_prices_q)),
-                "vwap": str(_ladder_vwap(child_prices_q, child_sizes_q)),
-                "distribution": distribution,
-            },
-            "child_orders": orders,
-            "batches": batch_summaries,
-        },
+        {"submit_path": _SUBMIT_ROUTES["createOrders"], "submit_response": {"digest": last_digest}, "build_path": _BUILD_ROUTES["createOrders"]},
+        data=final_data,
         ladder=ladder,
     )
 
