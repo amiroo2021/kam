@@ -25,6 +25,7 @@ import os
 import re
 import secrets
 import time
+import uuid
 from datetime import datetime, timezone
 import urllib.error
 import urllib.request
@@ -1366,19 +1367,10 @@ def _ladder_batch_pause_seconds() -> float:
 
 
 def _ladder_id(operation: Mapping[str, Any], credentials: Mapping[str, str], count: int) -> str:
-    seed = "|".join([
-        str(credentials.get("account", "")),
-        str(credentials.get("account_id", "")),
-        str(operation.get("symbol") or ""),
-        str(operation.get("side") or ""),
-        str(operation.get("order_count") or count),
-        str(operation.get("total_volume") or ""),
-        str(operation.get("start_price") or ""),
-        str(operation.get("end_price") or ""),
-        str(operation.get("distribution") or ""),
-        str(operation.get("submission_mode") or _ladder_submission_mode()),
-    ])
-    return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+    execution_id = str(operation.get("execution_id") or "").strip()
+    if not execution_id:
+        execution_id = uuid.uuid4().hex
+    return execution_id
 
 
 def _ladder_client_order_id(ladder_id: str, child_index: int, used_ids: Optional[set[str]] = None) -> str:
@@ -2393,6 +2385,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
             "distribution": distribution,
         },
         "ladder_id": ladder_id,
+        "execution_id": ladder_id,
         "not_attempted_child_count": not_attempted_count,
         "uncertain_child_count": unknown_count,
         "rejected_child_count": rejected_count,
@@ -2401,6 +2394,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         {
             "operation": "ladder_journal",
             "ladder_id": ladder_id,
+            "execution_id": ladder_id,
             "batch": 0,
             "batch_size": batch_size,
             "child_indices": list(range(count)),

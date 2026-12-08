@@ -1822,7 +1822,7 @@ class AftermathAgentTests(unittest.TestCase):
             self.assertEqual(data.get("unknown_order_count"), 0)
             self.assertEqual(data.get("failed_order_count"), 0)
 
-    def test_ladder_client_order_id_generation_is_stable_and_unique(self) -> None:
+    def test_ladder_execution_id_controls_unique_ladder_ids_and_client_order_ids(self) -> None:
         request = {
             "symbol": "SOL-PERP",
             "side": "buy",
@@ -1834,19 +1834,18 @@ class AftermathAgentTests(unittest.TestCase):
             "submission_mode": "sequential",
         }
         credentials = {"account": "main", "account_id": "acct-123"}
-        ladder_id = aftermath._ladder_id(request, credentials, 250)
-        self.assertEqual(ladder_id, aftermath._ladder_id(request, credentials, 250))
+        with mock.patch.object(aftermath.uuid, "uuid4", side_effect=[mock.Mock(hex="exec-a"), mock.Mock(hex="exec-b")]):
+            ladder_a = aftermath._ladder_id(request, credentials, 250)
+            ladder_b = aftermath._ladder_id(request, credentials, 250)
+        self.assertNotEqual(ladder_a, ladder_b)
+        self.assertEqual(aftermath._ladder_id({**request, "execution_id": "exec-stable"}, credentials, 250), "exec-stable")
         used: set[str] = set()
-        child_ids = [aftermath._ladder_client_order_id(ladder_id, idx, used) for idx in range(250)]
+        child_ids = [aftermath._ladder_client_order_id("exec-stable", idx, used) for idx in range(250)]
         self.assertEqual(len(set(child_ids)), 250)
         self.assertTrue(all(cid.isdigit() for cid in child_ids))
         self.assertTrue(all(0 <= int(cid) <= 2**64 - 1 for cid in child_ids))
-        other_ladder = aftermath._ladder_id({**request, "start_price": "21"}, credentials, 250)
-        self.assertNotEqual(ladder_id, other_ladder)
-        self.assertNotEqual(
-            aftermath._ladder_client_order_id(ladder_id, 0, set()),
-            aftermath._ladder_client_order_id(other_ladder, 0, set()),
-        )
+        other_child_id = aftermath._ladder_client_order_id("exec-other", 0, set())
+        self.assertNotEqual(child_ids[0], other_child_id)
 
     def test_ladder_build_rejection_accounts_for_failed_and_unsubmitted_children(self) -> None:
         self.set_account()
@@ -1974,6 +1973,62 @@ class AftermathAgentTests(unittest.TestCase):
         self.assertIn("Code: LADDER_VERIFICATION_TIMEOUT", screen.text)
         self.assertNotIn("LADDER_BUILD_FAILED", screen.text)
 
+    def test_ladder_sequential_mode_sleeps_between_children(self) -> None:
+        self.set_account()
+        sleep_calls = []
+        live_open_orders = []
+
+        def fake_post(credentials, path, payload):
+            if path == "/api/perpetuals/all-markets":
+                return {
+                    "markets": [
+                        {
+                            "objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
+                            "marketParams": {
+                                "baseAssetSymbol": "SOLUSD",
+                                "tickSize": "10000n",
+                                "lotSize": "10000n",
+                                "scalingFactor": 1e-6,
+                                "minOrderUsdValue": 1.0,
+                            },
+                        }
+                    ]
+                }
+            if path == "/api/perpetuals/account/max-order-size":
+                return {"maxOrderSize": "100000000n"}
+            if path == "/api/ccxt/accounts":
+                return [{"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563", "type": "capability", "accountNumber": "672"}]
+            if path == "/api/ccxt/myPendingOrders":
+                return list(live_open_orders)
+            if path.startswith("/api/ccxt/build/createOrders"):
+                return {"transactionBytes": base64.b64encode(b"FAKE-TX-BYTES").decode(), "signingDigest": base64.b64encode(b"digest").decode()}
+            if path.startswith("/api/ccxt/submit/createOrders"):
+                order = (payload or {}).get("orders", [{}])[0] if isinstance(payload, dict) else {}
+                live_open_orders.append({"id": f"SEQ-{len(live_open_orders)+1}", "side": order.get("side", "buy"), "status": "open", "symbol": "SOL/USD:USDC", "price": float(order.get("price", 0) or 0), "remaining": float(order.get("amount", 0) or 0)})
+                return {"digest": "0xSEQ", "txDigest": "0xSEQ"}
+            raise AssertionError(f"unexpected POST path: {path}")
+
+        with mock.patch.dict(os.environ, {
+            "AFTERMATH_LADDER_SUBMISSION_MODE": "sequential",
+            "AFTERMATH_LADDER_BATCH_SIZE": "10",
+            "AFTERMATH_LADDER_BATCH_PAUSE_SECONDS": "2.0",
+        }, clear=False), \
+             mock.patch.object(aftermath, "_post_json", side_effect=fake_post), \
+             mock.patch.object(aftermath, "_verify_ladder_children", side_effect=lambda creds, ch_id, expected: (len(expected), [{"order_id": f"o{i}"} for i, _ in enumerate(expected)], 1, [])), \
+             mock.patch.object(aftermath.time, "sleep", side_effect=lambda s: sleep_calls.append(s)), \
+             mock.patch.object(aftermath, "_balance", return_value=aftermath.make_success(  # type: ignore[attr-defined]
+                 operation="balance", exchange="aftermath", account="main",
+                 balance=aftermath.normalize_balance("100", "USD"),  # type: ignore[attr-defined]
+             )):
+            response = aftermath.execute({
+                "operation": "ladder", "account": "main", "symbol": "SOL-PERP", "side": "buy",
+                "order_count": 3, "total_volume": "3", "start_price": "20", "end_price": "22",
+                "distribution": "uniform", "dry_run": False,
+            })
+
+        self.assertTrue(response.success)
+        self.assertEqual(sleep_calls, [2.0, 2.0])
+
     def test_wizard_reports_aftermath_build_failure_details(self) -> None:
         class FakeDesk:
             def execute(self, request):
@@ -2045,6 +2100,43 @@ class AftermathAgentTests(unittest.TestCase):
         self.assertIn("Failed stage: build", screen.text)
         self.assertIn("Code: LADDER_BUILD_FAILED", screen.text)
         self.assertNotIn("Ladder Submission Failed", screen.text)
+
+    def test_wizard_reuses_execution_id_for_same_ladder_state(self) -> None:
+        requests = []
+
+        class FakeDesk:
+            def execute(self, request):
+                requests.append(dict(request))
+                return aftermath.make_success(  # type: ignore[attr-defined]
+                    operation="ladder",
+                    exchange="aftermath",
+                    account="main",
+                    data={"requested": 3, "succeeded": 3, "failed": 0},
+                )
+
+        wizard = TradeWizard(tradedesk=FakeDesk())  # type: ignore[arg-type]
+        chat_key = ("chat", "aftermath-exec-id")
+        state = wizard._state_for(chat_key)
+        state.exchange = "aftermath"
+        state.account = "main"
+        state.symbol = "SOL"
+        state.state = "ladder_confirm"
+        state.ladder = {
+            "symbol": "SOL-PERP",
+            "side": "buy",
+            "distribution": "uniform",
+            "order_count": 3,
+            "total_volume": "3",
+            "start_price": "20",
+            "end_price": "22",
+        }
+        wizard._handle_ladder_confirm(chat_key, "confirm")
+        first_id = requests[0]["execution_id"]
+        self.assertTrue(first_id)
+        state.state = "ladder_confirm"
+        wizard._handle_ladder_confirm(chat_key, "confirm")
+        self.assertEqual(requests[1]["execution_id"], first_id)
+        self.assertEqual(state.ladder.get("execution_id"), first_id)
 
     def test_private_key_not_exposed_in_accounts_or_errors(self) -> None:
         secret = "suiprivkey1thismustnotleak"

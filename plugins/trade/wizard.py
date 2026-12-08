@@ -2837,6 +2837,11 @@ class TradeWizard:
             return self._render_ladder_confirm(chat_key)
         state = self._state_for(chat_key)
         total_volume = state.ladder.get("total_volume") or ""
+        execution_id = str(state.ladder.get("execution_id") or "").strip()
+        if not execution_id:
+            import uuid as _uuid
+            execution_id = _uuid.uuid4().hex
+            state.ladder["execution_id"] = execution_id
         request = {
             "operation": "ladder",
             "exchange": state.exchange or "",
@@ -2848,6 +2853,7 @@ class TradeWizard:
             "total_volume": total_volume,
             "start_price": state.ladder.get("start_price") or "",
             "end_price": state.ladder.get("end_price") or "",
+            "execution_id": execution_id,
             "dry_run": False,
         }
         if state.ladder.get("volume_step_lots"):
