@@ -113,6 +113,11 @@ class SignAndSubmitTests(unittest.TestCase):
     Submit payloads are ``{transactionBytes, signatures}``.
     """
 
+    def setUp(self) -> None:
+        self._transport_patch = mock.patch.object(agent, "submission_transport", return_value="aftermath_api")
+        self._transport_patch.start()
+        self.addCleanup(self._transport_patch.stop)
+
     def _creds(self, priv: str) -> dict:
         scheme, pub, _ = pfc.decode_bech32(priv, "suiprivkey")
         return {

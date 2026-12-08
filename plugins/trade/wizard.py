@@ -2855,6 +2855,12 @@ class TradeWizard:
                     buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
                     state="ladder_result",
                 )
+            if str((incomplete or {}).get("failed_stage") or "") == "gas":
+                return Screen(
+                    text="Cannot resume: the last batch was rejected before execution because the Hermes signer address balance cannot cover gas. Fund 0x38a4…daf564 with send_funds, then start a new ladder. Do not treat the last successful digest as failed.",
+                    buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
+                    state="ladder_result",
+                )
         total_volume = state.ladder.get("total_volume") or (state.ladder.get("incomplete") or {}).get("requested_volume") or ""
         execution_id = str(state.ladder.get("execution_id") or (state.ladder.get("incomplete") or {}).get("execution_id") or "").strip()
         if not execution_id:
@@ -2954,8 +2960,12 @@ class TradeWizard:
                 f"Failed: {data.get('failed_order_count', ladder_obj.rejected_child_count or 0)} orders / {data.get('failed_volume', '0')}",
                 f"Failed stage: {data.get('failed_stage') or 'verify'}",
             ])
-            if data.get("transaction_digest"):
-                lines.append(f"Digest: {data.get('transaction_digest')}")
+            if data.get("last_successful_digest") or data.get("transaction_digest"):
+                lines.append(f"Last successful digest: {data.get('last_successful_digest') or data.get('transaction_digest')}")
+            if data.get("failed_transaction_digest"):
+                lines.append(f"Failed digest: {data.get('failed_transaction_digest')}")
+            elif str(data.get("failed_stage") or "") == "gas":
+                lines.append("Failed digest: none (pre-execution gas rejection)")
             if data.get("failure_code"):
                 lines.append(f"Code: {data.get('failure_code')}")
             if data.get("ladder_id"):
@@ -2973,7 +2983,12 @@ class TradeWizard:
                     else:
                         lines.append(f"- {item}")
         elif response.exchange == "aftermath" and isinstance(data, dict) and not response.success:
-            headline = "⚠️ Ladder Verification Timed Out" if data.get("failure_code") == "LADDER_VERIFICATION_TIMEOUT" else ("⚠️ Ladder Build Failed" if data.get("failed_stage") == "build" else "⚠️ Ladder Submission Failed")
+            headline = (
+                "⚠️ Ladder Verification Timed Out" if data.get("failure_code") == "LADDER_VERIFICATION_TIMEOUT"
+                else ("⚠️ Ladder Build Failed" if data.get("failed_stage") == "build"
+                else ("⚠️ Ladder Gas Rejected" if data.get("failed_stage") == "gas"
+                else "⚠️ Ladder Submission Failed"))
+            )
             lines.extend([
                 "",
                 headline,
@@ -2993,8 +3008,12 @@ class TradeWizard:
             if failed_batches:
                 first_failed = failed_batches[0]
                 lines.append(f"Failed batch: {first_failed.get('batch')}")
-            if data.get("transaction_digest"):
-                lines.append(f"Digest: {data.get('transaction_digest')}")
+            if data.get("last_successful_digest") or data.get("transaction_digest"):
+                lines.append(f"Last successful digest: {data.get('last_successful_digest') or data.get('transaction_digest')}")
+            if data.get("failed_transaction_digest"):
+                lines.append(f"Failed digest: {data.get('failed_transaction_digest')}")
+            elif str(data.get("failed_stage") or "") == "gas":
+                lines.append("Failed digest: none (pre-execution gas rejection)")
             if data.get("failure_code"):
                 lines.append(f"Code: {data.get('failure_code')}")
             if data.get("first_error"):
@@ -3088,7 +3107,7 @@ class TradeWizard:
             unknown = int(incomplete.get("unknown_order_count") or 0)
             unsubmitted = int(incomplete.get("unsubmitted_order_count") or 0)
             buttons.append([_button_row(*BUTTON_LADDER_INSPECT)])
-            if unknown == 0 and unsubmitted > 0:
+            if unknown == 0 and unsubmitted > 0 and str(incomplete.get("failed_stage") or "") != "gas":
                 buttons.append([_button_row(*BUTTON_LADDER_RESUME)])
         return Screen(
             text="\n".join(lines).rstrip(),

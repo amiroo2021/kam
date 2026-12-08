@@ -115,3 +115,88 @@ class AftermathSuiTransportTests(unittest.TestCase):
         self.assertEqual(loaded["transaction_bytes"], "YmFzZTY0")
         self.assertEqual(loaded["signatures"], ["sig-a", "sig-b"])
         self.assertTrue(path.is_file())
+
+    def test_parse_tx_gas_budget_from_address_balance_transaction(self) -> None:
+        sender = "0x" + "ab" * 32
+        data = aftermath._assemble_balance_gas_transaction_data(
+            b"\x00kind",
+            sender=sender,
+            chain_b58="4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S",
+            min_epoch=1,
+            max_epoch=2,
+            nonce=0,
+            gas_price=100,
+            gas_budget=6343363,
+        )
+        self.assertEqual(aftermath._parse_tx_gas_budget_mist(data, sender), 6343363)
+
+    def test_sui_direct_reserved_mist_scales_with_batches(self) -> None:
+        with mock.patch.object(aftermath, "_ladder_batch_size", return_value=10):
+            self.assertEqual(aftermath._sui_direct_reserved_mist(10), int(6_500_000 * 1.25))
+            self.assertEqual(aftermath._sui_direct_reserved_mist(50), int(5 * 6_500_000 * 1.25))
+            self.assertEqual(aftermath._sui_direct_reserved_mist(250), int(25 * 6_500_000 * 1.25))
+
+    def test_pre_execution_gas_is_definitive_not_unknown(self) -> None:
+        err = "Invalid withdraw reservation: Insufficient address balance of coin type 0x2::sui::SUI"
+        self.assertTrue(aftermath._aftermath_pre_execution_gas_rejection(err))
+        self.assertEqual(aftermath._aftermath_ladder_failure_stage(err), "gas")
+        self.assertTrue(aftermath._aftermath_ladder_definitive_pre_exec_failure("gas"))
+        self.assertFalse(aftermath._aftermath_ladder_retryable_submit_error(err))
+
+    def test_coins_do_not_cover_address_balance_gas(self) -> None:
+        parts = {"coin": 27_470_000_000, "address": 4_808_382, "total": 27_474_808_382}
+        with mock.patch.object(aftermath, "_sui_sui_balance_parts", return_value=parts):
+            with self.assertRaises(RuntimeError) as raised:
+                aftermath._ensure_sui_address_balance_covers_gas("0x" + "ab" * 32, 6_343_323)
+        message = str(raised.exception)
+        self.assertIn("address balance", message)
+        self.assertIn("send_funds", message)
+        self.assertIn("Coin<SUI>", message)
+
+    def test_ladder_gas_preflight_blocks_sui_direct_when_short(self) -> None:
+        os.environ["AFTERMATH_SUBMISSION_TRANSPORT"] = "sui_direct"
+        parts = {"coin": 0, "address": 4_808_382, "total": 4_808_382}
+        with mock.patch.object(aftermath, "_sui_sui_balance_parts", return_value=parts), \
+             mock.patch.object(aftermath, "_ladder_batch_size", return_value=10):
+            failure = aftermath._validate_sui_direct_ladder_gas(
+                {"address": "0x" + "ab" * 32, "account": "bitget"},
+                50,
+            )
+        self.assertIsNotNone(failure)
+        assert failure is not None
+        self.assertFalse(failure.success)
+        self.assertEqual(failure.error.code if failure.error else None, "INSUFFICIENT_SUI_ADDRESS_BALANCE")
+
+    def test_sign_and_submit_sui_direct_does_not_execute_when_gas_short(self) -> None:
+        os.environ["AFTERMATH_SUBMISSION_TRANSPORT"] = "sui_direct"
+        sender = "0x" + "ab" * 32
+        tx = aftermath._assemble_balance_gas_transaction_data(
+            b"\x00kind",
+            sender=sender,
+            chain_b58="4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S",
+            min_epoch=1,
+            max_epoch=2,
+            nonce=0,
+            gas_price=100,
+            gas_budget=6343363,
+        )
+        from base64 import b64encode
+        from pysui_fastcrypto import encode_bech32
+        import secrets
+        priv = encode_bech32(b"\x00" + secrets.token_bytes(32), "suiprivkey")
+        build = {
+            "transactionBytes": b64encode(tx).decode(),
+            "signingDigest": b64encode(b"\x00" * 32).decode(),
+        }
+        parts = {"coin": 1_930_000_000, "address": 4_808_382, "total": 1_934_808_382}
+        with mock.patch.object(aftermath, "_post_json", return_value=build), \
+             mock.patch.object(aftermath, "_sui_sui_balance_parts", return_value=parts), \
+             mock.patch.object(aftermath, "_execute_sui_transaction") as execute:
+            with self.assertRaises(RuntimeError):
+                aftermath._sign_and_submit(
+                    {"address": sender, "private_key": priv},
+                    "createOrders",
+                    {"metadata": {"sender": sender}},
+                    persist_meta={"execution_id": "gas-preflight"},
+                )
+        self.assertFalse(execute.called)

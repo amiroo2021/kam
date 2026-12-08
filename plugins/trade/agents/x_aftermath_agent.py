@@ -93,6 +93,16 @@ SUI_GAS_BUDGET = 100000000
 # clamped to it.
 SUI_GAS_BUDGET_MIN = 1000000
 SUI_GAS_BUDGET_RESERVE = 1000000
+# createOrders PTBs pay gas from SIP-58 address balance, not Coin<SUI> objects.
+# Live 10-order batches reserved ~6.34e6 MIST; keep a small cushion.
+AFTERMATH_SUI_DIRECT_GAS_BUDGET_MIST_PER_10 = 6_500_000
+AFTERMATH_SUI_DIRECT_GAS_SAFETY_BUFFER = 1.25
+AFTERMATH_PRE_EXECUTION_GAS_TOKENS = (
+    "insufficient address balance",
+    "invalid withdraw reservation",
+    "wallet sui balance is too low",
+    "insufficient_sui_address_balance",
+)
 _KNOWN_MARKET_SYMBOLS: Dict[str, str] = {
     "0x05b5c3bea84c4b8f33cf592d899008336dcbae8c9c6c75b2f8e7b8f7878744c1": "BTC",
     "0x143b0900a15a11af9764119ea7b72a25756484a60ad21024ed79325231ed7a9c": "DRAM",
@@ -780,15 +790,15 @@ def _sui_intent_digest(transaction_data: bytes) -> bytes:
     ).digest()
 
 
-def _sui_balance_mist(address: str) -> Optional[int]:
-    """Read the wallet's SUI balance in MIST from the Sui GraphQL endpoint.
+def _sui_sui_balance_parts(address: str) -> Optional[Dict[str, int]]:
+    """Read Coin<SUI> vs SIP-58 address-balance vs total, in MIST.
 
-    Returns ``None`` when the balance cannot be read, so callers can fall back
-    to the configured budget rather than failing the submission outright.
+    Returns ``None`` when the balance cannot be read.
     """
     query = (
         'query($a: SuiAddress!) { address(address: $a) { '
-        'balance(coinType: "0x2::sui::SUI") { totalBalance } } }'
+        'balance(coinType: "0x2::sui::SUI") { '
+        'coinBalance addressBalance totalBalance } } }'
     )
     try:
         body = _sui_graphql(query, {"a": address})
@@ -796,10 +806,128 @@ def _sui_balance_mist(address: str) -> Optional[int]:
         logger.warning("Sui SUI balance read failed: %s", type(exc).__name__)
         return None
     balance = ((body.get("data") or {}).get("address") or {}).get("balance") or {}
-    try:
-        return int(str(balance.get("totalBalance") or ""))
-    except (TypeError, ValueError):
+
+    def _mist(key: str) -> Optional[int]:
+        raw = balance.get(key)
+        if raw is None or raw == "":
+            return None
+        try:
+            return int(str(raw))
+        except (TypeError, ValueError):
+            return None
+
+    coin = _mist("coinBalance")
+    address_balance = _mist("addressBalance")
+    total = _mist("totalBalance")
+    if coin is None and address_balance is None and total is None:
         return None
+    return {
+        "coin": int(coin or 0),
+        "address": int(address_balance if address_balance is not None else (total or 0)),
+        "total": int(total if total is not None else int(coin or 0) + int(address_balance or 0)),
+    }
+
+
+def _sui_balance_mist(address: str) -> Optional[int]:
+    """Spendable SUI for address-balance gas, in MIST.
+
+    ``Coin<SUI>`` objects are not usable when ``gasFromAddressBalance`` is set.
+    """
+    parts = _sui_sui_balance_parts(address)
+    if parts is None:
+        return None
+    return int(parts["address"])
+
+
+def _parse_tx_gas_budget_mist(tx_bytes: bytes, sender: str) -> Optional[int]:
+    """Read ``gasBudget`` from address-balance TransactionData when possible."""
+    try:
+        owner = bytes.fromhex(str(sender).lower().removeprefix("0x").zfill(64))
+    except ValueError:
+        return None
+    if len(owner) != 32 or len(tx_bytes) < 49:
+        return None
+    idx = tx_bytes.find(owner)
+    while idx != -1:
+        if idx >= 1 and tx_bytes[idx - 1] == 0 and idx + 48 <= len(tx_bytes):
+            price = int.from_bytes(tx_bytes[idx + 32 : idx + 40], "little")
+            budget = int.from_bytes(tx_bytes[idx + 40 : idx + 48], "little")
+            if 0 < price < 10**8 and 0 < budget < 10**12:
+                return budget
+        idx = tx_bytes.find(owner, idx + 1)
+    return None
+
+
+def _sui_direct_reserved_mist(order_count: int) -> int:
+    """Conservative reservation for sequential sui_direct batches."""
+    n = max(0, int(order_count))
+    if n <= 0:
+        return 0
+    batch = _ladder_batch_size()
+    n_batches = (n + batch - 1) // batch
+    per = max(
+        2_000_000,
+        (AFTERMATH_SUI_DIRECT_GAS_BUDGET_MIST_PER_10 * min(batch, 10) + 9) // 10,
+    )
+    buffered = int(n_batches * per * AFTERMATH_SUI_DIRECT_GAS_SAFETY_BUFFER)
+    return max(per, buffered)
+
+
+def _insufficient_sui_address_balance_message(
+    address: str,
+    required_mist: int,
+    parts: Mapping[str, int],
+) -> str:
+    required_sui = required_mist / 1_000_000_000
+    available_sui = int(parts.get("address") or 0) / 1_000_000_000
+    coin_sui = int(parts.get("coin") or 0) / 1_000_000_000
+    return (
+        f"Hermes signer {address} has {available_sui:.9f} SUI in its SIP-58 "
+        f"address balance but this transaction reserves {required_sui:.9f} SUI. "
+        f"Owned Coin<SUI> objects ({coin_sui:.9f} SUI) cannot pay gas while "
+        f"Aftermath builds with gasFromAddressBalance=true. Slush / Aftermath UI "
+        f"SUI is a different address and is not used. Fund this signer with "
+        f"sui::coin::send_funds (address balance), not TransferObjects."
+    )
+
+
+def _ensure_sui_address_balance_covers_gas(address: str, required_mist: int) -> None:
+    """Raise before executeTransaction when address-balance gas cannot cover the budget."""
+    if required_mist <= 0 or not address:
+        return
+    parts = _sui_sui_balance_parts(address)
+    if parts is None:
+        logger.warning("Skipping SUI address-balance preflight; balance read failed")
+        return
+    if int(parts["address"]) >= int(required_mist):
+        return
+    raise RuntimeError(
+        _insufficient_sui_address_balance_message(address, required_mist, parts)
+    )
+
+
+def _validate_sui_direct_ladder_gas(
+    credentials: Mapping[str, str],
+    pending_order_count: int,
+) -> Optional[CanonicalResponse]:
+    if submission_transport() != "sui_direct":
+        return None
+    required = _sui_direct_reserved_mist(pending_order_count)
+    address = str(credentials.get("address") or "")
+    if not address or required <= 0:
+        return None
+    parts = _sui_sui_balance_parts(address)
+    if parts is None:
+        return None
+    if int(parts["address"]) >= required:
+        return None
+    return make_failure(
+        operation="ladder",
+        exchange=name,
+        account=credentials.get("account", ""),
+        code="INSUFFICIENT_SUI_ADDRESS_BALANCE",
+        message=_insufficient_sui_address_balance_message(address, required, parts),
+    )
 
 
 def _sui_gas_budget(address: str) -> int:
@@ -1422,11 +1550,22 @@ def _ladder_client_order_id(ladder_id: str, child_index: int, used_ids: Optional
     raise RuntimeError("clientOrderId collision while deriving Aftermath ladder child id")
 
 
+def _aftermath_pre_execution_gas_rejection(error_text: str) -> bool:
+    text = (error_text or "").lower()
+    return any(token in text for token in AFTERMATH_PRE_EXECUTION_GAS_TOKENS)
+
+
 def _aftermath_ladder_failure_stage(error_text: str) -> str:
     text = (error_text or "").lower()
+    if _aftermath_pre_execution_gas_rejection(text):
+        return "gas"
     if "/api/ccxt/build/" in text or "invalid clientorderid" in text or "error 2026" in text:
         return "build"
     return "submit"
+
+
+def _aftermath_ladder_definitive_pre_exec_failure(stage: str) -> bool:
+    return str(stage or "") in {"build", "gas"}
 
 
 def _aftermath_ladder_retryable_submit_error(error_text: str) -> bool:
@@ -1685,6 +1824,9 @@ def _sign_and_submit(
         [str(sponsor_sig), sender_signature] if sponsor_sig else [sender_signature]
     )
     transport = submission_transport()
+    if transport == "sui_direct" and allow_execute:
+        required = _parse_tx_gas_budget_mist(tx_bytes, sender) or AFTERMATH_SUI_DIRECT_GAS_BUDGET_MIST_PER_10
+        _ensure_sui_address_balance_covers_gas(sender, required)
     artifact = {
         "execution_id": str((persist_meta or {}).get("execution_id") or ""),
         "child_indices": list((persist_meta or {}).get("child_indices") or []),
@@ -2450,6 +2592,11 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
             Decimal("0"),
         )
 
+    pending_unsubmitted = sum(1 for child in child_states if child.get("state") == "unsubmitted")
+    gas_error = _validate_sui_direct_ladder_gas(credentials, pending_unsubmitted)
+    if gas_error is not None:
+        return gas_error
+
     if ladder_id in _LADDER_IN_FLIGHT:
         return make_failure(
             operation="ladder",
@@ -2524,10 +2671,10 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                     error_text = str(exc)
                     first_error = first_error or error_text
                     failed_stage = _aftermath_ladder_failure_stage(error_text)
-                    retryable = failed_stage != "build" and _aftermath_ladder_retryable_submit_error(error_text)
+                    retryable = not _aftermath_ladder_definitive_pre_exec_failure(failed_stage) and _aftermath_ladder_retryable_submit_error(error_text)
                     if retryable:
                         note_retry_after(_SUBMIT_ROUTES["createOrders"], error_text)
-                    child_states[child_index].update({"state": "unknown" if retryable or failed_stage != "build" else "failed", "client_order_id": client_order_id})
+                    child_states[child_index].update({"state": "unknown" if retryable or not _aftermath_ladder_definitive_pre_exec_failure(failed_stage) else "failed", "client_order_id": client_order_id})
                     _append_aftermath_write_log(
                         {
                             "operation": "ladder_journal",
@@ -2553,9 +2700,9 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                             "response": {"error": error_text},
                         }
                     )
-                    if failed_stage == "build" or not retryable:
+                    if _aftermath_ladder_definitive_pre_exec_failure(failed_stage) or not retryable:
                         any_failed = True
-                        if failed_stage == "build":
+                        if _aftermath_ladder_definitive_pre_exec_failure(failed_stage):
                             child_states[child_index]["state"] = "failed"
                             failed_volume += child_sizes_q[child_index]
                         else:
@@ -2570,7 +2717,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                                 "verification_remaining_count": len(remaining_expected),
                                 "error": error_text,
                                 "status": "failed",
-                                "verification_result": "failed" if failed_stage == "build" else "unknown",
+                                "verification_result": "failed" if _aftermath_ladder_definitive_pre_exec_failure(failed_stage) else "unknown",
                                 "failed_stage": failed_stage,
                                 "build_path": _BUILD_ROUTES["createOrders"],
                                 "submit_path": _SUBMIT_ROUTES["createOrders"],
@@ -2679,8 +2826,8 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                     first_error = first_error or error_text
                     failed_stage = _aftermath_ladder_failure_stage(error_text)
                     for idx in indices:
-                        child_states[idx]["state"] = "failed" if failed_stage == "build" else "unknown"
-                    if failed_stage == "build":
+                        child_states[idx]["state"] = "failed" if _aftermath_ladder_definitive_pre_exec_failure(failed_stage) else "unknown"
+                    if _aftermath_ladder_definitive_pre_exec_failure(failed_stage):
                         failed_volume += sum(child_sizes_q[i] for i in indices)
                     else:
                         unknown_volume += sum(child_sizes_q[i] for i in indices)
@@ -2693,7 +2840,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                         "verification_remaining_count": len(remaining_expected),
                         "error": error_text,
                         "status": "failed",
-                        "verification_result": "failed" if failed_stage == "build" else "unknown",
+                        "verification_result": "failed" if _aftermath_ladder_definitive_pre_exec_failure(failed_stage) else "unknown",
                         "failed_stage": failed_stage,
                         "build_path": _BUILD_ROUTES["createOrders"],
                         "submit_path": _SUBMIT_ROUTES["createOrders"],
@@ -2718,7 +2865,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                             "remaining_unsubmitted_volume": str(sum(child_sizes_q[(attempted_end + 1):])),
                             "transaction_digest": "",
                             "execution_status": "failed",
-                            "verification_result": "failed" if failed_stage == "build" else "unknown",
+                            "verification_result": "failed" if _aftermath_ladder_definitive_pre_exec_failure(failed_stage) else "unknown",
                             "failed_stage": failed_stage,
                             "request": _safe_payload(batch_payload),
                             "response": {"error": error_text},
@@ -2917,6 +3064,8 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         "child_orders": orders,
         "child_states": child_states,
         "transaction_digest": last_digest,
+        "last_successful_digest": last_digest,
+        "failed_transaction_digest": "",
         "accepted_order_ids": ladder.child_order_ids or [],
         "matched_children": matched_rows,
         "confirmed_volume": str(confirmed_volume),
