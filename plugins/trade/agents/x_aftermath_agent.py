@@ -25,7 +25,6 @@ import os
 import re
 import secrets
 import time
-import uuid
 from datetime import datetime, timezone
 import urllib.error
 import urllib.request
@@ -1377,9 +1376,28 @@ def _ladder_id(operation: Mapping[str, Any], credentials: Mapping[str, str], cou
         str(operation.get("start_price") or ""),
         str(operation.get("end_price") or ""),
         str(operation.get("distribution") or ""),
-        uuid.uuid4().hex,
+        str(operation.get("submission_mode") or _ladder_submission_mode()),
     ])
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+
+def _ladder_client_order_id(ladder_id: str, child_index: int, used_ids: Optional[set[str]] = None) -> str:
+    used = used_ids if used_ids is not None else set()
+    for probe in range(1024):
+        seed = f"{ladder_id}|{child_index}|{probe}".encode("utf-8")
+        digest = hashlib.sha256(seed).digest()[:8]
+        candidate = str(int.from_bytes(digest, "big", signed=False))
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+    raise RuntimeError("clientOrderId collision while deriving Aftermath ladder child id")
+
+
+def _aftermath_ladder_failure_stage(error_text: str) -> str:
+    text = (error_text or "").lower()
+    if "/api/ccxt/build/" in text or "invalid clientorderid" in text or "error 2026" in text:
+        return "build"
+    return "submit"
 
 
 def _build_metadata(credentials: Dict[str, str], *, gas_from_address_balance: bool = True) -> Dict[str, Any]:
@@ -2020,6 +2038,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
     attempted_end = -1
     verify_attempts = 0
     remaining_expected: List[Mapping[str, Any]] = []
+    used_client_order_ids: set[str] = set()
 
     for plan in batch_plan:
         batch_no = int(plan["batch"])
@@ -2030,8 +2049,10 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         batch_expected = [expected_children[i] for i in indices]
         effective_batch_size = 1 if submission_mode == "sequential" else batch_size
         attempted_end = indices[-1]
+        client_order_id = ""
         if submission_mode == "sequential":
             child_index = indices[0]
+            client_order_id = _ladder_client_order_id(ladder_id, child_index, used_client_order_ids)
             batch_payload = {
                 "accountId": _resolve_cap_id(credentials),
                 "deallocateFreeCollateral": False,
@@ -2045,7 +2066,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                 "volume": batch_orders[0]["amount"],
                 "price": batch_orders[0]["price"],
                 "dry_run": False,
-                "client_order_id": f"{ladder_id}:{child_index}",
+                "client_order_id": client_order_id,
             }
             try:
                 submit_result = _new_order(credentials, child_request)
@@ -2053,10 +2074,12 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                 error_text = str(exc)
                 any_failed = True
                 first_error = first_error or error_text
-                failed_stage = "submit"
-                for idx in indices:
-                    child_states[idx]["state"] = "unknown"
-                unknown_volume += sum(child_sizes_q[i] for i in indices)
+                failed_stage = _aftermath_ladder_failure_stage(error_text)
+                child_states[child_index].update({"state": "failed", "client_order_id": client_order_id})
+                if failed_stage == "build":
+                    failed_volume += child_sizes_q[child_index]
+                else:
+                    unknown_volume += child_sizes_q[child_index]
                 batch_record = {
                     "batch": batch_no,
                     "requested": len(indices),
@@ -2066,13 +2089,14 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                     "verification_remaining_count": len(remaining_expected),
                     "error": error_text,
                     "status": "failed",
-                    "verification_result": "unknown",
-                    "failed_stage": "submit",
+                    "verification_result": "failed" if failed_stage == "build" else "unknown",
+                    "failed_stage": failed_stage,
                     "build_path": _BUILD_ROUTES["createOrders"],
                     "submit_path": _SUBMIT_ROUTES["createOrders"],
-                    "build_payload": _safe_payload(batch_payload),
+                    "build_payload": _safe_payload({**batch_payload, "orders": [{**batch_orders[0], "clientOrderId": client_order_id}]}),
                     "child_indices": indices,
                     "child_states": [dict(child_states[i]) for i in indices],
+                    "client_order_ids": [client_order_id],
                 }
                 batch_summaries.append(batch_record)
                 _append_aftermath_write_log(
@@ -2082,7 +2106,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                         "batch": batch_no,
                         "batch_size": 1,
                         "child_indices": indices,
-                        "child_orders": [orders[i] for i in indices],
+                        "child_orders": [{**orders[i], "clientOrderId": client_order_id} for i in indices],
                         "accepted_order_ids": [],
                         "child_states": [dict(child_states[i]) for i in indices],
                         "cumulative_confirmed_count": accepted_total,
@@ -2091,9 +2115,9 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                         "remaining_unsubmitted_volume": str(sum(child_sizes_q[(attempted_end + 1):])),
                         "transaction_digest": "",
                         "execution_status": "failed",
-                        "verification_result": "unknown",
-                        "failed_stage": "submit",
-                        "request": _safe_payload(batch_payload),
+                        "verification_result": "failed" if failed_stage == "build" else "unknown",
+                        "failed_stage": failed_stage,
+                        "request": _safe_payload({**batch_payload, "orders": [{**batch_orders[0], "clientOrderId": client_order_id}]}),
                         "response": {"error": error_text},
                     }
                 )
@@ -2113,10 +2137,13 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                 error_text = str(exc)
                 any_failed = True
                 first_error = first_error or error_text
-                failed_stage = "submit"
+                failed_stage = _aftermath_ladder_failure_stage(error_text)
                 for idx in indices:
-                    child_states[idx]["state"] = "unknown"
-                unknown_volume += sum(child_sizes_q[i] for i in indices)
+                    child_states[idx]["state"] = "failed" if failed_stage == "build" else "unknown"
+                if failed_stage == "build":
+                    failed_volume += sum(child_sizes_q[i] for i in indices)
+                else:
+                    unknown_volume += sum(child_sizes_q[i] for i in indices)
                 batch_record = {
                     "batch": batch_no,
                     "requested": len(indices),
@@ -2126,8 +2153,8 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                     "verification_remaining_count": len(remaining_expected),
                     "error": error_text,
                     "status": "failed",
-                    "verification_result": "unknown",
-                    "failed_stage": "submit",
+                    "verification_result": "failed" if failed_stage == "build" else "unknown",
+                    "failed_stage": failed_stage,
                     "build_path": _BUILD_ROUTES["createOrders"],
                     "submit_path": _SUBMIT_ROUTES["createOrders"],
                     "build_payload": _safe_payload(batch_payload),
@@ -2151,8 +2178,8 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                         "remaining_unsubmitted_volume": str(sum(child_sizes_q[(attempted_end + 1):])),
                         "transaction_digest": "",
                         "execution_status": "failed",
-                        "verification_result": "unknown",
-                        "failed_stage": "submit",
+                        "verification_result": "failed" if failed_stage == "build" else "unknown",
+                        "failed_stage": failed_stage,
                         "request": _safe_payload(batch_payload),
                         "response": {"error": error_text},
                     }
@@ -2171,7 +2198,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         if accepted == len(indices):
             confirmed_volume += sum(child_sizes_q[i] for i in indices)
             for idx, row in zip(indices, confirmed_rows):
-                child_states[idx].update({"state": "confirmed", "order_id": row.get("order_id", "")})
+                child_states[idx].update({"state": "confirmed", "order_id": row.get("order_id", ""), "client_order_id": client_order_id})
             batch_record = {
                 "batch": batch_no,
                 "requested": len(indices),
@@ -2188,6 +2215,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                 "child_indices": indices,
                 "accepted_order_ids": [row.get("order_id", "") for row in confirmed_rows if row.get("order_id")],
                 "child_states": [dict(child_states[i]) for i in indices],
+                "client_order_ids": [child_states[i].get("client_order_id", "") for i in indices if child_states[i].get("client_order_id")],
             }
             batch_summaries.append(batch_record)
             _append_aftermath_write_log(
@@ -2219,7 +2247,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         first_error = first_error or (digest or "Aftermath verification did not confirm every child")
         unknown_volume += sum(child_sizes_q[i] for i in indices[accepted:])
         for idx, row in zip(indices, confirmed_rows):
-            child_states[idx].update({"state": "confirmed", "order_id": row.get("order_id", "")})
+            child_states[idx].update({"state": "confirmed", "order_id": row.get("order_id", ""), "client_order_id": child_states[idx].get("client_order_id", "")})
         for idx in indices[accepted:]:
             child_states[idx]["state"] = "unknown"
         batch_record = {
@@ -2238,6 +2266,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
             "child_indices": indices,
             "accepted_order_ids": [row.get("order_id", "") for row in confirmed_rows if row.get("order_id")],
             "child_states": [dict(child_states[i]) for i in indices],
+            "client_order_ids": [child_states[i].get("client_order_id", "") for i in indices if child_states[i].get("client_order_id")],
         }
         batch_summaries.append(batch_record)
         _append_aftermath_write_log(
@@ -2264,14 +2293,18 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         )
         break
 
-    verified = accepted_total == count and accepted_total > 0 and not any_failed
+    confirmed_count = sum(1 for child in child_states if child.get("state") == "confirmed")
+    unknown_count = sum(1 for child in child_states if child.get("state") == "unknown")
+    rejected_count = sum(1 for child in child_states if child.get("state") == "failed")
+    not_attempted_count = sum(1 for child in child_states if child.get("state") == "unsubmitted")
+    confirmed_volume = sum(child_sizes_q[idx] for idx, child in enumerate(child_states) if child.get("state") == "confirmed")
+    unknown_volume = sum(child_sizes_q[idx] for idx, child in enumerate(child_states) if child.get("state") == "unknown")
+    failed_volume = sum(child_sizes_q[idx] for idx, child in enumerate(child_states) if child.get("state") == "failed")
+    not_attempted_volume = sum(child_sizes_q[idx] for idx, child in enumerate(child_states) if child.get("state") == "unsubmitted")
+    verified = confirmed_count == count and confirmed_count > 0 and not any_failed
     submitted_volume = confirmed_volume
-    not_attempted_count = max(0, count - (attempted_end + 1)) if batch_summaries else count
-    not_attempted_volume = sum(child_sizes_q[(attempted_end + 1):]) if batch_summaries else sum(child_sizes_q)
-    uncertain_count = max(0, count - accepted_total - not_attempted_count) if any_failed and accepted_total > 0 else 0
-    rejected_count = 0
-    partial = accepted_total > 0 and (not_attempted_count > 0 or uncertain_count > 0 or rejected_count > 0)
-    all_failed = accepted_total == 0 and any_failed and bool(first_error)
+    partial = confirmed_count > 0 and (not_attempted_count > 0 or unknown_count > 0 or rejected_count > 0)
+    all_failed = confirmed_count == 0 and any_failed and bool(first_error)
     failure_code = None
     if all_failed:
         if failed_stage == "verify":
@@ -2296,19 +2329,19 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         side=side,
         distribution=distribution,
         requested_order_count=count,
-        submitted_order_count=accepted_total,
+        submitted_order_count=confirmed_count,
         requested_volume=str(total_volume),
         submitted_volume=str(submitted_volume),
         batch_count=len(batch_summaries),
         verified=verified,
         partial=partial,
-        status="submitted" if verified else ("partial" if accepted_total > 0 else "failed"),
-        accepted_child_count=accepted_total,
-        omitted_order_count=max(0, count - accepted_total),
+        status="submitted" if verified else ("partial" if confirmed_count > 0 else "failed"),
+        accepted_child_count=confirmed_count,
+        omitted_order_count=max(0, count - confirmed_count),
         child_order_ids=[r["order_id"] for r in matched_rows if r.get("order_id")],
         batches=batch_summaries,
         rejected_child_count=rejected_count,
-        uncertain_child_count=uncertain_count,
+        uncertain_child_count=unknown_count,
         not_attempted_child_count=not_attempted_count,
     )
     final_data = {
@@ -2316,9 +2349,9 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         "submit_path": _SUBMIT_ROUTES["createOrders"],
         "operation": "ladder",
         "requested_order_count": count,
-        "submitted_order_count": accepted_total,
-        "confirmed_order_count": accepted_total,
-        "unknown_order_count": uncertain_count,
+        "submitted_order_count": confirmed_count,
+        "confirmed_order_count": confirmed_count,
+        "unknown_order_count": unknown_count,
         "unsubmitted_order_count": not_attempted_count,
         "failed_order_count": rejected_count,
         "verified": verified,
@@ -2361,7 +2394,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         },
         "ladder_id": ladder_id,
         "not_attempted_child_count": not_attempted_count,
-        "uncertain_child_count": uncertain_count,
+        "uncertain_child_count": unknown_count,
         "rejected_child_count": rejected_count,
     }
     _append_aftermath_write_log(

@@ -2938,7 +2938,7 @@ class TradeWizard:
                     else:
                         lines.append(f"- {item}")
         elif response.exchange == "aftermath" and isinstance(data, dict) and not response.success:
-            headline = "⚠️ Ladder Verification Timed Out" if data.get("failure_code") == "LADDER_VERIFICATION_TIMEOUT" else "⚠️ Ladder Submission Failed"
+            headline = "⚠️ Ladder Verification Timed Out" if data.get("failure_code") == "LADDER_VERIFICATION_TIMEOUT" else ("⚠️ Ladder Build Failed" if data.get("failed_stage") == "build" else "⚠️ Ladder Submission Failed")
             lines.extend([
                 "",
                 headline,

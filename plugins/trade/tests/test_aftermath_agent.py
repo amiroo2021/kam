@@ -1763,6 +1763,9 @@ class AftermathAgentTests(unittest.TestCase):
                     build_calls.append(payload)
                     orders = payload.get("orders", [])
                     self.assertEqual(len(orders), 1)
+                    cid = str(orders[0].get("clientOrderId") or "")
+                    self.assertTrue(cid.isdigit())
+                    self.assertLessEqual(int(cid), 2**64 - 1)
                     self.assertTrue(orders[0].get("clientOrderId"))
                     return {
                         "transactionBytes": base64.b64encode(b"FAKE-TX-BYTES").decode(),
@@ -1818,6 +1821,85 @@ class AftermathAgentTests(unittest.TestCase):
             self.assertEqual(data.get("unsubmitted_order_count"), 0)
             self.assertEqual(data.get("unknown_order_count"), 0)
             self.assertEqual(data.get("failed_order_count"), 0)
+
+    def test_ladder_client_order_id_generation_is_stable_and_unique(self) -> None:
+        request = {
+            "symbol": "SOL-PERP",
+            "side": "buy",
+            "order_count": 250,
+            "total_volume": "250",
+            "start_price": "20",
+            "end_price": "32",
+            "distribution": "uniform",
+            "submission_mode": "sequential",
+        }
+        credentials = {"account": "main", "account_id": "acct-123"}
+        ladder_id = aftermath._ladder_id(request, credentials, 250)
+        self.assertEqual(ladder_id, aftermath._ladder_id(request, credentials, 250))
+        used: set[str] = set()
+        child_ids = [aftermath._ladder_client_order_id(ladder_id, idx, used) for idx in range(250)]
+        self.assertEqual(len(set(child_ids)), 250)
+        self.assertTrue(all(cid.isdigit() for cid in child_ids))
+        self.assertTrue(all(0 <= int(cid) <= 2**64 - 1 for cid in child_ids))
+        other_ladder = aftermath._ladder_id({**request, "start_price": "21"}, credentials, 250)
+        self.assertNotEqual(ladder_id, other_ladder)
+        self.assertNotEqual(
+            aftermath._ladder_client_order_id(ladder_id, 0, set()),
+            aftermath._ladder_client_order_id(other_ladder, 0, set()),
+        )
+
+    def test_ladder_build_rejection_accounts_for_failed_and_unsubmitted_children(self) -> None:
+        self.set_account()
+
+        def fake_post(credentials, path, payload):
+            if path == "/api/perpetuals/all-markets":
+                return {
+                    "markets": [
+                        {"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
+                         "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n",
+                                          "lotSize": "10000n", "scalingFactor": 1e-6,
+                                          "minOrderUsdValue": 1.0}}
+                    ]
+                }
+            if path == "/api/ccxt/accounts":
+                return [
+                    {"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563",
+                     "type": "capability", "accountNumber": "672"},
+                ]
+            if path.startswith("/api/ccxt/build/createOrders"):
+                raise RuntimeError(
+                    "Aftermath HTTP 400 on /api/ccxt/build/createOrders: "
+                    "Error 2026: invalid clientOrderId \"3e7e1b7d63b8823b2fb265aeeaa4cc1f8be51f308aaf00acd1398d0f50e08c7e:0\": "
+                    "must be a non-negative u64 decimal string"
+                )
+            raise AssertionError(f"unexpected POST path: {path}")
+
+        with mock.patch.dict(os.environ, {
+            "AFTERMATH_LADDER_SUBMISSION_MODE": "sequential",
+            "AFTERMATH_LADDER_BATCH_SIZE": "10",
+            "AFTERMATH_LADDER_BATCH_PAUSE_SECONDS": "0",
+        }, clear=False), mock.patch.object(aftermath, "_post_json", side_effect=fake_post):
+            response = aftermath.execute({
+                "operation": "ladder", "account": "main", "symbol": "SOL-PERP", "side": "buy",
+                "order_count": 3, "total_volume": "3", "start_price": "20", "end_price": "22",
+                "distribution": "uniform", "dry_run": False,
+            })
+
+        self.assertFalse(response.success)
+        error = response.error
+        self.assertIsNotNone(error)
+        assert error is not None
+        self.assertEqual(error.code, "LADDER_BUILD_FAILED")
+        data = response.data if isinstance(response.data, dict) else {}
+        self.assertEqual(data.get("failed_stage"), "build")
+        self.assertEqual(data.get("confirmed_order_count"), 0)
+        self.assertEqual(data.get("submitted_order_count"), 0)
+        self.assertEqual(data.get("failed_order_count"), 1)
+        self.assertEqual(data.get("unsubmitted_order_count"), 2)
+        self.assertEqual(data.get("unknown_order_count"), 0)
+        self.assertEqual(data.get("failed_volume"), "1")
+        self.assertEqual(data.get("unsubmitted_volume"), "2")
+        self.assertIn("invalid clientOrderId", data.get("first_error", ""))
 
     def test_wizard_reports_aftermath_verification_timeout_details(self) -> None:
         class FakeDesk:
@@ -1891,6 +1973,78 @@ class AftermathAgentTests(unittest.TestCase):
         self.assertIn("Verification attempts: 4", screen.text)
         self.assertIn("Code: LADDER_VERIFICATION_TIMEOUT", screen.text)
         self.assertNotIn("LADDER_BUILD_FAILED", screen.text)
+
+    def test_wizard_reports_aftermath_build_failure_details(self) -> None:
+        class FakeDesk:
+            def execute(self, request):
+                ladder = aftermath.CanonicalLadderResult(  # type: ignore[attr-defined]
+                    symbol="SOL",
+                    side="buy",
+                    distribution="uniform",
+                    requested_order_count=3,
+                    submitted_order_count=0,
+                    requested_volume="3",
+                    submitted_volume="0",
+                    batch_count=1,
+                    verified=False,
+                    partial=False,
+                    status="failed",
+                    accepted_child_count=0,
+                    omitted_order_count=3,
+                    rejected_child_count=1,
+                    uncertain_child_count=0,
+                    not_attempted_child_count=2,
+                )
+                response = aftermath.make_failure(  # type: ignore[attr-defined]
+                    operation="ladder",
+                    exchange="aftermath",
+                    account="main",
+                    code="LADDER_BUILD_FAILED",
+                    message="Aftermath HTTP 400 on /api/ccxt/build/createOrders: Error 2026: invalid clientOrderId",
+                    ladder=ladder,
+                )
+                object.__setattr__(response, "data", {
+                    "requested_order_count": 3,
+                    "requested_volume": "3",
+                    "confirmed_order_count": 0,
+                    "confirmed_volume": "0",
+                    "unknown_order_count": 0,
+                    "unknown_volume": "0",
+                    "failed_order_count": 1,
+                    "failed_volume": "1",
+                    "unsubmitted_order_count": 2,
+                    "unsubmitted_volume": "2",
+                    "failed_stage": "build",
+                    "verify_attempts": 0,
+                    "failure_code": "LADDER_BUILD_FAILED",
+                    "first_error": "Aftermath HTTP 400 on /api/ccxt/build/createOrders: Error 2026: invalid clientOrderId",
+                    "transaction_digest": "",
+                    "batches": [{"batch": 1, "status": "failed", "verification_result": "failed", "failed_stage": "build"}],
+                    "failures": [{"batch": 1, "error": "Aftermath HTTP 400 on /api/ccxt/build/createOrders: Error 2026: invalid clientOrderId"}],
+                })
+                return response
+
+        wizard = TradeWizard(tradedesk=FakeDesk())  # type: ignore[arg-type]
+        chat_key = ("chat", "aftermath-build-failure")
+        state = wizard._state_for(chat_key)
+        state.exchange = "aftermath"
+        state.account = "main"
+        state.symbol = "SOL"
+        state.state = "ladder"
+        state.ladder = {
+            "symbol": "SOL-PERP",
+            "side": "buy",
+            "distribution": "uniform",
+            "order_count": 3,
+            "total_volume": "3",
+            "start_price": "20",
+            "end_price": "22",
+        }
+        screen = wizard._handle_ladder_confirm(chat_key, "confirm")
+        self.assertIn("Ladder Build Failed", screen.text)
+        self.assertIn("Failed stage: build", screen.text)
+        self.assertIn("Code: LADDER_BUILD_FAILED", screen.text)
+        self.assertNotIn("Ladder Submission Failed", screen.text)
 
     def test_private_key_not_exposed_in_accounts_or_errors(self) -> None:
         secret = "suiprivkey1thismustnotleak"
