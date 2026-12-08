@@ -2452,6 +2452,7 @@ class TradeWizard:
             "side": state.order.get("side") or "",
             "order_type": otype,
             "volume": state.order.get("volume") or "",
+            "dry_run": False,
         }
         if otype != "market":
             request["price"] = state.order.get("price") or ""
@@ -2847,6 +2848,7 @@ class TradeWizard:
             "total_volume": total_volume,
             "start_price": state.ladder.get("start_price") or "",
             "end_price": state.ladder.get("end_price") or "",
+            "dry_run": False,
         }
         if state.ladder.get("volume_step_lots"):
             request["size_increment"] = state.ladder.get("volume_step_lots")
@@ -4201,6 +4203,7 @@ class TradeWizard:
             "symbol": state.position.get("symbol") or "",
             "side": _request_side(state.position.get("side")),
             "price": state.position.get("tp_price_input") if state.position.get("tp_price_input") is not None else "",
+            "dry_run": False,
         }
         ticket = state.position.get("ticket")
         if ticket not in (None, ""):
@@ -4236,6 +4239,7 @@ class TradeWizard:
             "symbol": state.position.get("symbol") or "",
             "side": _request_side(state.position.get("side")),
             "price": state.position.get("sl_price_input") if state.position.get("sl_price_input") is not None else "",
+            "dry_run": False,
         }
         ticket = state.position.get("ticket")
         if ticket not in (None, ""):
@@ -4262,6 +4266,7 @@ class TradeWizard:
             "account": state.account or "",
             "symbol": state.position.get("symbol") or "",
             "side": _request_side(state.position.get("side")),
+            "dry_run": False,
         }
         ticket = state.position.get("ticket")
         if ticket not in (None, ""):

@@ -312,6 +312,67 @@ class TestBalanceRequestStructure(unittest.TestCase):
         )
 
 
+class TestWizardLiveSubmissionFlags(unittest.TestCase):
+    """Regression: the Telegram wizard must opt into live submissions."""
+
+    def _make_live_response(self, *, operation: str, **kwargs):
+        order = type("Order", (), {"status": "submitted", "verified": True})()
+        position_action = {"verified": True, "status": "submitted", **kwargs}
+        if operation == "new_order":
+            return type("Resp", (), {"success": True, "order": order, "error": None, "data": {}, "exchange": "aftermath", "account": "672n"})()
+        return type("Resp", (), {"success": True, "position_action": position_action, "error": None, "data": {}, "exchange": "aftermath", "account": "672n"})()
+
+    def test_12h_trade_confirm_actions_set_dry_run_false(self):
+        captured = {}
+
+        class Desk:
+            def execute(self, request):
+                captured["request"] = dict(request)
+                op = request.get("operation")
+                if op == "new_order":
+                    return self._resp(op)
+                if op == "ladder":
+                    ladder = type("Ladder", (), {"status": "submitted", "requested_order_count": 3, "submitted_order_count": 3, "verified": True, "uncertain_child_count": 0, "accepted_child_count": 3, "rejected_child_count": 0, "not_attempted_child_count": 0, "exchange_reason": None})()
+                    return type("Resp", (), {"success": True, "ladder": ladder, "error": None, "data": {}, "exchange": "aftermath", "account": "672n"})()
+                return self._resp(op, price=request.get("price"), current_side=request.get("side"), current_size="1")
+
+            def _resp(self, operation, **kwargs):
+                return TestWizardLiveSubmissionFlags()._make_live_response(operation=operation, **kwargs)
+
+        w = TradeWizard(tradedesk=Desk())
+        state = w._state_for(("chat",))
+
+        state.exchange = "aftermath"
+        state.account = "672n"
+        state.order.update({"symbol": "BTC/USDT", "side": "buy", "order_type": "limit", "price": "70000", "volume": "0.01"})
+        w._handle_new_order_confirm(("chat",), "confirm")
+        self.assertFalse(captured["request"].get("dry_run"))
+
+        state.ladder.update({
+            "symbol": "BTC/USDT",
+            "side": "buy",
+            "distribution": "uniform",
+            "order_count": "3",
+            "total_volume": "0.03",
+            "start_price": "70000",
+            "end_price": "71000",
+        })
+        w._handle_ladder_confirm(("chat",), "confirm")
+        self.assertFalse(captured["request"].get("dry_run"))
+
+        for operation, handler_name, field in (
+            ("set_tp", "_handle_position_tp_confirm", "tp_price_input"),
+            ("set_sl", "_handle_position_sl_confirm", "sl_price_input"),
+            ("close_position", "_handle_position_close_confirm", None),
+        ):
+            state.position.clear()
+            state.position.update({"symbol": "BTC/USDT", "side": "long", "ticket": "123", "tickets": ["123"]})
+            if field is not None:
+                state.position[field] = "70000"
+            getattr(w, handler_name)(("chat",), "confirm")
+            self.assertFalse(captured["request"].get("dry_run"), msg=operation)
+
+
 class TestCanonicalBalanceFormatting(unittest.TestCase):
     """Tests 8, 9: canonical balance formatting rules."""
 
