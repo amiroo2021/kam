@@ -45,7 +45,7 @@ class AftermathSuiTransportTests(unittest.TestCase):
         self.assertEqual(len(txn), 32)
         self.assertNotEqual(signing, txn)
         self.assertEqual(signing, hashlib.blake2b(bytes((0, 0, 0)) + tx, digest_size=32).digest())
-        self.assertEqual(txn, hashlib.blake2b(tx, digest_size=32).digest())
+        self.assertEqual(txn, hashlib.blake2b(b"TransactionData::" + tx, digest_size=32).digest())
         self.assertNotEqual(transport.sui_transaction_digest_b58(tx), transport.signing_digest_b58(tx))
 
     def test_decimal_order_id_is_not_a_sui_digest(self) -> None:

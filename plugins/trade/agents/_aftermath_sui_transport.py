@@ -50,12 +50,12 @@ def sui_intent_signing_digest(transaction_data: bytes) -> bytes:
 def sui_transaction_digest_bytes(transaction_data: bytes) -> bytes:
     """Official on-chain transaction digest bytes.
 
-    Rust ``TransactionData::digest`` uses ``default_hash(self)``: Blake2b-256 of
-    the BCS-encoded TransactionData. TypeScript ``getDigestFromBytes`` hashes
-    those same BCS bytes (no intent prefix, no ``TransactionData::`` type tag)
-    then Base58-encodes. Distinct from the intent signing digest.
+    Mysten ``hashTypedData('TransactionData', bcs)`` / Sui GraphQL
+    ``simulateTransaction.effects.transactionDigest``:
+    blake2b-256( ASCII('TransactionData::') || bcs(TransactionData) ).
+    Distinct from the intent signing digest (intent 0,0,0 || bcs).
     """
-    return hashlib.blake2b(transaction_data, digest_size=32).digest()
+    return hashlib.blake2b(b"TransactionData::" + transaction_data, digest_size=32).digest()
 
 
 def sui_transaction_digest_b58(transaction_data: bytes) -> str:
