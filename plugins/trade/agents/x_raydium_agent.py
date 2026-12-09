@@ -1114,6 +1114,13 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                     child_order_ids=child_order_ids or None,
                     batches=batches,
                 )
+                _emit_progress_entry(
+                    request, status="complete", placed=accepted, total=order_count,
+                    symbol=symbol, submission_mode="sequential",
+                    accepted=accepted, rejected=1,
+                    unsubmitted=max(0, order_count - accepted),
+                    elapsed_seconds=max(0.0, time.monotonic() - t0), milestone=True,
+                )
                 return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="ORDER_SUBMISSION_FAILED", message=sanitize_error_message(str(exc)), ladder=ladder_result)
             accepted += 1
             accepted_volume += child["size"]
