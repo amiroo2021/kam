@@ -402,7 +402,57 @@ def _sdk_order(child: Mapping[str, Any], market: Mapping[str, Any]) -> Dict[str,
     return order
 
 
+def _checked_sdk_actions(client: Any, batches: Sequence[Sequence[Mapping[str, Any]]],
+                         market: Mapping[str, Any]) -> List[bytes]:
+    """Split SDK 0.24.0 bulk_orders at its unsigned action boundary.
+
+    Validate *all* batches first. Keep the checked MessagePack bytes (the
+    encoding used by the SDK action hash), not references into SDK objects.
+    Running bulk_orders again after this check would repeat both conversions.
+    """
+    from importlib.metadata import version
+    import msgpack
+    from hyperliquid import exchange as sdk
+
+    if version("hyperliquid-python-sdk") != "0.24.0" or type(client) is not sdk.Exchange:
+        raise ValueError("Preview-bound Hyperliquid Spot orders require SDK 0.24.0 Exchange.")
+    if not all(callable(helper) for helper in (sdk.get_timestamp_ms, sdk.sign_l1_action, client._post_action,
+                                                client.post)):
+        raise ValueError("Required SDK order submission helper unavailable.")
+    actions = []
+    for index, batch in enumerate(batches):
+        expected = [dict(a=market["asset_id"], b=c["side"].upper() == "BUY",
+                         p=_text(_dec(c["price"])), s=_text(_dec(c["quantity"])),
+                         r=False, t={"limit": {"tif": "Gtc"}}, c=c["client_order_id"]) for c in batch]
+        wires = [sdk.order_request_to_order_wire(order, client.info.name_to_asset(order["coin"]))
+                 for order in (c["_sdk_order"] for c in batch)]
+        packed = msgpack.packb(sdk.order_wires_to_order_action(wires, None, "na"))
+        if packed != msgpack.packb({"type": "order", "orders": expected, "grouping": "na"}):
+            raise ValueError(f"Batch {index + 1}: serialized SDK action differs from preview.")
+        actions.append(packed)
+    return actions
+
+
+def _submit_checked_action(client: Any, packed: bytes) -> Any:
+    # The remaining SDK bulk_orders steps, with the very same action for
+    # sign_l1_action and _post_action. Generate the nonce *at submission*.
+    import msgpack
+    from hyperliquid import exchange as sdk
+
+    action = msgpack.unpackb(packed, raw=False)
+    nonce = sdk.get_timestamp_ms()
+    signature = sdk.sign_l1_action(client.wallet, action, client.vault_address, nonce,
+                                   client.expires_after, client.base_url == sdk.MAINNET_API_URL)
+    return client._post_action(action, signature, nonce)
+
+
 def _submit_batch(client: Any, batch: List[Mapping[str, Any]], market: Mapping[str, Any]) -> Dict[str, Any]:
+    """Legacy, unbound helper. Canonical ladders never submit SDK requests here."""
+    orders = [c["_sdk_order"] if "_sdk_order" in c else _sdk_order(c, market) for c in batch]
+    return _batch_outcome(client.bulk_orders, orders)
+
+
+def _batch_outcome(submit, *args) -> Dict[str, Any]:
     """Submit one batch of LIMIT spot orders. Returns a classified outcome.
 
     Outcome kinds:
@@ -412,10 +462,8 @@ def _submit_batch(client: Any, batch: List[Mapping[str, Any]], market: Mapping[s
                         the request MAY have been processed, so the caller
                         must treat it as UNKNOWN and stop.
     """
-    orders = [c["_sdk_order"] if "_sdk_order" in c else _sdk_order(c, market) for c in batch]
-
     try:
-        response = client.bulk_orders(orders)
+        response = submit(*args)
     except Exception as exc:  # noqa: BLE001 - transport failure is uncertain
         return {
             "kind": "AMBIGUOUS_ERROR",
@@ -588,6 +636,20 @@ def _ladder(account: str, request: Mapping[str, Any], *, exact_children: bool = 
         prepared["_sdk_order"] = order
         prepared_children.append(prepared)
 
+    batches = _ladder_plan_batches(prepared_children)
+    client = None
+    actions: List[bytes] = []
+    if exact_children:
+        client, _wallet, _secret = _build_exchange_client(account)
+        if client is None:
+            return _error("ladder", account, "ACCOUNT_NOT_CONFIGURED", "Account signing client is unavailable.")
+        # Refusal here is not a pending submission. Do not leave PREPARED behind.
+        try:
+            actions = _checked_sdk_actions(client, batches, market)
+        except Exception as exc:  # unsupported SDK or conversion: no unchecked fallback
+            return _error("ladder", account, "LADDER_PREVIEW_CHANGED",
+                          f"Cannot verify SDK action against preview: {sanitize_error_message(str(exc))}")
+
     durable_record: Dict[str, Any] = {
         "version": 1,
         "execution_id": execution_id,
@@ -639,11 +701,10 @@ def _ladder(account: str, request: Mapping[str, Any], *, exact_children: bool = 
             "were sent. A submitted ladder must be reconcilable.",
         )
 
-    client, _wallet, _secret = _build_exchange_client(account)
-    if client is None:
-        return _error("ladder", account, "ACCOUNT_NOT_CONFIGURED", "Account signing client is unavailable.")
-
-    batches = _ladder_plan_batches(prepared_children)
+    if client is None:  # legacy helper builds the client only after persistence
+        client, _wallet, _secret = _build_exchange_client(account)
+        if client is None:
+            return _error("ladder", account, "ACCOUNT_NOT_CONFIGURED", "Account signing client is unavailable.")
     t0 = time.monotonic()
     _emit_progress_entry(
         request,
@@ -662,7 +723,10 @@ def _ladder(account: str, request: Mapping[str, Any], *, exact_children: bool = 
     exchange_reason: Optional[str] = None
 
     for batch_index, batch in enumerate(batches):
-        outcome = _submit_batch(client, batch, market)
+        if exact_children:
+            outcome = _batch_outcome(_submit_checked_action, client, actions[batch_index])
+        else:
+            outcome = _submit_batch(client, batch, market)
         record: Dict[str, Any] = {
             "batch_index": batch_index,
             "children_attempted": [str(c.get("client_order_id") or "") for c in batch],
