@@ -1317,6 +1317,16 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         total = Decimal(str(request.get("total_volume")))
         start = Decimal(str(request.get("start_price")))
         end = Decimal(str(request.get("end_price")))
+
+        # ── universal progress: initial ladder milestone ──
+        t0 = time.monotonic()
+        _emit_progress_entry(request,
+            status="submitting", placed=0, total=count,
+            symbol=market,
+            submission_mode="sequential",
+            unsubmitted=count,
+            elapsed_seconds=0.0,
+        )
     except Exception:
         return make_failure(
             operation="ladder", exchange=name, account=creds["account"],

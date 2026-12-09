@@ -1060,6 +1060,16 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         total_volume = _decimal_or_zero(_resolve_request_value(request, "total_volume", aliases=["volume"]))
         start_price = _decimal_or_zero(_resolve_request_value(request, "start_price"))
         end_price = _decimal_or_zero(_resolve_request_value(request, "end_price"))
+
+        # ── universal progress: initial ladder milestone ──
+        t0 = time.monotonic()
+        _emit_progress_entry(request,
+            status="submitting", placed=0, total=order_count,
+            symbol=symbol,
+            submission_mode="sequential",
+            unsubmitted=order_count,
+            elapsed_seconds=0.0,
+        )
         if not symbol:
             return make_failure(operation="ladder", exchange=name, account=account, code="MISSING_SYMBOL", message="Symbol is required.")
         if side not in {"buy", "sell"}:

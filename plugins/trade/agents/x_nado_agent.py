@@ -1799,6 +1799,15 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             code="INVALID_REQUEST",
             message="distribution must be uniform or half_gaussian.",
         )
+    # ── universal progress: initial ladder milestone ──
+    t0 = time.monotonic()
+    _emit_progress_entry(request,
+        status="submitting", placed=0, total=count,
+        symbol=requested_symbol,
+        submission_mode="sequential",
+        unsubmitted=count,
+        elapsed_seconds=0.0,
+    )
     try:
         meta = _resolve_symbol_meta(credentials, requested_symbol)
         contracts = _ensure_contracts(credentials)

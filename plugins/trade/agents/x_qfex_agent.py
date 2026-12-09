@@ -1001,6 +1001,16 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         side_q = _qfex_side(side_in)
         count = int(str(request.get("order_count") or "0").strip())
         total = Decimal(str(request.get("total_volume") or "0").strip())
+
+        # ── universal progress: initial ladder milestone ──
+        t0 = time.monotonic()
+        _emit_progress_entry(request,
+            status="submitting", placed=0, total=count,
+            symbol=native,
+            submission_mode="sequential",
+            unsubmitted=count,
+            elapsed_seconds=0.0,
+        )
         start = Decimal(str(request.get("start_price") or "0").strip())
         end = Decimal(str(request.get("end_price") or "0").strip())
     except Exception:  # noqa: BLE001
