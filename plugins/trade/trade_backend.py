@@ -217,6 +217,20 @@ def _mexc_ladder_state(payload):
         if (not isinstance(verified, list) or any(not isinstance(v, str) for v in verified)
                 or len(set(verified)) != len(verified) or not set(verified).issubset(accepted)):
             return 'pending'
+        if 'verified_children' in batch:
+            pairs = batch['verified_children']
+            by_client = {c['client_order_id']: c.get('exchange_order_id') for c in batch['child_results']}
+            if not isinstance(pairs, list) or len(pairs) != len(verified):
+                return 'pending'
+            for pair, oid in zip(pairs, verified):
+                if (not isinstance(pair, dict) or not isinstance(pair.get('client_order_id'), str)
+                        or pair.get('exchange_order_id') != oid or by_client.get(pair['client_order_id']) != oid):
+                    return 'pending'
+        elif verified:
+            # Old receipts omit absent clients. Only a complete ordered readback
+            # associates every observed ID with an attempted client unambiguously.
+            if len(verified) != len(attempted) or verified != accepted:
+                return 'pending'
 
     planned, accepted = len(flat), len(accepted_ids)
     rejected = planned - accepted

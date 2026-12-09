@@ -1885,21 +1885,21 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         except Exception:  # noqa: BLE001
             open_payload = None
         if isinstance(open_payload, list):
-            # Build a map: clientOrderId -> live row.
-            live_by_cid: Dict[str, Mapping[str, Any]] = {}
+            # Keep client/venue associations, including contradictory duplicates.
+            live_by_cid: Dict[str, List[str]] = {}
             for row in open_payload:
+                if not isinstance(row, Mapping):
+                    continue
                 cid = str(row.get("clientOrderId") or "")
-                if cid:
-                    live_by_cid[cid] = row
-            # Annotate batch records with live exchange order IDs / status.
+                if cid and row.get("orderId") is not None:
+                    live_by_cid.setdefault(cid, []).append(str(row["orderId"]))
             for rec in batch_records:
-                matched: List[str] = []
-                for cid in rec.get("children_attempted", []):
-                    row = live_by_cid.get(str(cid))
-                    if row is not None and row.get("orderId") is not None:
-                        matched.append(str(row["orderId"]))
-                if matched:
-                    rec["verified_exchange_order_ids"] = matched
+                matches = [{"client_order_id": str(cid), "exchange_order_id": oid}
+                           for cid in rec.get("children_attempted", [])
+                           for oid in live_by_cid.get(str(cid), [])]
+                if matches:
+                    rec["verified_children"] = matches
+                    rec["verified_exchange_order_ids"] = [pair["exchange_order_id"] for pair in matches]
 
     planned_vwap = _vwap(
         [{"quantity": c.get("quantity"), "price": c.get("price")} for c in children_in],
