@@ -76,56 +76,65 @@ class PreviewPlanStore:
 
     def receipt(self, plan, client):
         from ..confirmation import read_receipt
+        if "recovered_receipt" in plan:
+            return plan["recovered_receipt"]
         with self._lock:
             cached = self._consumed[plan["nonce"]][1].copy()
         if cached.get("status") in {"PENDING", "UNKNOWN"}:
             return read_receipt(client, plan["operation_id"]) or cached
         return cached
 
-    def _decode(self, token: str) -> Optional[Dict[str, Any]]:
+    def _decode(self, token: str, *, allow_expired=False) -> Optional[Dict[str, Any]]:
         if not isinstance(token, str) or "." not in token:
             return None
         raw, _, sig = token.partition(".")
-        if not raw or not sig:
-            return None
-        expected = hmac.new(self._secret, raw.encode("ascii"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, sig):
-            return None
         try:
-            payload = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
-        except Exception:
+            raw_bytes = raw.encode("ascii")
+            expected = hmac.new(self._secret, raw_bytes, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(expected, sig):
+                return None
+            payload = json.loads(base64.urlsafe_b64decode(raw_bytes))
+            if not isinstance(payload, dict) or not isinstance(payload.get("exp"), int):
+                return None
+            if not allow_expired and payload["exp"] < int(time.time()):
+                return None
+            return payload
+        except (ValueError, UnicodeError, TypeError):
             return None
-        if not isinstance(payload, dict):
-            return None
-        if int(payload.get("exp") or 0) < int(time.time()):
-            return None
-        return payload
 
     def peek(self, token: str) -> Optional[Dict[str, Any]]:
         return self._decode(token)
 
     def consume(self, token: str, *, audience=None, client=None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-        """Return (plan, error_code). error_code is EXPIRED|INVALID|CONSUMED."""
-        plan = self._decode(token)
-        if plan is None:
-            # Distinguish expired vs bad signature roughly
-            if token and "." in token:
-                raw, _, sig = token.partition(".")
+        """Claim execution or read a durable receipt; never dispatch an expired plan."""
+        plan = self._decode(token, allow_expired=True)
+        if not plan or (audience is not None and plan.get("audience") != audience):
+            return None, "PREVIEW_INVALID"
+        expired = plan["exp"] < int(time.time())
+        foreign = plan.get("issuer") != self.issuer
+        if expired or foreign:
+            with self._lock:
+                if plan["nonce"] in self._consumed:
+                    return plan, "PREVIEW_CONSUMED"
+            if not plan.get("dry_run") and callable(getattr(client, "register_preview", None)):
+                from ..confirmation import confirmation_fingerprint, receipt_from_row
                 try:
-                    payload = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
-                    if isinstance(payload, dict) and int(payload.get("exp") or 0) < int(time.time()):
-                        expected = hmac.new(self._secret, raw.encode("ascii"), hashlib.sha256).hexdigest()
-                        if hmac.compare_digest(expected, sig):
-                            return None, "PREVIEW_EXPIRED"
-                except Exception:
-                    pass
-            return None, "PREVIEW_INVALID"
-        if audience is not None and plan.get("audience") != audience:
-            return None, "PREVIEW_INVALID"
-        # Local desks have no durable receipt. A restarted/foreign worker
-        # cannot know whether this token was used; it must never dispatch it.
-        if plan.get("issuer") != self.issuer and not callable(getattr(client, "register_preview", None)):
-            return None, "PREVIEW_INVALID"
+                    row = client.status(plan["operation_id"])
+                except (ConnectionError, TimeoutError, OSError, RuntimeError, ValueError):
+                    row = {}
+                if not row.get("ok"):
+                    # Cannot establish whether the first process sent the write.
+                    return dict(plan, recovered_receipt=receipt_from_row({}, plan["operation_id"])), "PREVIEW_CONSUMED"
+                if (row.get("fingerprint") != confirmation_fingerprint(plan["request"]) or
+                        row.get("operation_id") != plan["operation_id"]):
+                    return None, "PREVIEW_INVALID"
+                if row.get("state") != "preview":
+                    return dict(plan, recovered_receipt=receipt_from_row(row, plan["operation_id"])), "PREVIEW_CONSUMED"
+            elif foreign:
+                # A restarted local desk has no durable receipt: never dispatch.
+                return None, "PREVIEW_INVALID"
+            if expired:
+                return None, "PREVIEW_EXPIRED"
         nonce = str(plan.get("nonce") or "")
         with self._lock:
             if nonce in self._consumed:

@@ -87,6 +87,10 @@ def _receipt(state, ident, result):
                 message=f"{label}: operation {ident}{progress}. Check status; do not resubmit.", **counts)
 
 
+def receipt_from_row(row, operation_id):
+    return _receipt(str(row.get("state") or "unknown"), operation_id, row.get("result"))
+
+
 def read_receipt(client, operation_id):
     """Read-only status lookup; never turn transport uncertainty into rejection."""
     status = getattr(client, "status", None)
@@ -96,8 +100,7 @@ def read_receipt(client, operation_id):
         row = status(operation_id)
     except (ConnectionError, TimeoutError, OSError, RuntimeError, ValueError):
         row = {}
-    state = str(row.get("state") or "unknown")
-    return _receipt(state, operation_id, row.get("result"))
+    return receipt_from_row(row, operation_id)
 
 
 def pending_receipt(response, operation_id):

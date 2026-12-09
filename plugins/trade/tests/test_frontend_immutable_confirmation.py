@@ -121,6 +121,32 @@ def test_authenticated_management_timeout_then_readonly_replay_across_frontends(
                 time.sleep(.01)
             result = http.post('/api/trade/execute', headers=headers, json=token).json()
             assert result['success'] and result['operation_id'] == p['operation_id'], result
+            # Fresh service + plan store + authenticated session, same signing secret.
+            # In particular, do not even issue another write RPC to retrieve the receipt.
+            kw['service'] = getattr(app, service)(desk=ipc, session_secret='local-test')
+            successor = TestClient(app.create_app(**kw))
+            assert successor.post('/login', data={'password':'synthetic-only'}, follow_redirects=False).status_code == 303
+            methods = []
+            roundtrip = ipc._roundtrip
+            def observed(msg):
+                methods.append(msg['method'])
+                return roundtrip(msg)
+            with monkeypatch.context() as mp:
+                mp.setattr(ipc, '_roundtrip', observed)
+                reread = successor.post('/api/trade/execute', json=token,
+                                        headers={'X-CSRF-Token':successor.cookies[surface + '_csrf']})
+            assert reread.json()['success'], reread.text
+            assert 'status' in methods and 'execute' not in methods
+            # The trade authorization expires, the journal receipt does not.
+            from plugins.trade.webtrade import preview_plans
+            from types import SimpleNamespace
+            with monkeypatch.context() as mp:
+                mp.setattr(preview_plans, 'time', SimpleNamespace(time=lambda: time.time() + 86400))
+                mp.setattr(ipc, '_roundtrip', observed)
+                methods.clear()
+                expired_receipt = successor.post('/api/trade/execute', json=token,
+                                            headers={'X-CSRF-Token':successor.cookies[surface + '_csrf']})
+                assert expired_receipt.json()['success'] and methods == ['status']
             assert len(venue.calls) == n
     finally:
         release.set()
