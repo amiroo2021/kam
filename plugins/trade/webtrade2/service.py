@@ -12,6 +12,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from ..ladder_math import build_ladder_children, ladder_vwap
 from ..tradedesk import TradeDesk, get_tradedesk
+from ..trade_client import frontend_client
 from ..webtrade.preview_plans import PreviewPlanStore
 
 log = logging.getLogger("webtrade2.service")
@@ -166,7 +167,7 @@ def _sum_position_pnl(positions: Iterable[Any]) -> Optional[str]:
 
 class WebTrade2Service:
     def __init__(self, desk: Optional[TradeDesk] = None, *, session_secret: str = "webtrade2-preview") -> None:
-        self.desk = desk or get_tradedesk()
+        self.desk = desk or frontend_client("webtrade2", get_tradedesk())
         self.preview_store = PreviewPlanStore(session_secret or "webtrade2-preview", ttl_seconds=300)
 
     def exchanges(self) -> Dict[str, Any]:
@@ -228,6 +229,8 @@ class WebTrade2Service:
         op = str(request.get("operation") or "")
         if op in _WRITE_CAPS:
             raise ValueError("WRITE_OPERATION_DISABLED")
+        request = dict(request)
+        request["confirmed"] = True
         return self.desk.execute(request)
 
     def markets(self, exchange: str, account: str, market_type: str = "futures", search: str = "",

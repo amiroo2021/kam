@@ -348,6 +348,8 @@ def build_request(
 
 
 def _write_once(desk: Any, request: Dict[str, Any]) -> Any:
+    request = dict(request)
+    request["confirmed"] = True
     return desk.execute(request)
 
 

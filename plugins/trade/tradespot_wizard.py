@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple, cast
 
 from .canonical import CanonicalResponse
 from .spotdesk import SpotDesk, get_spotdesk
+from .trade_client import frontend_client
 from .wizard import _account_option_parts, _button_row, _render_error_lines
 
 logger = logging.getLogger(__name__)
@@ -298,7 +299,7 @@ class TradeSpotWizard:
     _ladder_preview_only: bool = False
 
     def __init__(self, spotdesk: Optional[SpotDesk] = None) -> None:
-        self._desk = spotdesk or get_spotdesk()
+        self._desk = spotdesk or frontend_client("telegram", get_spotdesk())
         self._states: Dict[Tuple[Any, ...], SpotWizardState] = {}
 
     def _state_for(self, chat_key: Tuple[Any, ...]) -> SpotWizardState:
@@ -1028,6 +1029,7 @@ class TradeSpotWizard:
 
         response = self._desk.execute({
             "operation": "ladder",
+            "confirmed": True,
             "exchange": state.exchange,
             "account": state.account,
             "children": children_payload,
@@ -2239,6 +2241,7 @@ class TradeSpotWizard:
         response = self._desk.execute(
             {
                 "operation": "new_order",
+                "confirmed": True,
                 "exchange": state.exchange or "",
                 "account": state.account or "",
                 "symbol": str(item.get("symbol") or ""),
@@ -2567,6 +2570,7 @@ class TradeSpotWizard:
         response = self._desk.execute(
             {
                 "operation": "cancel_orders",
+                "confirmed": True,
                 "exchange": state.exchange or "",
                 "account": state.account or "",
                 "symbol": symbol,

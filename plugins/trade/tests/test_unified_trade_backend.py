@@ -160,7 +160,7 @@ def test_frontends_share_one_in_process_engine_unless_a_socket_is_configured(mon
     web2 = frontend_client("webtrade2", perp=desk)
     telegram.execute({"operation": "balance", "exchange": "demo", "account": "a1"})
     web.execute({"operation": "balance", "exchange": "demo", "account": "a1"})
-    assert telegram.perp is web.perp is web2.perp
+    assert telegram is web is web2 is desk
     assert len(desk.calls) == 2
 
 

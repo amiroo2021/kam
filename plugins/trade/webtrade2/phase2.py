@@ -39,6 +39,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..tradedesk import TradeDesk, get_tradedesk
+from ..trade_client import frontend_client
 from ..ladder_math import build_ladder_children, quantize_to_increment
 from ..webtrade.preview_plans import PreviewPlanStore
 
@@ -294,7 +295,7 @@ class WebTrade2Phase2Service:
         live_accounts: Any = None,
         live_operations: Any = None,
     ) -> None:
-        self.desk = desk or get_tradedesk()
+        self.desk = desk or frontend_client("webtrade2", get_tradedesk())
         self.write_enabled = bool(write_enabled)
         self.dry_run = bool(dry_run)
         # Step 7: ladder opt-in. Defaults to False; in LIVE mode the
@@ -989,6 +990,7 @@ class WebTrade2Phase2Service:
                 "order_type": "limit",
                 "volume": plan.get("final_size"),
                 "price": plan.get("final_price"),
+                "confirmed": True,
             }
             t0 = time.perf_counter()
             resp = self.desk.execute(req)
@@ -1153,6 +1155,7 @@ class WebTrade2Phase2Service:
                 "start_price": exec_body.get("start_price"),
                 "end_price": exec_body.get("end_price"),
                 "preview_children": plan.get("children"),
+                "confirmed": True,
             }
             t0 = time.perf_counter()
             resp = self.desk.execute(req)
@@ -1329,6 +1332,7 @@ class WebTrade2Phase2Service:
             req["side"] = normalized_side
         if extra:
             req.update(extra)
+        req["confirmed"] = True
         # LIVE-path gate (Step 8): block desk.execute when the account is
         # not in the LIVE allowlist. This MUST run before TradeDesk.execute.
         live_gate = self._gate_live_account(exchange, account)

@@ -16,6 +16,9 @@ class InProcessTradeClient:
         self.perp = perp
         self.spot = spot
 
+    def __getattr__(self, name: str):
+        return getattr(self.perp, name)
+
     def list_exchanges(self, desk: str = "perp"):
         return self._desk(desk).list_exchanges()
 
@@ -61,7 +64,8 @@ class SocketTradeClient:
             "method": "execute",
             "desk": desk,
             "operation_id": operation_id,
-            "request": {k: v for k, v in request.items() if k != "operation_id"},
+            "confirmed": bool(request.get("confirmed")),
+            "request": {k: v for k, v in request.items() if k not in {"operation_id", "confirmed", "on_progress"}},
         }
         try:
             reply = self._roundtrip(body)
@@ -86,6 +90,28 @@ class SocketTradeClient:
 
     def status(self, operation_id: str) -> dict:
         return self._roundtrip({"token": self.token, "method": "status", "operation_id": operation_id})
+
+    def call(self, name: str, *args, desk: str = "perp", **kwargs):
+        reply = self._roundtrip({
+            "token": self.token,
+            "method": "call",
+            "desk": desk,
+            "name": name,
+            "args": list(args),
+            "kwargs": kwargs,
+        })
+        if not reply.get("ok"):
+            raise RuntimeError(reply.get("error") or "call failed")
+        return reply.get("result")
+
+    def list_exchanges(self, desk: str = "perp"):
+        return self.call("list_exchanges", desk=desk)
+
+    def list_accounts(self, exchange: str, desk: str = "perp"):
+        return self.call("list_accounts", exchange, desk=desk)
+
+    def capabilities(self, exchange: str, desk: str = "perp"):
+        return self.call("capabilities", exchange, desk=desk)
 
     def health(self) -> dict:
         reply = self._roundtrip({"token": self.token, "method": "health"})
@@ -117,7 +143,7 @@ def frontend_client(name: str, perp, spot=None):
     import os
     socket_path = os.environ.get("TRADE_BACKEND_SOCKET", "").strip()
     if not socket_path:
-        return InProcessTradeClient(perp=perp, spot=spot)
+        return perp
     token_path = os.environ.get("TRADE_BACKEND_TOKEN", "")
     if not token_path:
         raise RuntimeError(f"{name} backend socket is set but no token path is configured")

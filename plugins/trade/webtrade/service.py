@@ -10,6 +10,7 @@ from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..tradedesk import TradeDesk, get_tradedesk
+from ..trade_client import frontend_client
 from ..ladder_math import build_ladder_children, ladder_vwap, quantize_to_increment
 from .formatting import format_money, format_pnl, format_price, format_size
 from .preview_plans import PreviewPlanStore
@@ -113,7 +114,7 @@ class WebTradeService:
         preview_store: Optional[PreviewPlanStore] = None,
         session_secret: str = "webtrade-dev-secret",
     ) -> None:
-        self.desk = desk or get_tradedesk()
+        self.desk = desk or frontend_client("webtrade", get_tradedesk())
         self.cache_ttl = float(cache_ttl)
         self.resolve_cache_ttl = _RESOLVE_CACHE_TTL_SECONDS
         self.balance_cache_ttl = _BALANCE_CACHE_TTL_SECONDS
@@ -665,6 +666,7 @@ class WebTradeService:
         }
         if extra:
             req.update(extra)
+        req["confirmed"] = True
         t0 = time.perf_counter()
         resp = self.desk.execute(req)
         desk_ms = (time.perf_counter() - t0) * 1000.0

@@ -5,6 +5,7 @@ executed again. A dropped client does not cancel the work.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -14,21 +15,12 @@ from typing import Any, Optional
 
 import fcntl
 
-from plugins.trade.canonical import CanonicalError, CanonicalResponse
+from plugins.trade.canonical_codec import response_from_dict as _response_from_dict
 
 
-def _response_from_dict(data: dict) -> CanonicalResponse:
-    error = data.get("error")
-    return CanonicalResponse(
-        success=bool(data.get("success")),
-        operation=str(data.get("operation") or ""),
-        exchange=str(data.get("exchange") or ""),
-        account=str(data.get("account") or ""),
-        open_order_count=data.get("open_order_count"),
-        order_state=data.get("order_state"),
-        data=data.get("data"),
-        error=CanonicalError(**error) if error else None,
-    )
+def _fingerprint(request: dict) -> str:
+    body = {key: value for key, value in request.items() if key not in {"on_progress", "execution_owner_token", "confirmed"}}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
 
 
 class TradeBackend:
@@ -56,6 +48,11 @@ class TradeBackend:
             self.socket_path.unlink()
         self.token_path.write_text(self._token, encoding="utf-8")
         os.chmod(self.token_path, 0o600)
+        from plugins.trade.execution_owner import owner_path, write_owner
+        path = owner_path()
+        if path is not None:
+            write_owner(path, self._token)
+            self._owner_path = path
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(str(self.socket_path))
         os.chmod(self.socket_path, 0o600)
@@ -75,6 +72,10 @@ class TradeBackend:
         if self.socket_path.exists():
             self.socket_path.unlink()
         self._release_lock()
+        owner = getattr(self, "_owner_path", None)
+        if owner is not None:
+            from plugins.trade.execution_owner import clear_owner
+            clear_owner(owner)
 
     def drain(self) -> None:
         self._drain.set()
@@ -102,18 +103,24 @@ class TradeBackend:
     def _load_journal(self) -> None:
         if not self.journal_path.is_file():
             return
-        for line in self.journal_path.read_text(encoding="utf-8").splitlines():
+        for index, line in enumerate(self.journal_path.read_text(encoding="utf-8").splitlines()):
             if not line.strip():
                 continue
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                row = {"operation_id": f"corrupt-{index}", "state": "ambiguous"}
             if row.get("state") == "running":
                 row["state"] = "ambiguous"
             self._ops[row["operation_id"]] = row
 
     def _write(self, row: dict) -> None:
-        self._ops[row["operation_id"]] = row
+        stored = {key: value for key, value in row.items() if key != "on_progress"}
+        self._ops[stored["operation_id"]] = stored
         with self.journal_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(row, sort_keys=True) + "\n")
+            handle.write(json.dumps(stored, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
 
     def _serve(self) -> None:
         while not self._stop.is_set():
@@ -144,6 +151,8 @@ class TradeBackend:
                 body = self._status(str(message.get("operation_id") or ""))
             elif method == "execute":
                 body = self._execute(message)
+            elif method == "call":
+                body = self._call(message)
             else:
                 body = {"ok": False, "error": "unknown method"}
             conn.sendall((json.dumps(body) + "\n").encode())
@@ -159,37 +168,77 @@ class TradeBackend:
             return {"ok": False, "error": "unknown operation", "operation_id": operation_id}
         return {"ok": True, **row}
 
+    def _call(self, message: dict) -> dict:
+        desk_name = message.get("desk") or "perp"
+        desk = self.spot if desk_name == "spot" else self.perp
+        name = str(message.get("name") or "")
+        if name.startswith("_") or name in {"execute"}:
+            return {"ok": False, "error": "method not exposed"}
+        fn = getattr(desk, name, None)
+        if not callable(fn):
+            return {"ok": False, "error": "unknown method"}
+        result = fn(*(message.get("args") or []), **(message.get("kwargs") or {}))
+        if hasattr(result, "to_dict"):
+            result = result.to_dict()
+        return {"ok": True, "result": result}
+
     def _execute(self, message: dict) -> dict:
         operation_id = str(message.get("operation_id") or "")
         if not operation_id:
             return {"ok": False, "error": "operation_id required"}
         if self._drain.is_set():
             return {"ok": False, "error": "draining", "operation_id": operation_id}
+        request = dict(message.get("request") or {})
+        request.pop("operation_id", None)
+        from plugins.trade.execution_owner import READ_OPERATIONS
+        operation = str(request.get("operation") or "")
+        if operation not in READ_OPERATIONS and not message.get("confirmed"):
+            return {"ok": False, "error": "confirmation required", "operation_id": operation_id}
+        fingerprint = _fingerprint(request)
         with self._ops_lock:
             existing = self._ops.get(operation_id)
             if existing is not None:
+                if existing.get("fingerprint") and existing["fingerprint"] != fingerprint:
+                    return {"ok": False, "error": "operation payload conflict", "operation_id": operation_id}
                 return {"ok": True, **existing}
-            row = {"operation_id": operation_id, "state": "running", "events": [{"kind": "started"}]}
+            row = {
+                "operation_id": operation_id,
+                "state": "running",
+                "fingerprint": fingerprint,
+                "events": [{"kind": "started", "operation": operation}],
+            }
             self._write(row)
         desk_name = message.get("desk") or "perp"
         desk = self.spot if desk_name == "spot" else self.perp
-        request = dict(message.get("request") or {})
-        request.pop("operation_id", None)
+        request["execution_owner_token"] = self._token
+        request["on_progress"] = lambda info, op=operation_id: self._append_progress(op, info)
         try:
             result = desk.execute(request)
             payload = result.to_dict() if hasattr(result, "to_dict") else dict(result)
-            events = list(row["events"]) + [{"kind": "complete"}]
-            finished = {"operation_id": operation_id, "state": "complete", "result": payload, "events": events}
+            events = list(self._ops[operation_id].get("events") or []) + [{"kind": "complete"}]
+            finished = {"operation_id": operation_id, "state": "complete", "fingerprint": fingerprint, "result": payload, "events": events}
         except Exception as exc:
             finished = {
                 "operation_id": operation_id,
                 "state": "ambiguous",
+                "fingerprint": fingerprint,
                 "error": type(exc).__name__,
-                "events": row["events"],
+                "events": list(self._ops[operation_id].get("events") or []),
             }
         with self._ops_lock:
             self._write(finished)
         return {"ok": True, **finished}
+
+    def _append_progress(self, operation_id: str, info) -> None:
+        event = dict(info) if isinstance(info, dict) else {"detail": str(info)}
+        event.setdefault("kind", "progress")
+        with self._ops_lock:
+            row = dict(self._ops.get(operation_id) or {"operation_id": operation_id, "state": "running"})
+            events = list(row.get("events") or [])
+            events.append(event)
+            row["events"] = events
+            self._ops[operation_id] = row
+            self._write(row)
 
 
 def release_ownership(root: Path) -> None:
@@ -200,6 +249,9 @@ def release_ownership(root: Path) -> None:
     for line in journal.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
-        row = json.loads(line)
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("ownership transfer blocked: unfinished operations") from exc
         if row.get("state") in {"running", "ambiguous"}:
             raise RuntimeError("ownership transfer blocked: unfinished operations")

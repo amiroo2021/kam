@@ -58,6 +58,7 @@ from . import summative_protection_exec as protection_exec
 from . import summative_protection_ui as summative_protection_ui
 from . import summative_report_ui
 from .tradedesk import TradeDesk, get_tradedesk
+from .trade_client import frontend_client
 
 logger = logging.getLogger(__name__)
 
@@ -478,7 +479,7 @@ class TradeWizard:
     CALLBACK_SEP = ":"
 
     def __init__(self, tradedesk: Optional[TradeDesk] = None) -> None:
-        self._desk = tradedesk or get_tradedesk()
+        self._desk = tradedesk or frontend_client("telegram", get_tradedesk())
         self._states: Dict[Tuple[Any, ...], WizardState] = {}
 
     # -- state helpers ---------------------------------------------------
@@ -2537,6 +2538,7 @@ class TradeWizard:
         if otype != "market":
             request["price"] = state.order.get("price") or ""
         self._invalidate_list_screens(chat_key)
+        request["confirmed"] = True
         response: CanonicalResponse = self._desk.execute(request)
         return self._render_new_order_result(chat_key, response)
 
@@ -2972,6 +2974,7 @@ class TradeWizard:
             # callbacks see the in-flight state instead of submitting twice.
             state.state = "ladder_submitting"
         try:
+            request["confirmed"] = True
             response: CanonicalResponse = self._desk.execute(request)
         except Exception:
             if state.exchange in {"pacifica", "lighter", "aftermath"}:
@@ -3629,6 +3632,7 @@ class TradeWizard:
             "side": state.cancel.get("side") or "",
         }
         self._invalidate_list_screens(chat_key)
+        request["confirmed"] = True
         response: CanonicalResponse = self._desk.execute(request)
         state.state = "cancel_result"
         lines = ["Cancel Orders"]
@@ -3681,6 +3685,7 @@ class TradeWizard:
         if callable(progress):
             request["on_progress"] = progress
         self._invalidate_list_screens(chat_key)
+        request["confirmed"] = True
         response: CanonicalResponse = self._desk.execute(request)
         state.state = "cancel_result"
         lines = ["Cancel Orders"]
@@ -4523,6 +4528,7 @@ class TradeWizard:
         if tickets:
             request["tickets"] = tickets
         self._invalidate_list_screens(chat_key)
+        request["confirmed"] = True
         response: CanonicalResponse = self._desk.execute(request)
         return self._render_position_action_result(chat_key, response, "set_tp")
 
@@ -4559,6 +4565,7 @@ class TradeWizard:
         if tickets:
             request["tickets"] = tickets
         self._invalidate_list_screens(chat_key)
+        request["confirmed"] = True
         response: CanonicalResponse = self._desk.execute(request)
         return self._render_position_action_result(chat_key, response, "set_sl")
 
@@ -4586,6 +4593,7 @@ class TradeWizard:
         if tickets:
             request["tickets"] = tickets
         self._invalidate_list_screens(chat_key)
+        request["confirmed"] = True
         response: CanonicalResponse = self._desk.execute(request)
         return self._render_position_action_result(chat_key, response, "close_position")
 
