@@ -6179,6 +6179,8 @@ async def _dispatch_aftermath_ladder_in_background(
         except Exception:
             logger.exception("trade wizard: background Aftermath ladder failed")
         finally:
+            detach = getattr(_WIZARD._desk, 'detach_callback', None)
+            if callable(detach): detach(on_progress)
             stopping[0] = True
             wake.set()
             if pump_task is not None:
@@ -6277,6 +6279,8 @@ async def _dispatch_cancel_group_in_background(adapter: Any, query: Any, chat_ke
                 await asyncio.wait_for(pump_task, timeout=2)
             except Exception:
                 pump_task.cancel()
+            detach = getattr(_WIZARD._desk, 'detach_callback', None)
+            if callable(detach): detach(on_progress)
             state.cancel["in_flight"] = False
             state.cancel.pop("on_progress", None)
         if screen is None:
