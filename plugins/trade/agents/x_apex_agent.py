@@ -4313,6 +4313,12 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     # - Crypto perps: chunks of _APEX_LADDER_BATCH_SIZE via create_batch_orders_v3
     # - TradFi/stock: serial create_order_v3 (batch path has no stockContract lookup
     #   in apexomni and raises NoneType.get on settleAssetId).
+    t0 = time.monotonic()
+    _emit_progress_entry(
+        request, status="submitting", placed=0, total=order_count,
+        symbol=str(symbol), submission_mode="batch",
+        unsubmitted=order_count, elapsed_seconds=0.0,
+    )
     accepted_child_count = 0
     child_order_ids: List[int] = []
     batches: List[Dict[str, Any]] = []
@@ -4481,6 +4487,13 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         omitted_below_minimum=omitted_below_minimum,
         child_order_ids=child_order_ids or None,
         batches=batches or None,
+    )
+    _emit_progress_entry(
+        request, status="complete", placed=accepted_child_count, total=order_count,
+        symbol=str(symbol), submission_mode="batch",
+        accepted=accepted_child_count,
+        unsubmitted=max(0, order_count - accepted_child_count),
+        elapsed_seconds=max(0.0, time.monotonic() - t0), milestone=True,
     )
     return make_success(operation="ladder", exchange=name,
                         account=credentials["account"], ladder=ladder)
