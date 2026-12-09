@@ -17,6 +17,7 @@ if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
 from plugins.trade.agents import x_pacifica_agent as pacifica  # noqa: E402
+from plugins.trade.tests.telegram_confirmation import displayed_confirm
 from plugins.trade.wizard import TradeWizard  # noqa: E402
 
 
@@ -276,7 +277,7 @@ class TestWizardEmptyTargetVerification(unittest.TestCase):
         state.exchange = "pacifica"
         state.account = "fibo"
         state.cancel = {"symbol": "BTC", "side": "buy"}
-        screen = wiz._handle_cancel_group_confirm(chat_key, "confirm")
+        screen = wiz._handle_cancel_group_confirm(chat_key, displayed_confirm(wiz._render_cancel_confirm(chat_key)))
         self.assertIn("Verification: Failed", screen.text)
         self.assertNotIn("Verification: Passed", screen.text)
         self.assertIn("Cancellation Failed", screen.text)

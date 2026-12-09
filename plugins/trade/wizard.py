@@ -3125,7 +3125,7 @@ class TradeWizard:
                 )
             if str((incomplete or {}).get("failed_stage") or "") == "gas":
                 return Screen(
-                    text="Cannot resume: the last batch was rejected before execution because the Hermes signer address balance cannot cover gas. Fund 0x38a4…daf564 with send_funds, then start a new ladder. Do not treat the last successful digest as failed.",
+                    text="Cannot resume: the last batch was rejected before execution because the Hermes signer address balance cannot cover gas. Check signer funding, then start a new ladder. Do not treat the last successful digest as failed.",
                     buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
                     state="ladder_result",
                 )

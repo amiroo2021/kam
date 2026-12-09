@@ -102,6 +102,7 @@ from plugins.trade.tradedesk import (  # noqa: E402
     _iter_agent_files,
     _AGENT_FILENAME_PATTERN,
 )
+from plugins.trade.tests.telegram_confirmation import displayed_confirm
 from plugins.trade.wizard import TradeWizard  # noqa: E402
 
 
@@ -332,7 +333,7 @@ class TestWizardLiveSubmissionFlags(unittest.TestCase):
                 if op == "new_order":
                     return self._resp(op)
                 if op == "ladder":
-                    ladder = type("Ladder", (), {"status": "submitted", "requested_order_count": 3, "submitted_order_count": 3, "verified": True, "uncertain_child_count": 0, "accepted_child_count": 3, "rejected_child_count": 0, "not_attempted_child_count": 0, "exchange_reason": None})()
+                    ladder = type("Ladder", (), {"status": "submitted", "requested_order_count": 3, "submitted_order_count": 3, "requested_volume": "0.03", "submitted_volume": "0.03", "verified": True, "uncertain_child_count": 0, "accepted_child_count": 3, "rejected_child_count": 0, "not_attempted_child_count": 0, "exchange_reason": None})()
                     return type("Resp", (), {"success": True, "ladder": ladder, "error": None, "data": {}, "exchange": "aftermath", "account": "672n"})()
                 return self._resp(op, price=request.get("price"), current_side=request.get("side"), current_size="1")
 
@@ -345,7 +346,7 @@ class TestWizardLiveSubmissionFlags(unittest.TestCase):
         state.exchange = "aftermath"
         state.account = "672n"
         state.order.update({"symbol": "BTC/USDT", "side": "buy", "order_type": "limit", "price": "70000", "volume": "0.01"})
-        w._handle_new_order_confirm(("chat",), "confirm")
+        w._handle_new_order_confirm(("chat",), displayed_confirm(w._render_new_order_confirm(("chat",))))
         self.assertFalse(captured["request"].get("dry_run"))
 
         state.ladder.update({
@@ -357,7 +358,7 @@ class TestWizardLiveSubmissionFlags(unittest.TestCase):
             "start_price": "70000",
             "end_price": "71000",
         })
-        w._handle_ladder_confirm(("chat",), "confirm")
+        w._handle_ladder_confirm(("chat",), displayed_confirm(w._render_ladder_confirm(("chat",))))
         self.assertFalse(captured["request"].get("dry_run"))
 
         for operation, handler_name, field in (
@@ -369,7 +370,10 @@ class TestWizardLiveSubmissionFlags(unittest.TestCase):
             state.position.update({"symbol": "BTC/USDT", "side": "long", "ticket": "123", "tickets": ["123"]})
             if field is not None:
                 state.position[field] = "70000"
-            getattr(w, handler_name)(("chat",), "confirm")
+            render = getattr(w, handler_name.replace("_handle_", "_render_"))
+            preview = render(("chat",), "70000") if field else render(("chat",))
+            getattr(w, handler_name)(("chat",), displayed_confirm(preview))
+            self.assertEqual(captured["request"]["operation"], operation)
             self.assertFalse(captured["request"].get("dry_run"), msg=operation)
 
 

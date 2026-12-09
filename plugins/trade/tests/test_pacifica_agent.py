@@ -8,6 +8,7 @@ Run with:
 from __future__ import annotations
 
 import sys
+from plugins.trade.tests.telegram_confirmation import displayed_confirm
 import unittest
 from decimal import Decimal
 from pathlib import Path
@@ -374,7 +375,7 @@ class TestPacificaWizardReporting(unittest.TestCase):
             "order_count": "250", "total_volume": "250",
             "start_price": "100", "end_price": "101",
         })
-        screen = wizard._handle_ladder_confirm(key, "confirm")
+        screen = wizard._handle_ladder_confirm(key, displayed_confirm(wizard._render_ladder_confirm(key)))
         self.assertIn("Status: partial_success", screen.text)
         self.assertIn("Accepted: 121", screen.text)
         self.assertIn("Rejected: 129", screen.text)

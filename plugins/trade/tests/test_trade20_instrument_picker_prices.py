@@ -22,6 +22,7 @@ from plugins.trade.canonical import (  # noqa: E402
     make_failure,
     make_success,
 )
+from plugins.trade.tests.telegram_confirmation import displayed_confirm
 from plugins.trade.wizard import TradeWizard  # noqa: E402
 
 
@@ -217,8 +218,8 @@ class TestTrade20InstrumentPickerPrices(unittest.TestCase):
         wizard.handle_callback(key, "resolve:pick:0")
         wizard.handle_callback(key, "side:buy")
         wizard.handle_text(key, "0.5")
-        wizard.handle_text(key, "3400")
-        result = wizard.handle_callback(key, "confirm")
+        preview = wizard.handle_text(key, "3400")
+        result = wizard.handle_callback(key, displayed_confirm(preview))
         self.assertIn("Order Submitted", result.text)
         new_orders = [r for r in desk.requests if r.get("operation") == "new_order"]
         self.assertEqual(len(new_orders), 1)
@@ -283,8 +284,8 @@ class TestTrade20InstrumentPickerPrices(unittest.TestCase):
         # Finish order — agent receives XAU, not GOLD.
         wizard.handle_callback(key, "side:sell")
         wizard.handle_text(key, "0.1")
-        wizard.handle_text(key, "4800")
-        result = wizard.handle_callback(key, "confirm")
+        preview = wizard.handle_text(key, "4800")
+        result = wizard.handle_callback(key, displayed_confirm(preview))
         self.assertIn("Order Submitted", result.text)
         new_orders = [r for r in desk.requests if r.get("operation") == "new_order"]
         self.assertEqual(new_orders[-1]["symbol"], "XAU")

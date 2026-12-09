@@ -33,6 +33,7 @@ from plugins.trade.canonical import (  # noqa: E402
     CanonicalLadderResult,
     CanonicalResponse,
 )
+from plugins.trade.tests.telegram_confirmation import displayed_confirm
 from plugins.trade.wizard import TradeWizard  # noqa: E402
 
 
@@ -97,7 +98,7 @@ class PacificaLadderResultTests(unittest.TestCase):
         }
         # Render the ladder-result screen through the confirm handler's
         # reporting path.
-        screen = wizard._handle_ladder_confirm(("chat", 1), "confirm")
+        screen = wizard._handle_ladder_confirm(("chat", 1), displayed_confirm(wizard._render_ladder_confirm(("chat", 1))))
         return screen.text
 
     def test_pacifica_reports_per_child_counts(self) -> None:
@@ -196,7 +197,7 @@ class PacificaLadderResultTests(unittest.TestCase):
             "end_price": "30.1",
             "total_volume": "100.0",
         }
-        screen = wizard._handle_ladder_confirm(("chat", 2), "confirm")
+        screen = wizard._handle_ladder_confirm(("chat", 2), displayed_confirm(wizard._render_ladder_confirm(("chat", 2))))
         text = screen.text
         self.assertIn("Submitted.", text)
         self.assertNotIn("Not attempted:", text)

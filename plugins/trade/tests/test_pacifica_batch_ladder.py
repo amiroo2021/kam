@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from plugins.trade.tests.telegram_confirmation import displayed_confirm
 import unittest
 from email.message import Message
 from unittest import mock
@@ -295,10 +296,11 @@ class TestPacificaBatchLadder(unittest.TestCase):
         state.ladder.update({"symbol": "SOL", "side": "sell", "distribution": "uniform",
                              "order_count": "3", "total_volume": "3",
                              "start_price": "100", "end_price": "101"})
+        button = displayed_confirm(wizard._render_ladder_confirm(key))
         with ThreadPoolExecutor(max_workers=2) as pool:
-            first = pool.submit(wizard.handle_callback, key, "confirm")
+            first = pool.submit(wizard.handle_callback, key, button)
             self.assertTrue(started.wait(timeout=2))
-            second = wizard.handle_callback(key, "confirm")
+            second = wizard.handle_callback(key, button)
             release.set()
             first.result(timeout=2)
         self.assertIn("already", second.text.lower())
@@ -320,7 +322,7 @@ class TestPacificaBatchLadder(unittest.TestCase):
         state.ladder.update({"symbol": "SOL", "side": "sell", "distribution": "uniform",
                              "order_count": "2", "total_volume": "2",
                              "start_price": "100", "end_price": "101"})
-        screen = wizard.handle_callback(key, "confirm")
+        screen = wizard.handle_callback(key, displayed_confirm(wizard._render_ladder_confirm(key)))
         self.assertIn("Uncertain: 2", screen.text)
         self.assertIn("check history before any retry", screen.text)
     def test_signing_failure_and_filtered_children_are_not_exchange_rejections(self):

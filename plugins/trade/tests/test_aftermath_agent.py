@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
 from plugins.trade import tradedesk  # noqa: E402
 from plugins.trade.agents import x_aftermath_agent as aftermath  # noqa: E402
 from plugins.trade.canonical import CanonicalPortfolioSummary  # noqa: E402
+from plugins.trade.tests.telegram_confirmation import displayed_confirm
 from plugins.trade.wizard import TradeWizard  # noqa: E402
 
 
@@ -2614,7 +2615,7 @@ class AftermathAgentTests(unittest.TestCase):
             "start_price": "20",
             "end_price": "32",
         }
-        screen = wizard._handle_ladder_confirm(chat_key, "confirm")
+        screen = wizard._handle_ladder_confirm(chat_key, displayed_confirm(wizard._render_ladder_confirm(chat_key)))
         self.assertIn("Ladder Verification Timed Out", screen.text)
         self.assertIn("Failed batch: 1", screen.text)
         self.assertIn("Verification attempts: 4", screen.text)
@@ -2743,7 +2744,7 @@ class AftermathAgentTests(unittest.TestCase):
             "start_price": "20",
             "end_price": "22",
         }
-        screen = wizard._handle_ladder_confirm(chat_key, "confirm")
+        screen = wizard._handle_ladder_confirm(chat_key, displayed_confirm(wizard._render_ladder_confirm(chat_key)))
         self.assertIn("Ladder Build Failed", screen.text)
         self.assertIn("Failed stage: build", screen.text)
         self.assertIn("Code: LADDER_BUILD_FAILED", screen.text)
@@ -2817,7 +2818,7 @@ class AftermathAgentTests(unittest.TestCase):
             "start_price": "47500",
             "end_price": "38000",
         }
-        screen = wizard._handle_ladder_confirm(chat_key, "confirm")
+        screen = wizard._handle_ladder_confirm(chat_key, displayed_confirm(wizard._render_ladder_confirm(chat_key)))
         self.assertIn("☑ Ladder Successfully Placed", screen.text)
         self.assertIn("Confirmed: 50 orders / 1.099976", screen.text)
         self.assertNotIn("Aftermath incomplete ladder", screen.text)
@@ -2856,12 +2857,13 @@ class AftermathAgentTests(unittest.TestCase):
             "start_price": "20",
             "end_price": "22",
         }
-        wizard._handle_ladder_confirm(chat_key, "confirm")
+        button = displayed_confirm(wizard._render_ladder_confirm(chat_key))
+        wizard._handle_ladder_confirm(chat_key, button)
         first_id = requests[0]["execution_id"]
         self.assertTrue(first_id)
         state.state = "ladder_confirm"
-        wizard._handle_ladder_confirm(chat_key, "confirm")
-        self.assertEqual(requests[1]["execution_id"], first_id)
+        wizard._handle_ladder_confirm(chat_key, button)
+        self.assertEqual(len(requests), 1)
 
     def test_wizard_inspect_and_blocks_resume_when_unknown(self) -> None:
         class FakeDesk:
@@ -2901,7 +2903,7 @@ class AftermathAgentTests(unittest.TestCase):
         self.assertIn("Unsubmitted: 37", screen.text)
         labels = [btn["text"] for row in screen.buttons for btn in row]
         self.assertNotIn("Resume unsubmitted", labels)
-        blocked = wizard._handle_ladder_confirm(chat_key, "resume")
+        blocked = wizard.handle_callback(chat_key, displayed_confirm(wizard._render_aftermath_resume_confirm(chat_key)))
         self.assertIn("Cannot resume", blocked.text)
 
     def test_private_key_not_exposed_in_accounts_or_errors(self) -> None:
