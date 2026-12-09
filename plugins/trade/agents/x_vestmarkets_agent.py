@@ -3326,7 +3326,6 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 for p in succeeded
             ],
             exchange_reason=exchange_reason,
-            child_diagnostics=child_diagnostics,
         ),
         # Surface the per-failed-child rows alongside the canonical
         # ``ladder`` field so callers (and the wizard UI) can show the
@@ -3341,8 +3340,13 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         data=({
             "failed": failed,
             "failed_children": failed_children,
+            # Per-child diagnostics are surfaced here because
+            # CanonicalLadderResult no longer accepts a child_diagnostics
+            # field; the wizard UI reads them from the response data.
+            "child_diagnostics": child_diagnostics,
         } if failed else {
             "failed_children": [],
+            "child_diagnostics": child_diagnostics,
         }),
     )
 
