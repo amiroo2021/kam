@@ -953,7 +953,7 @@ class WebTrade2Phase2Tests(unittest.TestCase):
             ("/api/position/set_tp", {"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "side": "buy", "price": "110"}),
             ("/api/position/set_sl", {"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "side": "sell", "price": "90"}),
             ("/api/position/close", {"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "side": "buy"}),
-            ("/api/orders/cancel_group", {"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "side": "buy", "order_type": "limit", "order_ids": ["a", "b"]}),
+            ("/api/orders/cancel_group", {"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "side": "buy", "order_type": "limit", "order_ids": ["101", "102"]}),
         ]:
             r = confirm_management(client, path, json=payload, headers=_hdr(csrf))
             self.assertEqual(r.status_code, 200, f"{path}: {r.text}")

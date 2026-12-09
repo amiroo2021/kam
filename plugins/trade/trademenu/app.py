@@ -413,14 +413,15 @@ def create_app(
         )
         return JSONResponse(out, status_code=200 if out.get("success") else 400)
 
+    @app.post("/api/orders/cancel_exact")
     @app.post("/api/orders/cancel_group")
     async def api_cancel_group(request: Request) -> JSONResponse:
         denied = _require_csrf(request)
         if denied:
             return denied
         body = await _read_json(request)
-        from ..webtrade.preview_plans import valid_target_ids
-        if "order_ids" in body and not valid_target_ids(body["order_ids"]):
+        from ..webtrade.preview_plans import valid_cancel_body
+        if not valid_cancel_body(body, exact=request.url.path.endswith("/cancel_exact")):
             return JSONResponse({"success": False, "error": {"code": "INVALID_TARGET",
                                 "message": "Invalid order ID selection."}}, status_code=400)
         out = svc.cancel_order_group(

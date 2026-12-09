@@ -280,11 +280,12 @@ def create_app(
         )
         return _send(out)
 
+    @app.post("/api/orders/cancel_exact")
     @app.post("/api/orders/cancel_group")
     async def api_cancel_group(request: Request, _: str = Depends(require_csrf)) -> JSONResponse:
         body = await _read_json(request)
-        from ..webtrade.preview_plans import valid_target_ids
-        if "order_ids" in body and not valid_target_ids(body["order_ids"]):
+        from ..webtrade.preview_plans import valid_cancel_body
+        if not valid_cancel_body(body, exact=request.url.path.endswith("/cancel_exact")):
             return JSONResponse({"success": False, "error": {"code": "INVALID_TARGET",
                                 "message": "Invalid order ID selection."}}, status_code=400)
         out = p2.cancel_order_group(
@@ -292,7 +293,7 @@ def create_app(
             account=str(body.get("account") or ""),
             symbol=str(body.get("symbol") or ""),
             side=str(body.get("side") or "buy"),
-            order_type=str(body.get("order_type") or body.get("type") or "limit"),
+            order_type=str(body.get("classification") or body.get("order_type") or body.get("type") or body.get("display_type") or "limit"),
             order_ids=body.get("order_ids"),
         )
         return _send(out)

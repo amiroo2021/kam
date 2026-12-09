@@ -782,6 +782,10 @@ class WebTrade2Phase2Service:
         if sp is None or ep is None or ts is None or sp <= 0 or ep <= 0 or ts <= 0:
             return {"success": False, "error": {"code": "INVALID_PRICE", "message": "start/end/total must be positive."}}
 
+        from ..venue_scope import scope_error
+        error = scope_error(dict(operation="ladder", exchange=exchange, preview_children=[]), "perp")
+        if error and not self.dry_run and self.ladder_enabled:
+            return {"success": False, "error": error}
         # Round prices/sizes to instrument increments (best effort).
         # Without resolve metadata we use safe defaults.
         try:
@@ -857,12 +861,14 @@ class WebTrade2Phase2Service:
         }
         plan["dry_run"] = self.dry_run
         plan["audience"] = "webtrade2"
-        preview_id = self.previews.issue_write(plan, self.desk)
+        # Disabled previews can be inspected, but never registered or promoted to a write.
+        plan["ladder_disabled"] = not self.ladder_enabled
+        preview_id = self.previews.issue_write(plan, self.desk if self.ladder_enabled else None)
         return {
             "success": True,
             "preview_id": preview_id,
             "operation_id": plan["operation_id"],
-            "dry_run": plan["dry_run"],
+            "dry_run": self.dry_run,
             "kind": "ladder",
             "exchange": exchange,
             "account": account,
@@ -1089,7 +1095,7 @@ class WebTrade2Phase2Service:
             # Defense-in-depth (Step 7): LIVE ladder is not yet enabled.
             # Even if the frontend were bypassed, the server refuses the
             # LIVE dispatch. The user MUST explicitly opt in via env.
-            if not self.ladder_enabled:
+            if not self.ladder_enabled or plan.get("ladder_disabled"):
                 status = "REJECTED"
                 out = {
                     "success": False,
@@ -1544,8 +1550,11 @@ class WebTrade2Phase2Service:
         if verr:
             return verr
         extra: Dict[str, Any] = {"order_type": str(order_type or "limit")}
-        if order_ids:
-            extra["order_ids"] = list(order_ids)
+        kind = str(order_type or "").lower().replace(" ", "_")
+        if kind in {"tp", "take_profit", "sl", "stop_loss", "trigger", "other"}:
+            extra["classification"] = {"tp": "take_profit", "sl": "stop_loss"}.get(kind, kind)
+        if order_ids is not None:
+            extra["order_ids"] = order_ids
         return self._one_shot(operation="cancel_order_group", exchange=exchange, account=account,
                               symbol=symbol, side=str(side).strip().lower(),
                               extra=extra, preview_kind="cancel_group")

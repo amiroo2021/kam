@@ -20,6 +20,13 @@ def valid_target_ids(value):
     return isinstance(value, list) and bool(value) and all(valid_target_id(v) for v in value)
 
 
+def valid_cancel_body(body, *, exact):
+    allowed = {"exchange", "account", "symbol", "side", "type", "order_type", "display_type", "classification", "order_ids"}
+    # Never discard an unrecognized selector and fall back to a group cancel.
+    return (isinstance(body, dict) and not body.keys() - allowed and
+            (valid_target_ids(body.get("order_ids")) if exact or "order_ids" in body else True))
+
+
 class PreviewPlanStore:
     """HMAC-signed preview tokens + one-shot consume set.
 
@@ -72,6 +79,10 @@ class PreviewPlanStore:
         return self.issue(plan)
 
     def management(self, fields, desk, **context):
+        from ..venue_scope import scope_error
+        error = scope_error(fields, "perp")
+        if error:
+            return {"success":False, "error":error}
         if (("ticket" in fields and not valid_target_id(fields["ticket"])) or
                 ("tickets" in fields and not valid_target_ids(fields["tickets"]))):
             return {"success":False, "error":{"code":"INVALID_TARGET", "message":"Invalid position ticket selection."}}

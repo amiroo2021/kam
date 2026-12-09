@@ -837,6 +837,11 @@ class TradeSpotWizard:
         return Screen(body, [[_button_row(*BUTTON_BACK), _button_row(*BUTTON_CLOSE)]], "ladder_result")
 
     @staticmethod
+    def _ladder_decimal(value):
+        text = format(Decimal(str(value)), "f")
+        return text.rstrip("0").rstrip(".") if "." in text else text
+
+    @staticmethod
     def _ladder_fields(state, plan, fresh, side):
         # Build the FINAL precomputed children for the agent.
         children_payload = []
@@ -846,8 +851,8 @@ class TradeSpotWizard:
                 "instrument": fresh,
                 "symbol": str(fresh.get("symbol") or ""),
                 "side": side,
-                "quantity": str(child.get("size") or "0"),
-                "price": str(child.get("price") or "0"),
+                "quantity": TradeSpotWizard._ladder_decimal(child["size"]),
+                "price": TradeSpotWizard._ladder_decimal(child["price"]),
                 "client_order_id": f"ts_{execution_id}_{idx:03d}"[:32],
             })
 
@@ -901,7 +906,10 @@ class TradeSpotWizard:
 
     def _render_ladder_preview(self, chat_key: Tuple[Any, ...]) -> Screen:
         state = self._state_for(chat_key)
-        item = state.selected_instrument or {}
+        resolved = self._resolve_ladder_instrument(state)
+        if resolved is None:
+            return self._render_ladder_plan_error(chat_key, "Instrument constraints are unavailable. Re-open the ladder.")
+        item = state.selected_instrument
         plan = self._compute_ladder_plan(state)
         plan_error = self._ladder_plan_error(state, plan)
         if plan_error:
@@ -996,7 +1004,7 @@ class TradeSpotWizard:
             # Confirm (which is rejected by single-use token below)
             # would map to the same exchange orders.
             state.ladder_execution_id = _secrets.token_hex(8)
-        self._bind_write(state, self._ladder_fields(state, plan, item, side), state.ladder_confirm_token)
+        self._bind_write(state, self._ladder_fields(state, plan, resolved, side), state.ladder_confirm_token)
         rows: List[List[Dict[str, str]]] = [
             [_button_row("✅ Confirm & Place Ladder", f"ladder_confirm:{state.ladder_confirm_token}")],
             [_button_row(*BUTTON_BACK), _button_row(*BUTTON_CLOSE)],
@@ -1025,7 +1033,7 @@ class TradeSpotWizard:
 
         item = state.selected_instrument or {}
         # Re-resolve instrument so a stale preview never reaches the wire.
-        fresh = self._re_resolve_instrument(state)
+        fresh = self._resolve_ladder_instrument(state)
         if fresh is None or "size_step" not in (fresh or {}):
             rows = [[_button_row(*BUTTON_BACK), _button_row(*BUTTON_CLOSE)]]
             state.state = "ladder_result"
@@ -1914,6 +1922,48 @@ class TradeSpotWizard:
             return f"Minimum order value: {self._format_decimal(min_notional)} {quote}"
         return None
 
+    def _resolve_ladder_instrument(self, state):
+        """Use only resolved execution fields; picker/display rows are not authority."""
+        selected = state.selected_instrument or {}
+        response = self._desk.execute(dict(operation="resolve_instrument", exchange=state.exchange,
+                                           account=state.account, symbol=selected.get("native_coin") or selected.get("symbol")))
+        if not response.success:
+            return None
+        row = response.instrument.to_dict() if response.instrument else {}
+        data = response.data or {}
+        if not isinstance(data, dict) or not isinstance(data.get("instrument", data), dict):
+            return None
+        row.update(data.get("instrument", data))
+        if row.get("api_eligible") is False or row.get("isSpotTradingAllowed") is False or (
+                row.get("orderTypes") and "LIMIT" not in row["orderTypes"]):
+            return None
+        # Spot agents expose native fields either alongside or inside instrument.
+        if row.get("market_type") and str(row["market_type"]).lower() != "spot":
+            return None
+        item = {k: str(row[k]) for k in ("native_symbol", "coin", "asset_id") if row.get(k) is not None}
+        item["symbol"] = row.get("coin") or row.get("native_symbol") or row.get("symbol")
+        item["base"] = row.get("base") or row.get("baseAsset")
+        item["quote"] = row.get("quote") or row.get("quoteAsset")
+        if not all(item.get(k) for k in ("base", "quote", "symbol")):
+            return None
+        # Use one decimal representation across venue metadata encodings.
+        for key, alias in (("size_step", "size_increment"), ("price_tick", "price_increment"),
+                           ("min_qty", "minimum_size"), ("max_qty", "maximum_size"),
+                           ("min_notional", "minimum_notional")):
+            raw = row.get(key) or row.get(alias)
+            if raw in (None, "") and key not in ("size_step", "price_tick"):
+                continue
+            try:
+                number = Decimal(str(raw))
+                if not number.is_finite() or number < 0 or (not number and key in ("size_step", "price_tick")):
+                    return None
+                item[key] = self._ladder_decimal(number)
+            except (ValueError, InvalidOperation):
+                return None
+        # Retain labels for rendering only; they never enter a sealed child.
+        state.selected_instrument = {**item, **{k:selected[k] for k in ("display_base", "display_quote", "display_name") if selected.get(k)}}
+        return item
+
     def _re_resolve_instrument(self, state: SpotWizardState) -> Optional[Dict[str, Any]]:
         item = dict(state.selected_instrument or {})
         symbol = str(item.get("symbol") or "").upper()
@@ -2482,7 +2532,14 @@ class TradeSpotWizard:
         token = secrets.token_hex(8)
         state.confirm_token = token
         state.confirm_consumed = False
-        self._bind_write(state, self._cancel_fields(state, compact, side_u, group["order_ids"]), token)
+        from .venue_scope import scope_error
+        fields = self._cancel_fields(state, compact, side_u, group["order_ids"])
+        error = scope_error(fields, "spot")
+        if error or len(fields["order_ids"]) != group["order_count"]:
+            state.confirm_token = None
+            message = error["message"] if error else "Order IDs unavailable. Refresh before cancelling."
+            return Screen(message, [[_button_row(*BUTTON_BACK_RETURN)]], state.state)
+        self._bind_write(state, fields, token)
         count = int(group["order_count"])
         lines = [
             f"🟦 {(state.exchange or 'Spot').upper()} Spot — Cancel Orders",

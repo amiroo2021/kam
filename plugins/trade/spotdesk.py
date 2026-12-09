@@ -255,6 +255,10 @@ class SpotDesk(SpotReads):
         if not account:
             return make_failure(operation, exchange, "", "MISSING_ACCOUNT", "Missing 'account' in request.")
         self._ensure_loaded()
+        from plugins.trade.venue_scope import scope_error
+        error = scope_error(request, 'spot')
+        if error:
+            return make_failure(operation, exchange, account, **error)
         from plugins.trade.execution_owner import desk_gate, strip_owner_token
         with desk_gate(request) as blocked:
             if blocked:

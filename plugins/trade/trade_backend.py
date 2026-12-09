@@ -458,6 +458,10 @@ class TradeBackend:
         write = req['operation'] not in authority.READ_OPERATIONS
         if (req.get('desk', None if write else desk) != desk or req.get('operation_id', None if write else op) != op):
             raise ValueError('desk or operation id mismatch')
+        from .venue_scope import scope_error
+        error = scope_error(req, desk)
+        if error:
+            raise ValueError(error['code'])
         req.update(desk=desk, operation_id=op)
         return req, write, confirmation_fingerprint(req)
 

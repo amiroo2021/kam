@@ -1260,6 +1260,9 @@
         const group = lastOrderGroups[Number(btn.dataset.groupIndex)];
         if (!group) return;
         const orderIds = group.order_ids ?? undefined;
+        if (orderIds && (!Array.isArray(orderIds) || orderIds.some(id => typeof id === "number" && !Number.isSafeInteger(id)))) {
+          showToast("Exact order IDs unavailable; refresh the listing.", "error"); return;
+        }
         const snap = accountKey();
         const isTp = classification === "take_profit";
         const isSl = classification === "stop_loss";
@@ -1281,8 +1284,11 @@
           cancelLabel = "Keep Take Profit";
           confirmLabel = "Cancel Take Profit";
         }
+        body += orderIds === undefined
+          ? "\nScope: entire matching group at execution, including newly opened orders."
+          : "\nScope: only the listed order IDs.";
         const preview = await prepareManagement(
-              "/api/orders/cancel_group",
+              orderIds === undefined ? "/api/orders/cancel_group" : "/api/orders/cancel_exact",
               {
                 exchange: exchangeEl.value,
                 account: accountEl.value,

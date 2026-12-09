@@ -1857,6 +1857,24 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             payload["limit_px"] = float(px)
         return payload
 
+    # Bind the actual SDK payload AFTER precision, minimum-notional repair and
+    # float conversion, across ALL batches, before permitting even one write.
+    wire_requests = [_client_ladder_request(row) for row in final_requests]
+    if "preview_children" in request:
+        shown = request["preview_children"]
+        matches = isinstance(shown, list) and len(shown) == len(wire_requests) and all(
+            isinstance(child, dict) and set(child) == {"price", "size"}
+            and row["coin"] == requested_symbol and row["is_buy"] is (requested_side == "buy")
+            and row["reduce_only"] is request.get("reduce_only", False)
+            and row["order_type"] == {"limit": {"tif": "Gtc"}}
+            and _decimal_from_request(child["price"]) == _decimal_from_request(row["limit_px"])
+            and _decimal_from_request(child["size"]) == _decimal_from_request(row["sz"])
+            for child, row in zip(shown, wire_requests)
+        )
+        if not matches:
+            return make_failure("ladder", name, account, "LADDER_PREVIEW_CHANGED",
+                                "Final orders differ from the displayed ladder. No orders were sent.")
+
     batch_summaries: List[Dict[str, Any]] = []
     submission_records: List[Dict[str, Any]] = []
     child_order_ids: List[int] = []
@@ -1871,7 +1889,7 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         elapsed_seconds=max(0.0, time.monotonic() - t0),
     )
     for batch_index, start in enumerate(range(0, len(final_requests), CANCEL_BATCH_SIZE), start=1):
-        chunk = [_client_ladder_request(request) for request in final_requests[start : start + CANCEL_BATCH_SIZE]]
+        chunk = wire_requests[start : start + CANCEL_BATCH_SIZE]
         try:
             response = exchange_client.bulk_orders(chunk)
         except Exception as exc:  # noqa: BLE001

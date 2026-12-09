@@ -2662,7 +2662,9 @@ class TradeWizard:
         order_type = str(state.cancel.get("order_type") or "").strip()
         if order_type:
             request["order_type"] = order_type
-        if state.cancel.get("order_ids"):
+        if state.cancel.get("classification"):
+            request["classification"] = state.cancel["classification"]
+        if "order_ids" in state.cancel:
             request["order_ids"] = list(state.cancel["order_ids"])
         tickets = list(state.cancel.get("tickets") or [])
         if tickets:
@@ -3597,7 +3599,9 @@ class TradeWizard:
         ]
         state.cancel.pop("order_ids", None)
         if group is not None:
-            if getattr(group, "order_ids", None):
+            if getattr(group, "classification", None):
+                state.cancel["classification"] = group.classification
+            if getattr(group, "order_ids", None) is not None:
                 state.cancel["order_ids"] = list(group.order_ids)
             state.cancel["order_count"] = int(getattr(group, "order_count", 0) or 0)
             lines.extend([
@@ -3612,7 +3616,16 @@ class TradeWizard:
                 lines.append(f"Range: @ {min_price}")
             else:
                 lines.append(f"Range: {min_price}-{max_price}")
+        from .venue_scope import scope_error
+        fields = self._cancel_order_group_fields(state)
+        error = scope_error(fields, "perp")
+        if group is None or error:
+            state.state = "cancel_orders"
+            message = error["message"] if error else "Order group no longer available. Refresh before cancelling."
+            return Screen(message, [[_button_row("Refresh", "refresh"), _button_row(*BUTTON_BACK)]], state.state)
         lines.extend([
+            "Only the selected order IDs." if "order_ids" in fields else
+            "Scope: entire matching group at execution, including newly opened orders.",
             "",
             f"Cancel this {symbol} {side_label} group?",
         ])

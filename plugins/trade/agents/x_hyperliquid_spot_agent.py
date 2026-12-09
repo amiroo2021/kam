@@ -489,7 +489,14 @@ def _normalize_order(row: Mapping[str, Any], market: Optional[Mapping[str, Any]]
 def _fetch_orders(wallet: str, history: bool = False) -> List[Dict[str, Any]]:
     kind = "historicalOrders" if history else "openOrders"
     payload = _post_info({"type": kind, "user": wallet})
-    raw_rows = payload if isinstance(payload, list) else payload.get("orders", []) if isinstance(payload, Mapping) else []
+    # The official response is a list; accept only the known bare orders envelope.
+    raw_rows = payload["orders"] if isinstance(payload, Mapping) and set(payload) == {"orders"} else payload
+    if not isinstance(raw_rows, list):
+        raise ValueError("Invalid Hyperliquid orders response")
+    for raw in raw_rows:
+        row = raw.get("order", raw) if history and isinstance(raw, Mapping) else raw
+        if not isinstance(row, Mapping) or not row.get("coin") or not row.get("oid"):
+            raise ValueError("Invalid Hyperliquid order row")
     markets_by_coin = _spot_markets_by_coin()
     rows: List[Dict[str, Any]] = []
     if history:
@@ -528,13 +535,16 @@ def _fetch_orders(wallet: str, history: bool = False) -> List[Dict[str, Any]]:
     return rows
 
 
-def _orders(account: str, history: bool = False, operation: str = "") -> CanonicalResponse:
+def _orders(account: str, history: bool = False, operation: str = "", symbol: str = "") -> CanonicalResponse:
     wallet, _secret = _lookup_credentials(account)
     operation = operation or ("order_history" if history else "orders")
     if not wallet:
         return _error(operation, account, "ACCOUNT_NOT_CONFIGURED", "Account is not configured.")
     try:
+        native = _market(account, symbol)["coin"] if symbol else None
         rows = _fetch_orders(wallet, history)
+        if native is not None:
+            rows = [row for row in rows if row["native_coin"] == native]
         groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         for row in rows:
             groups.setdefault((row["display_symbol"], row["side"]), []).append(row)
@@ -622,9 +632,9 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
     if operation == "balance":
         return _balance(account)
     if operation in {"orders", "open_orders"}:
-        return _orders(account, False, operation)
+        return _orders(account, False, operation, request.get("symbol") or "")
     if operation == "order_history":
-        return _orders(account, True, operation)
+        return _orders(account, True, operation, request.get("symbol") or "")
     if operation == "list_instruments":
         try:
             rows = _parse_spot_meta(_fetch_spot_meta())

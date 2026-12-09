@@ -368,6 +368,10 @@ class TradeDesk(PerpReads):
             )
 
         self._ensure_loaded()
+        from plugins.trade.venue_scope import scope_error
+        error = scope_error(request, 'perp')
+        if error:
+            return make_failure(operation, exchange, account, **error)
         from plugins.trade.execution_owner import desk_gate, strip_owner_token
         with desk_gate(request) as blocked:
             if blocked:

@@ -817,8 +817,8 @@ class WebTradeService:
                 "other": "other",
             }
             extra["classification"] = aliases.get(low, low)
-        if order_ids:
-            extra["order_ids"] = list(order_ids)
+        if order_ids is not None:
+            extra["order_ids"] = order_ids
         return self._execute_write(
             "cancel_order_group",
             exchange,
@@ -1008,6 +1008,10 @@ class WebTradeService:
             }
         native = str(resolved["native_symbol"])
         px_inc, sz_inc = self._meta_increments(resolved)
+        from ..venue_scope import scope_error
+        error = scope_error(dict(operation="ladder", exchange=exchange, preview_children=[]), "perp")
+        if error:
+            return {"success": False, "error": error}
         # Hyperliquid uses specialized price normalizer for each step.
         if str(exchange).lower() == "hyperliquid":
             try:
@@ -1084,7 +1088,7 @@ class WebTradeService:
             "max_price": format(max(prices).normalize(), "f"),
             "vwap": format(vwap.normalize(), "f"),
             "children": children,
-            # Execution uses TradeDesk ladder inputs (deterministic) + children for audit.
+            # The agent checks every final wire child against this sealed preview.
             "exec": {
                 "symbol": native,
                 "side": side_n,

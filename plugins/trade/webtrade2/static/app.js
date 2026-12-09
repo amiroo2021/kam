@@ -1452,9 +1452,9 @@
   async function confirmCancel(order) {
     if (state.marketType !== "futures") return;
     const id = order.order_id || order.id;
-    if (!id) { alert('Missing order ID; cannot cancel this order.'); return; }
+    if (!id || (typeof id === 'number' && !Number.isSafeInteger(id))) { alert('Exact order ID unavailable; cannot cancel this order.'); return; }
     const account = state.account, exchange = state.exchange;
-    const preview = await api('/api/orders/cancel_group', {
+    const preview = await api('/api/orders/cancel_exact', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           exchange: state.exchange, account: state.account, symbol: order.symbol,
