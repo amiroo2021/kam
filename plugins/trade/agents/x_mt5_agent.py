@@ -1674,9 +1674,12 @@ def _execute_ladder(creds: Dict[str, Any], request: Dict[str, Any]) -> Canonical
             "contract": _info_dec(info, "contract_size"),
         }
 
+    t0 = time.monotonic()
+    _emit_progress_entry(request, status="submitting", placed=0, total=order_count, symbol=requested, submission_mode="terminal", unsubmitted=order_count, elapsed_seconds=0.0)
     try:
         payload = _with_bridge(creds, "ladder", _op)
     except _OrderError as exc:
+        _emit_progress_entry(request, status="complete", placed=0, total=order_count, symbol=requested, submission_mode="terminal", accepted=0, elapsed_seconds=max(0.0, time.monotonic()-t0), milestone=True)
         return _fail("ladder", creds["alias"], exc.code, str(exc))
     ok = payload.get("ok") or []
     failed = payload.get("failed") or []
@@ -1711,6 +1714,7 @@ def _execute_ladder(creds: Dict[str, Any], request: Dict[str, Any]) -> Canonical
             ),
             data={"failed": failed, "lots": _compact_decimal(payload.get("lots"))},
         )
+    _emit_progress_entry(request, status="complete", placed=ok_n, total=order_count, symbol=requested, submission_mode="terminal", accepted=ok_n, elapsed_seconds=max(0.0, time.monotonic()-t0), milestone=True)
     return make_success(
         operation="ladder",
         exchange=name,

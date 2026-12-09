@@ -1427,6 +1427,20 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                 break
             else:
                 rejected += 1
+            try:
+                _emit_progress_entry(request,
+                    status="submitting", placed=accepted+uncertain+rejected, total=count,
+                    symbol=_display_symbol(native),
+                    submission_mode="sequential",
+                    current_child=index+1,
+                    accepted=accepted,
+                    rejected=rejected,
+                    uncertain=uncertain,
+                    unsubmitted=count-(accepted+uncertain+rejected),
+                    elapsed_seconds=max(0.0, time.monotonic()-t0),
+                )
+            except Exception:
+                pass
             remaining_after = count - (index + 1)
             if remaining_after > 0 and status == "accepted":
                 time.sleep(LADDER_CHILD_PAUSE_SECONDS)
@@ -1466,6 +1480,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             "uncertain": uncertain,
             "remaining": not_attempted,
         }
+        _emit_progress_entry(request, status="complete", placed=accepted, total=count, symbol=_display_symbol(native), submission_mode="sequential", accepted=accepted, rejected=rejected, uncertain=uncertain, elapsed_seconds=max(0.0, time.monotonic()-t0), milestone=True)
         if status_s == "failed":
             return make_failure(
                 operation="ladder", exchange=name, account=creds["account"],
