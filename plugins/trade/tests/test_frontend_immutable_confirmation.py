@@ -204,3 +204,22 @@ def test_readonly_receipt_keeps_partial_progress_while_verification_pending():
     row = read_receipt(PendingDesk(), 'same')
     assert (row['status'], row['partial'], row['accepted'], row['requested']) == ('PENDING', True, 2, 3)
     assert '2/3' in row['message']
+
+
+def test_perp_cancel_registers_the_group_native_ids_shown_in_preview():
+    from dataclasses import replace
+    from plugins.trade.tests.test_cancel_group_result_screen import _group, _positions_response, SequenceDesk
+    from plugins.trade.wizard import TradeWizard
+    key = ('chat',)
+    response = replace(_positions_response(), order_groups=[replace(_group(), order_ids=['old', 'second'])])
+    desk = SequenceDesk([response])
+    registered = []
+    desk.register_preview = registered.append
+    wizard = TradeWizard(tradedesk=desk)
+    wizard.open(key)
+    for choice in ['exchange:hyperliquid', 'account:TRADE', 'action:cancel_orders', 'cancel_group:HYPE:sell']:
+        screen = wizard.handle_callback(key, choice)
+    assert registered[-1]['order_ids'] == ['old', 'second']
+    wizard._state_for(key).cancel['order_ids'].append('new')
+    wizard.handle_callback(key, callback(screen))
+    assert not any(r['operation'] == 'cancel_order_group' for r in desk.requests)

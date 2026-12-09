@@ -2662,6 +2662,8 @@ class TradeWizard:
         order_type = str(state.cancel.get("order_type") or "").strip()
         if order_type:
             request["order_type"] = order_type
+        if state.cancel.get("order_ids"):
+            request["order_ids"] = list(state.cancel["order_ids"])
         tickets = list(state.cancel.get("tickets") or [])
         if tickets:
             request["tickets"] = tickets
@@ -3593,7 +3595,10 @@ class TradeWizard:
             "",
             f"{_direction_emoji(side)} {symbol} {side}",
         ]
+        state.cancel.pop("order_ids", None)
         if group is not None:
+            if getattr(group, "order_ids", None):
+                state.cancel["order_ids"] = list(group.order_ids)
             state.cancel["order_count"] = int(getattr(group, "order_count", 0) or 0)
             lines.extend([
                 "",
