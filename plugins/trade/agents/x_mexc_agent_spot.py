@@ -1921,6 +1921,11 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         )
         serialization_failed = True
     # Stash the accepted/accepted-vwap/planned-vwap in data for the wizard.
+    # An ambiguous child (unknown) means the outcome cannot be proven: the
+    # submission must never be re-sent. ``retry_safe`` mirrors the convention
+    # used by other agents and ``ambiguous`` makes the condition unmissable for
+    # any consumer that only looks at the top-level response.
+    ambiguous = (unknown_count > 0) or (not_attempted_count > 0)
     data = {
         "planned_child_count": requested_order_count,
         "accepted": accepted_count,
@@ -1929,6 +1934,8 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         "rejected": rejected_count,
         "unknown": unknown_count,
         "not_attempted": not_attempted_count,
+        "ambiguous": ambiguous,
+        "retry_safe": False if ambiguous else True,
         "execution_id": execution_id,
         "submission_state": final_submission_state,
         "child_results": [
