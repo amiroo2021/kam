@@ -1,306 +1,415 @@
-"""One local process that owns TradeDesk and SpotDesk.
-
-A second process cannot take the lock. A repeated operation id is not
-executed again. A dropped client does not cancel the work.
-"""
+"""Durable single-writer backend. Frontend IPC never grants administrative rights."""
 from __future__ import annotations
 
-import hashlib
+from contextlib import ExitStack
+import hmac
 import json
 import os
-import socket
-import threading
 from pathlib import Path
-from typing import Any, Optional
+import secrets
+import socket
+import stat
+import subprocess
+import sys
+import threading
 
-import fcntl
+from . import execution_owner as authority
+from .canonical_codec import response_from_dict as _response_from_dict
+from .confirmation import confirmation_fingerprint
+from .trade_rpc import dispatch_call, response_to_wire
 
-from plugins.trade.canonical_codec import response_from_dict as _response_from_dict
+_STATES = {'preview', 'running', 'complete', 'rejected', 'ambiguous', 'reconciled_accepted', 'reconciled_rejected'}
+_CORRELATION = ('desk', 'exchange', 'account', 'operation', 'symbol', 'ticket', 'tickets', 'order_id',
+                'order_ids', 'client_order_id', 'client_order_ids', 'execution_id', 'exchange_order_id')
+_DEFINITE = {'INVALID_REQUEST', 'MISSING_ACCOUNT', 'MISSING_EXCHANGE', 'UNKNOWN_EXCHANGE',
+             'UNKNOWN_SPOT_EXCHANGE', 'UNSUPPORTED_OPERATION', 'INVALID_ORDER', 'VENUE_REJECTED',
+             'ORDER_REJECTED', 'EXECUTION_OWNER_INVALID', 'EXECUTION_OWNED'}
+_LIMIT = 4 * 1024 * 1024
 
 
-def _fingerprint(request: dict) -> str:
-    body = {key: value for key, value in request.items() if key not in {"on_progress", "execution_owner_token", "confirmed"}}
-    return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
+def _latest(journal):
+    latest = {}
+    with os.fdopen(authority.open_private(journal, os.O_RDONLY)) as handle:
+        for line in handle:
+            try:
+                row = json.loads(line)
+                op, state = row['operation_id'], row['state']
+                fp = row['fingerprint']
+                if (not line.endswith('\n') or not isinstance(op, str) or not op or state not in _STATES
+                        or not isinstance(fp,str) or len(fp) != 64 or any(c not in '0123456789abcdef' for c in fp)
+                        or row['desk'] not in {'perp','spot'} or not isinstance(row['correlation'],dict)
+                        or not isinstance(row['events'],list)):
+                    raise ValueError
+                previous = latest.get(op)
+                if previous is None:
+                    if state not in {'preview','running'}:
+                        raise ValueError
+                elif (previous['fingerprint'] != fp or previous['desk'] != row['desk'] or
+                      state not in {'preview': {'running'}, 'running': {'running','complete','ambiguous','rejected'},
+                                    'ambiguous': {'reconciled_accepted','reconciled_rejected'}}.get(previous['state'], set())):
+                    raise ValueError
+            except (TypeError, KeyError, ValueError) as exc:
+                raise RuntimeError('unreadable journal: unfinished history') from exc
+            latest[op] = row
+    return latest
+
+
+def _uncertain(payload):
+    if isinstance(payload, list):
+        return any(_uncertain(v) for v in payload)
+    if not isinstance(payload, dict):
+        return False
+    for key, value in payload.items():
+        if ((key in {'ambiguous', 'unknown', 'uncertain', 'uncertain_child_count'} and value)
+                or (key in {'status', 'state', 'outcome', 'verification_status'} and
+                    any(x in str(value).lower() for x in ('unknown', 'uncertain', 'ambiguous', 'timeout', 'pending')))):
+            return True
+        if _uncertain(value):
+            return True
+    return False
+
+
+def _result_state(payload, write):
+    if write and _uncertain(payload):
+        return 'ambiguous'
+    if payload.get('success') is True:
+        return 'complete'
+    code = (payload.get('error') or {}).get('code')
+    return 'rejected' if not write or code in _DEFINITE else 'ambiguous'
 
 
 class TradeBackend:
-    def __init__(self, perp: Any, root: Path, spot: Any = None) -> None:
-        self.perp = perp
-        self.spot = spot
-        self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.socket_path = self.root / "trade.sock"
-        self.token_path = self.root / "token"
-        self.journal_path = self.root / "operations.jsonl"
-        self.lock_path = self.root / "owner.lock"
-        self._lock_fd: Optional[int] = None
+    def __init__(self, perp, state_dir=None, spot=None, *, runtime_dir=None, fence_check=None, root=None):
+        if state_dir is not None and root is not None:
+            raise ValueError('choose one state directory')
+        self.perp, self.spot = perp, spot
+        self.root = Path(state_dir or root or authority.STATE_DIR)
+        self.runtime_dir = Path(runtime_dir or (authority.RUNTIME_DIR if self.root == authority.STATE_DIR else self.root / 'runtime'))
+        self.socket_path = self.runtime_dir / 'trade.sock'
+        self.token_path = self.runtime_dir / 'token'
+        self.journal_path = self.root / 'operations.jsonl'
+        self.owner_file = self.root / 'owner.json'
+        self._fence_check = fence_check
+        self._condition = threading.Condition()
+        self._ops = {}
+        self._active = set()
+        self._locks = None
+        self._server = self._thread = None
         self._stop = threading.Event()
-        self._drain = threading.Event()
-        self._thread: Optional[threading.Thread] = None
-        self._ops_lock = threading.Lock()
-        self._ops: dict[str, dict] = {}
-        self._token = os.urandom(16).hex()
-        self._load_journal()
+        self._mode = 'stopped'
+        self._generation = None
+        self._token = None
+        self._journal_fault = False
 
-    def start(self) -> None:
-        self._acquire_lock()
-        if self.socket_path.exists():
-            self.socket_path.unlink()
-        self.token_path.write_text(self._token, encoding="utf-8")
-        os.chmod(self.token_path, 0o600)
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server.bind(str(self.socket_path))
-        os.chmod(self.socket_path, 0o600)
-        server.listen(16)
-        server.settimeout(0.2)
-        self._server = server
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
+    def start(self):
+        with self._condition, ExitStack() as cleanup:
+            if self._locks is not None:
+                raise RuntimeError('backend already started')
+            authority.private_dir(self.root, create=True)
+            cleanup.enter_context(authority.file_lock(self.root / 'owner.lock'))
+            authority.private_dir(self.runtime_dir, create=True)
+            cleanup.enter_context(authority.file_lock(self.runtime_dir / 'socket.lock'))
+            owner = authority.load_owner(self.owner_file)
+            if not self.journal_path.exists():
+                if owner:
+                    raise RuntimeError('missing authoritative journal')
+                os.close(authority.open_private(self.journal_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL))
+                authority.sync_dir(self.root)
+            self._ops = _latest(self.journal_path)
+            self._journal_fault = False
+            # Persist recovery so status, reconciliation and transfer see the same latest state.
+            for row in list(self._ops.values()):
+                if row['state'] == 'running':
+                    self._append(dict(row, state='ambiguous'))
+            if self.socket_path.is_symlink() or (self.socket_path.exists() and not stat.S_ISSOCK(self.socket_path.lstat().st_mode)):
+                raise RuntimeError('unsafe socket path')
+            self.socket_path.unlink(missing_ok=True)
+            self._token = secrets.token_hex(32)
+            authority.atomic_private(self.token_path, self._token)
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            cleanup.callback(server.close)
+            # umask is process-wide. Bind the shared descriptor in a short-lived child
+            # so other threads never observe a temporary mask or a permissive socket.
+            subprocess.run([sys.executable, '-I', '-S', '-c',
+                            'import socket,sys,os;os.umask(0o177);socket.socket(fileno=int(sys.argv[1])).bind(sys.argv[2])',
+                            str(server.fileno()), str(self.socket_path)], pass_fds=(server.fileno(),), env={}, check=True)
+            cleanup.callback(self.socket_path.unlink, missing_ok=True)
+            server.listen(32)
+            server.settimeout(0.2)
+            self._server = server
+            self._mode = 'read-only'
+            self._generation = None
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._serve, daemon=True)
+            self._thread.start()
+            self._locks = cleanup.pop_all()
 
-    def acquire_execution(self) -> None:
-        """Take live-write authority. A read-only start does not call this."""
-        from plugins.trade.execution_owner import acquire_execution, owner_path
-        path = owner_path()
-        if path is None:
-            raise RuntimeError("TRADE_EXECUTION_OWNER_FILE is not set")
-        acquire_execution(path, self._token)
-        self._owner_path = path
+    def _assert_started(self):
+        if self._locks is None or self._stop.is_set():
+            raise RuntimeError('backend is not running')
 
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2)
-        server = getattr(self, "_server", None)
-        if server is not None:
-            server.close()
-        if self.socket_path.exists():
-            self.socket_path.unlink()
-        self._release_lock()
+    def _assert_clean(self):
+        durable = _latest(self.journal_path)
+        if (self._journal_fault or self._active or durable != self._ops or
+                any(row['state'] in {'ambiguous', 'running'} for row in durable.values())):
+            raise RuntimeError('unfinished operations or unreadable journal')
 
-    def drain(self) -> None:
-        self._drain.set()
+    def _assert_generation(self):
+        if not self._generation or authority.load_owner(self.owner_file) != {'owner':'backend','generation':self._generation}:
+            raise RuntimeError('execution owner generation mismatch')
 
-    def active_or_ambiguous(self) -> list[str]:
-        with self._ops_lock:
-            return [op for op, row in self._ops.items() if row.get("state") in {"running", "ambiguous"}]
+    def acquire_execution(self):
+        with self._condition:
+            self._assert_started()
+            if self._mode != 'read-only':
+                raise RuntimeError('acquisition requires read-only startup')
+            with authority.transition(self.owner_file):
+                if self._fence_check is None or self._fence_check() is not True:
+                    raise RuntimeError('pre-gate writer fence not verified')
+                self._assert_clean()
+                authority.load_owner(self.owner_file)  # invalid records require operator repair, never override
+                self._generation = authority.set_owner(self.owner_file, 'backend')['generation']
+                self._mode = 'acquired'
 
-    def _acquire_lock(self) -> None:
-        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    def enable_live_writes(self):
+        with self._condition:
+            self._assert_started()
+            if self._mode != 'acquired':
+                raise RuntimeError('execution not acquired')
+            with authority.transition(self.owner_file):
+                self._assert_generation()
+                self._assert_clean()
+                if self._fence_check is None or self._fence_check() is not True:
+                    raise RuntimeError('pre-gate writer fence not verified')
+                self._mode = 'live'
+
+    def drain(self):
+        with self._condition:
+            self._assert_started()
+            self._mode = 'draining'
+
+    def admin_status(self):
+        with self._condition:
+            return {'mode': self._mode, 'live_writes': self._mode == 'live',
+                    'active': sorted(self._active), 'unresolved': self.active_or_ambiguous(),
+                    'journal_fault': self._journal_fault}
+
+    def active_or_ambiguous(self):
+        with self._condition:
+            return sorted(op for op, row in self._ops.items() if row['state'] in {'running', 'ambiguous'})
+
+    def transfer_to_legacy(self):
+        with self._condition:
+            self._assert_started()
+            if self._mode != 'draining' or self._active:
+                raise RuntimeError('drain first: active or unfinished workers')
+            with authority.transition(self.owner_file):
+                self._assert_generation()
+                self._assert_clean()
+                authority.set_owner(self.owner_file, 'legacy')
+                self._mode = 'transferred'
+                self._generation = None
+
+    def reconcile(self, operation_id, outcome=None, evidence=None):
+        with self._condition:
+            self._assert_started()
+            row = self._ops.get(operation_id)
+            if row is None:
+                raise ValueError('unknown operation')
+            if outcome is None:
+                return dict(row, resubmitted=False)
+            if (outcome not in {'accepted','rejected'} or not isinstance(evidence,str) or not evidence.strip()
+                    or len(evidence) > 2048):
+                raise ValueError('authoritative venue evidence required')
+            if operation_id in self._active or row['state'] != 'ambiguous':
+                raise RuntimeError('only inactive ambiguous writes can be reconciled')
+            resolved = dict(row, state='reconciled_' + outcome, evidence=evidence, resubmitted=False)
+            self._append(resolved)
+            return dict(resolved)
+
+    def stop(self):
+        with self._condition:
+            if self._locks is None:
+                return
+            self._stop.set()
+            self._mode = 'draining'
+            self._condition.wait_for(lambda: not self._active)
+            self._thread.join()
+            self._locks.close()
+            self._locks = None
+            self._mode = 'stopped'
+            self._generation = self._token = None
+
+    def _append(self, row):
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            os.close(fd)
-            raise RuntimeError("another backend owns execution") from exc
-        self._lock_fd = fd
+            with os.fdopen(authority.open_private(self.journal_path, os.O_APPEND | os.O_WRONLY), 'a') as handle:
+                handle.write(json.dumps(row, allow_nan=False) + '\n')
+                handle.flush()
+                os.fsync(handle.fileno())
+        except Exception:
+            self._journal_fault = True
+            self._mode = 'draining'
+            raise
+        self._ops[row['operation_id']] = row
 
-    def _release_lock(self) -> None:
-        if self._lock_fd is None:
-            return
-        fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
-        os.close(self._lock_fd)
-        self._lock_fd = None
-
-    def _load_journal(self) -> None:
-        if not self.journal_path.is_file():
-            return
-        for index, line in enumerate(self.journal_path.read_text(encoding="utf-8").splitlines()):
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                row = {"operation_id": f"corrupt-{index}", "state": "ambiguous"}
-            if row.get("state") == "running":
-                row["state"] = "ambiguous"
-            self._ops[row["operation_id"]] = row
-
-    def _write(self, row: dict) -> None:
-        stored = {key: value for key, value in row.items() if key != "on_progress"}
-        self._ops[stored["operation_id"]] = stored
-        with self.journal_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(stored, sort_keys=True) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-
-    def _serve(self) -> None:
+    def _serve(self):
         while not self._stop.is_set():
             try:
-                conn, _addr = self._server.accept()
+                conn, _ = self._server.accept()
             except socket.timeout:
                 continue
             except OSError:
                 break
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
-    def _handle(self, conn: socket.socket) -> None:
-        try:
-            raw = b""
-            while b"\n" not in raw:
-                chunk = conn.recv(65536)
-                if not chunk:
-                    return
-                raw += chunk
-            message = json.loads(raw.split(b"\n", 1)[0].decode())
-            if message.get("token") != self._token:
-                conn.sendall(b'{"ok":false,"error":"unauthorized"}\n')
-                return
-            method = message.get("method")
-            if method == "health":
-                body = {"ok": True, "ready": not self._drain.is_set(), "draining": self._drain.is_set()}
-            elif method == "status":
-                body = self._status(str(message.get("operation_id") or ""))
-            elif method == "execute":
-                body = self._execute(message)
-            elif method == "call":
-                body = self._call(message)
-            else:
-                body = {"ok": False, "error": "unknown method"}
-            conn.sendall((json.dumps(body) + "\n").encode())
-        except Exception:
-            return
-        finally:
-            conn.close()
+    def _handle(self, conn):
+        with conn:
+            conn.settimeout(5)
+            try:
+                with conn.makefile('rb') as reader:
+                    raw = reader.readline(_LIMIT+1)
+                if len(raw)>_LIMIT or not raw.endswith(b'\n'):
+                    raise ValueError('invalid IPC frame')
+                msg = json.loads(raw)
+                token = msg.get('token')
+                if not self._token or not isinstance(token,str) or not hmac.compare_digest(self._token, token):
+                    body = {'ok':False,'error':'unauthorized'}
+                elif msg.get('method') == 'health':
+                    body = {'ok':True,'ready':self._mode not in {'stopped','draining','transferred'},
+                            'mode':self._mode,'draining':self._mode == 'draining'}
+                elif msg.get('method') == 'status':
+                    body = self._status(msg.get('operation_id'))
+                elif msg.get('method') == 'register_preview':
+                    body = self._register_preview(msg)
+                elif msg.get('method') == 'execute':
+                    body = self._execute(msg)
+                elif msg.get('method') == 'call':
+                    body = self._call(msg)
+                else:
+                    body = {'ok':False,'error':'unknown method'}
+            except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
+                body = {'ok':False,'error':'invalid request or unavailable authority'}
+            try:
+                conn.sendall(json.dumps(body,allow_nan=False).encode()+b'\n')
+            except OSError:
+                pass  # work has already been finalized
 
-    def _status(self, operation_id: str) -> dict:
-        with self._ops_lock:
-            row = self._ops.get(operation_id)
-        if row is None:
-            return {"ok": False, "error": "unknown operation", "operation_id": operation_id}
-        return {"ok": True, **row}
+    def _status(self, op):
+        with self._condition:
+            if op not in self._ops:
+                return {'ok':False,'error':'unknown operation','operation_id':op}
+            return {'ok':True, **self._ops[op]}
 
-    def _call(self, message: dict) -> dict:
-        desk_name = message.get("desk") or "perp"
-        desk = self.spot if desk_name == "spot" else self.perp
-        name = str(message.get("name") or "")
-        if name.startswith("_") or name in {"execute"}:
-            return {"ok": False, "error": "method not exposed"}
-        fn = getattr(desk, name, None)
-        if not callable(fn):
-            return {"ok": False, "error": "unknown method"}
-        result = fn(*(message.get("args") or []), **(message.get("kwargs") or {}))
-        if hasattr(result, "to_dict"):
-            result = result.to_dict()
-        return {"ok": True, "result": result}
+    def _call(self, message):
+        return dispatch_call(self, message)
 
-    def _execute(self, message: dict) -> dict:
-        operation_id = str(message.get("operation_id") or "")
-        if not operation_id:
-            return {"ok": False, "error": "operation_id required"}
-        if self._drain.is_set():
-            return {"ok": False, "error": "draining", "operation_id": operation_id}
-        request = dict(message.get("request") or {})
-        request.pop("operation_id", None)
-        from plugins.trade.execution_owner import READ_OPERATIONS
-        operation = str(request.get("operation") or "")
-        if operation not in READ_OPERATIONS and not message.get("confirmed"):
-            return {"ok": False, "error": "confirmation required", "operation_id": operation_id}
-        if operation not in READ_OPERATIONS:
-            from plugins.trade.confirmation import confirmation_fingerprint
-            if request.get("confirmation_fingerprint") != confirmation_fingerprint(request):
-                return {"ok": False, "error": "confirmation mismatch", "operation_id": operation_id}
-        fingerprint = _fingerprint(request)
-        with self._ops_lock:
-            existing = self._ops.get(operation_id)
-            if existing is not None:
-                if existing.get("fingerprint") and existing["fingerprint"] != fingerprint:
-                    return {"ok": False, "error": "operation payload conflict", "operation_id": operation_id}
-                return {"ok": True, **existing}
-            row = {
-                "operation_id": operation_id,
-                "state": "running",
-                "fingerprint": fingerprint,
-                "events": [{"kind": "started", "operation": operation}],
-            }
-            self._write(row)
-        desk_name = message.get("desk") or "perp"
-        desk = self.spot if desk_name == "spot" else self.perp
-        request["execution_owner_token"] = self._token
-        request["on_progress"] = lambda info, op=operation_id: self._append_progress(op, info)
-        try:
-            result = desk.execute(request)
-            payload = result.to_dict() if hasattr(result, "to_dict") else dict(result)
-            events = list(self._ops[operation_id].get("events") or []) + [{"kind": "complete"}]
-            finished = {"operation_id": operation_id, "state": "complete", "fingerprint": fingerprint, "result": payload, "events": events}
-        except Exception as exc:
-            finished = {
-                "operation_id": operation_id,
-                "state": "ambiguous",
-                "fingerprint": fingerprint,
-                "error": type(exc).__name__,
-                "events": list(self._ops[operation_id].get("events") or []),
-            }
-        with self._ops_lock:
-            self._write(finished)
-        return {"ok": True, **finished}
+    def _identity(self, msg):
+        req = dict(msg.get('request') or {})
+        desk, op = msg.get('desk'), msg.get('operation_id')
+        if (desk not in {'perp','spot'} or not isinstance(op,str) or not op or len(op)>256
+                or not isinstance(req.get('operation'),str) or not req['operation']
+                or any(k in req for k in ('execution_owner_token','on_progress'))):
+            raise ValueError('invalid desk/request/operation id')
+        write = req['operation'] not in authority.READ_OPERATIONS
+        if (req.get('desk', None if write else desk) != desk or req.get('operation_id', None if write else op) != op):
+            raise ValueError('desk or operation id mismatch')
+        req.update(desk=desk, operation_id=op)
+        return req, write, confirmation_fingerprint(req)
 
-    def _append_progress(self, operation_id: str, info) -> None:
-        event = dict(info) if isinstance(info, dict) else {"detail": str(info)}
-        event.setdefault("kind", "progress")
-        with self._ops_lock:
-            row = dict(self._ops.get(operation_id) or {"operation_id": operation_id, "state": "running"})
-            events = list(row.get("events") or [])
-            events.append(event)
-            row["events"] = events
-            self._ops[operation_id] = row
-            self._write(row)
+    def _register_preview(self, msg):
+        req, write, fp = self._identity(msg)
+        op = req['operation_id']
+        with self._condition:
+            self._assert_started()
+            existing = self._ops.get(op)
+            if existing:
+                if existing.get('fingerprint') != fp:
+                    return {'ok':False,'error':'operation payload conflict'}
+                return {'ok':True,'state':existing['state'],'operation_id':op}
+            if not write or self._journal_fault:
+                return {'ok':False,'error':'invalid preview'}
+            correlation = {k:req[k] for k in _CORRELATION if k in req}
+            self._append(dict(operation_id=op, state='preview', fingerprint=fp, desk=req['desk'], correlation=correlation, events=[]))
+            return {'ok':True,'state':'preview','operation_id':op}
 
+    def _execute(self, msg):
+        req, write, fp = self._identity(msg)
+        op, desk = req['operation_id'], req['desk']
+        with ExitStack() as worker:
+            with self._condition:
+                self._assert_started()
+                existing = self._ops.get(op)
+                if existing and existing.get('fingerprint') != fp:
+                    return {'ok':False,'error':'operation payload conflict','operation_id':op}
+                if write and (msg.get('confirmed') is not True or req.get('confirmation_fingerprint') != fp):
+                    return {'ok':False,'error':'confirmation mismatch','operation_id':op}
+                if existing and existing['state'] != 'preview':
+                    return {'ok':True, **existing}
+                if self._journal_fault or self._mode in {'draining','transferred'}:
+                    return {'ok':False,'error':'draining','operation_id':op}
+                if write:
+                    if self._mode != 'live':
+                        return {'ok':False,'error':'read-only: writes not enabled','operation_id':op}
+                    if not existing:
+                        return {'ok':False,'error':'registered preview required','operation_id':op}
+                    try:
+                        worker.enter_context(authority.transition(self.owner_file, exclusive=False))
+                        self._assert_generation()
+                    except (OSError,ValueError,RuntimeError):
+                        return {'ok':False,'error':'invalid execution owner','operation_id':op}
+                    worker.enter_context(authority.admitted_worker(self.owner_file, self._generation))
+                target = self.perp if desk=='perp' else self.spot
+                if target is None:
+                    return {'ok':False,'error':'desk unavailable'}
+                row = dict(operation_id=op, fingerprint=fp, desk=desk, state='running',
+                           correlation={k:req[k] for k in _CORRELATION if k in req},
+                           events=[{'kind':'started','operation':req['operation']}])
+                self._append(row)
+                self._active.add(op)
+            try:
+                req = authority.strip_owner_token(req)
+                req['on_progress'] = lambda info: self._append_progress(op,info)
+                try:
+                    result = response_to_wire(target.execute(req))
+                    state = _result_state(result,write)
+                    fields = {'result':result}
+                except Exception as exc:
+                    state = 'ambiguous' if write else 'rejected'
+                    fields = {'error':type(exc).__name__}
+                with self._condition:
+                    final = dict(self._ops[op], state=state, **fields)
+                    final['events'] = final['events'] + [{'kind':state}]
+                    self._append(final)
+                    return {'ok':True, **final}
+            finally:
+                with self._condition:
+                    worker.close()
+                    self._active.discard(op)
+                    self._condition.notify_all()
 
-def release_ownership(root: Path) -> None:
-    """Refuse to drop the lock while work is unfinished."""
-    journal = Path(root) / "operations.jsonl"
-    if not journal.is_file():
-        return
-    latest = {}
-    for line in journal.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("ownership transfer blocked: unfinished operations") from exc
-        latest[row.get("operation_id") or f"line-{len(latest)}"] = row
-    for row in latest.values():
-        if row.get("state") in {"running", "ambiguous"}:
-            raise RuntimeError("ownership transfer blocked: unfinished operations")
-
-
-def reconcile_operation(root: Path, operation_id: str, verifier=None) -> dict:
-    """Read-only resolution. Never resubmits."""
-    journal = Path(root) / "operations.jsonl"
-    last = None
-    if journal.is_file():
-        for line in journal.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            if row.get("operation_id") == operation_id:
-                last = row
-    if last is None:
-        return {"operation_id": operation_id, "state": "unknown", "resubmitted": False}
-    if last.get("state") != "ambiguous":
-        return {"action": "unchanged", "resubmitted": False, **last}
-    outcome = verifier(last) if verifier is not None else None
-    if outcome in {"accepted", "rejected"}:
-        resolved = dict(last)
-        resolved["state"] = f"reconciled_{outcome}"
-        resolved["resubmitted"] = False
-        with journal.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(resolved, sort_keys=True) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        return resolved
-    return {
-        "action": "needs_operator",
-        "resubmitted": False,
-        "procedure": (
-            "Query the exchange with the stored operation id. Do not resubmit. "
-            "Record accepted or rejected only after that read. If the venue cannot say, leave the operation ambiguous."
-        ),
-        **last,
-    }
+    def _append_progress(self, op, info):
+        event = dict(info) if isinstance(info,dict) else {'detail':str(info)}
+        event.setdefault('kind','progress')
+        with self._condition:
+            if op in self._active and self._ops[op]['state'] == 'running':
+                row = self._ops[op]
+                self._append(dict(row, events=row['events']+[event]))
 
 
-def transfer_to_legacy(root: Path, owner_file: Path) -> None:
-    release_ownership(root)
-    from plugins.trade.execution_owner import clear_owner
-    clear_owner(owner_file)
+def release_ownership(root):
+    """Read-only diagnostic for older callers. Cannot transfer authority."""
+    path = Path(root) / 'operations.jsonl'
+    try:
+        rows = _latest(path)
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise RuntimeError('ownership transfer blocked: unfinished history') from exc
+    if any(row['state'] in {'ambiguous','running'} for row in rows.values()):
+        raise RuntimeError('ownership transfer blocked: unfinished operations')
+
+
+def reconcile_operation(*args, **kwargs):
+    raise RuntimeError('use running backend reconcile under its durable lock')
+
+
+def transfer_to_legacy(*args, **kwargs):
+    raise RuntimeError('use running backend drained transfer under its durable lock')

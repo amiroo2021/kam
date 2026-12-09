@@ -252,9 +252,8 @@ class SpotDesk:
         if not account:
             return make_failure(operation, exchange, "", "MISSING_ACCOUNT", "Missing 'account' in request.")
         self._ensure_loaded()
-        from plugins.trade.execution_owner import hold_legacy_execution, owner_path, strip_owner_token, write_blocked
-        with hold_legacy_execution(owner_path()):
-            blocked = write_blocked(request)
+        from plugins.trade.execution_owner import desk_gate, strip_owner_token
+        with desk_gate(request) as blocked:
             if blocked:
                 return make_failure(operation, exchange, account, blocked, "Live write refused because execution is owned elsewhere.")
             request = strip_owner_token(request)
