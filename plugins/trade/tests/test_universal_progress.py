@@ -387,6 +387,14 @@ class TestEdgeXProgress:
         # The cancellation _emit is separate and should not be confused.
         # Ladder-specific emit sites are added in the _ladder() function.
 
+def _fixture_progress_desk(agents):
+    # Exercise the same public read that the dispatcher uses over IPC.
+    from plugins.trade.tradedesk import TradeDesk
+    desk = TradeDesk()
+    desk._agents, desk._loaded = agents, True
+    return desk
+
+
 class TestRegistryInvariants:
     """Every agent that advertises a progress mode must register ``ladder``.
 
@@ -436,7 +444,7 @@ class TestRegistryInvariants:
             capabilities=lambda: ["balance"],
         )
         agent = SimpleNamespace(_agent_module=mod)
-        wizard = SimpleNamespace(_desk=SimpleNamespace(_agents={"fake": agent}))
+        wizard = SimpleNamespace(_desk=_fixture_progress_desk({"fake": agent}))
         assert _read_capability(wizard, "fake") == (None, None)
 
     def test_ladder_agent_with_mode_is_discovered(self):
@@ -448,7 +456,7 @@ class TestRegistryInvariants:
             AGENT_LADDER_VERIFY_MODE="accepted",
             capabilities=lambda: ["ladder", "balance"],
         )
-        wizard = SimpleNamespace(_desk=SimpleNamespace(_agents={"fake": SimpleNamespace(_agent_module=mod)}))
+        wizard = SimpleNamespace(_desk=_fixture_progress_desk({"fake": SimpleNamespace(_agent_module=mod)}))
         assert _read_capability(wizard, "fake") == ("batch", "accepted")
 
 
@@ -577,11 +585,8 @@ class TestTelegramEditFailuresNeverAffectExecution:
             def capabilities():
                 return ["ladder"]
 
-        class Desk:
-            _agents = {"fake": Mod}
-
         class Wizard:
-            _desk = Desk()
+            _desk = _fixture_progress_desk({"fake": Mod})
 
             def _state_for(self, _key):
                 return state

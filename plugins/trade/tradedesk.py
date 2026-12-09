@@ -176,7 +176,10 @@ def _validate_agent(module: Any, expected_exchange: Optional[str] = None) -> Opt
 # Public TradeDesk interface
 # ---------------------------------------------------------------------------
 
-class TradeDesk:
+from .desk_reads import PerpReads
+
+
+class TradeDesk(PerpReads):
     """Exchange-agnostic dispatcher.
 
     Holds a cached mapping of exchange name -> loaded agent module. The

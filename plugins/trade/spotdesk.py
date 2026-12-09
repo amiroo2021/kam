@@ -131,7 +131,10 @@ def _validate_agent(module: Any, expected_exchange: Optional[str] = None) -> Opt
     return None
 
 
-class SpotDesk:
+from .desk_reads import SpotReads
+
+
+class SpotDesk(SpotReads):
     """Exchange-agnostic dispatcher for /tradespot spot agents."""
 
     def __init__(self, agents_dir: Optional[Path] = None) -> None:

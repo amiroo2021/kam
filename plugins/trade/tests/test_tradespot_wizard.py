@@ -1466,6 +1466,11 @@ class TradeSpotMexcLadderLiveSubmitTests(unittest.TestCase):
         os.environ["HERMES_HOME"] = self._hermes_tmp.name
         self.desk = FakeMexcSpotDesk()
         self.wizard = TradeSpotWizard(spotdesk=self.desk)  # type: ignore[arg-type]
+        # Inject the same *patched* agent into the desk-owned record reader.
+        from plugins.trade.spotdesk import SpotDesk
+        reconciliation = SpotDesk()
+        reconciliation._agents, reconciliation._loaded = {"mexc": spot}, True
+        self.desk.reconcile_ladder = reconciliation.reconcile_ladder
         self.key = ("chat-ladder-live",)
         self.desk.balances["SOL"] = "100"
         self.desk.balances["USDT"] = "10000"

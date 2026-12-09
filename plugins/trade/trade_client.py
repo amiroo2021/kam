@@ -6,49 +6,46 @@ added beside it. Neither path is installed in production by this module.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 
 class InProcessTradeClient:
     """Delegate to the existing desks. Does not add a second engine."""
 
-    def __init__(self, perp: Any, spot: Any = None) -> None:
-        self.perp = perp
-        self.spot = spot
+    def __init__(self, perp: Any, spot: Any = None, *, desk="perp") -> None:
+        if desk not in ("perp", "spot") or (desk == "spot" and spot is None):
+            raise ValueError("unknown or unavailable desk")
+        self.desk = desk
+        self._bound = spot if desk == "spot" else perp
 
-    def __getattr__(self, name: str):
-        return getattr(self.perp, name)
+    def list_exchanges(self):
+        return self._bound.list_exchanges()
 
-    def list_exchanges(self, desk: str = "perp"):
-        return self._desk(desk).list_exchanges()
+    def list_accounts(self, exchange):
+        return self._bound.list_accounts(exchange)
 
-    def list_accounts(self, exchange: str, desk: str = "perp"):
-        return self._desk(desk).list_accounts(exchange)
+    def capabilities(self, exchange):
+        return self._bound.capabilities(exchange)
 
-    def capabilities(self, exchange: str, desk: str = "perp"):
-        return self._desk(desk).capabilities(exchange)
+    def ladder_max_orders_per_instrument(self, exchange):
+        return self._bound.ladder_max_orders_per_instrument(exchange)
 
-    def ladder_max_orders_per_instrument(self, exchange: str, desk: str = "perp"):
-        return self._desk(desk).ladder_max_orders_per_instrument(exchange)
+    def plan_ladder(self, request):
+        return self._bound.plan_ladder(request)
 
-    def plan_ladder(self, request: dict, desk: str = "spot"):
-        return self._desk(desk).plan_ladder(request)
-
-    def execute(self, request: dict, desk: str = "perp"):
-        return self._desk(desk).execute(request)
-
-    def _desk(self, desk: str):
-        if desk == "spot":
-            if self.spot is None:
-                raise RuntimeError("spot desk is not configured")
-            return self.spot
-        return self.perp
+    def execute(self, request):
+        if request.get("desk", self.desk) != self.desk:
+            raise RuntimeError("request desk does not match client")
+        return self._bound.execute(request)
 
 
 class SocketTradeClient:
     """Talk to the one backend. A dropped call queries the operation id."""
 
-    def __init__(self, socket_path, token_path, timeout_s: float = 2) -> None:
+    def __init__(self, socket_path, token_path, timeout_s: float = 2, *, desk="perp") -> None:
+        if desk not in ("perp", "spot"):
+            raise ValueError("unknown desk")
+        self.desk = desk
         self.socket_path = str(socket_path)
         self.token_path = Path(token_path)
         self.timeout_s = timeout_s
@@ -57,45 +54,67 @@ class SocketTradeClient:
     def token(self) -> str:
         return self.token_path.read_text(encoding="utf-8").strip()
 
-    def execute(self, request: dict, desk: str = "perp"):
-        operation_id = str(request.get("operation_id") or "")
-        if not operation_id:
-            import uuid
-            operation_id = uuid.uuid4().hex
-            request = dict(request)
-            request["operation_id"] = operation_id
+    def register_preview(self, request: dict):
+        operation_id = request.get("operation_id")
+        if not operation_id or request.get("desk") != self.desk:
+            raise RuntimeError("preview operation_id and matching desk required")
+        reply = self._roundtrip({"token": self.token, "method": "register_preview", "desk": self.desk,
+                                 "operation_id": operation_id, "request": request})
+        if not reply.get("ok"):
+            raise RuntimeError(reply.get("error") or "preview registration failed")
+        return operation_id
+
+    def execute(self, request: dict):
+        import uuid
+        import time
+        from .execution_owner import READ_OPERATIONS
+        from .trade_rpc import response_from_wire
+        from .canonical import CanonicalResponse
+
+        write = request.get("operation") not in READ_OPERATIONS
+        operation_id = request.get("operation_id")
+        if write and not operation_id:
+            raise RuntimeError("write requires a preexisting preview operation_id")
+        if (write or "desk" in request) and request.get("desk") != self.desk:
+            raise RuntimeError("request desk does not match client")
+        operation_id = operation_id or uuid.uuid4().hex
         callback = request.get("on_progress")
-        body = {
-            "token": self.token,
-            "method": "execute",
-            "desk": desk,
-            "operation_id": operation_id,
-            "confirmed": bool(request.get("confirmed")),
-            "request": {k: v for k, v in request.items() if k not in {"operation_id", "confirmed", "on_progress"}},
-        }
+        body = {"token": self.token, "method": "execute", "desk": self.desk,
+                "operation_id": operation_id, "confirmed": request.get("confirmed", False),
+                "request": {k: v for k, v in request.items() if k != "on_progress"}}
         poller = self._start_progress_poll(operation_id, callback)
         try:
-            reply = self._roundtrip(body)
-        except (TimeoutError, ConnectionError, OSError):
-            if not operation_id:
-                raise
-            reply = self.status(operation_id)
+            try:
+                reply = self._roundtrip(body)
+            except (OSError, ValueError):
+                # The submit may have reached the backend. Only read its receipt.
+                reply = self._recover_status(operation_id)
+            if callable(callback):
+                deadline = time.monotonic() + 300
+                while reply.get("state") in {"running", "pending"} and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                    reply = self._recover_status(operation_id)
         finally:
             self._stop_progress_poll(poller, callback, operation_id)
-        if not reply.get("ok") and reply.get("error"):
-            raise RuntimeError(reply["error"])
-        result = reply.get("result")
-        if result is None:
-            from plugins.trade.canonical import CanonicalResponse
-            return CanonicalResponse(
-                success=False,
-                operation=str(request.get("operation") or ""),
-                exchange=str(request.get("exchange") or ""),
-                account=str(request.get("account") or ""),
-                data={"state": reply.get("state"), "operation_id": operation_id},
-            )
-        from plugins.trade.trade_backend import _response_from_dict
-        return _response_from_dict(result)
+        if not reply.get("ok"):
+            raise RuntimeError(reply.get("error") or "backend rejected request")
+        state = reply.get("state")
+        if state not in {"ambiguous", "running", "unknown", "pending"} and reply.get("result") is not None:
+            return response_from_wire(reply["result"])
+        result = (response_from_wire(reply["result"]) if reply.get("result") is not None else
+                  CanonicalResponse(False, str(request.get("operation") or ""),
+                                    str(request.get("exchange") or ""), str(request.get("account") or "")))
+        from dataclasses import replace
+        return replace(result, success=False, data=dict(result.data or {}, state=state or "unknown", operation_id=operation_id))
+
+    def _recover_status(self, operation_id):
+        try:
+            row = self.status(operation_id)
+            if row.get("ok") and row.get("state") != "preview":
+                return row
+        except (OSError, ValueError):
+            pass
+        return {"ok": True, "state": "unknown", "operation_id": operation_id}
 
     def _start_progress_poll(self, operation_id: str, callback):
         if not operation_id or not callable(callback):
@@ -113,7 +132,7 @@ class SocketTradeClient:
                     time.sleep(0.02)
                     continue
                 self._emit_new(callback, row.get("events") or [], seen)
-                if row.get("state") in {"complete", "ambiguous"}:
+                if row.get("state") not in {None, "preview", "running", "pending"}:
                     return
                 time.sleep(0.02)
 
@@ -127,7 +146,7 @@ class SocketTradeClient:
         stop, thread, seen = poller
         stop.set()
         thread.join(timeout=0.5)
-        if not callable(callback):
+        if thread.is_alive() or not callable(callback):
             return
         try:
             row = self.status(operation_id)
@@ -139,33 +158,60 @@ class SocketTradeClient:
     def _emit_new(callback, events, seen) -> None:
         for event in events[seen["n"]:]:
             if event.get("kind") in {"progress", "milestone"} or event.get("milestone") or event.get("phase"):
-                callback(event)
+                try:
+                    callback(event)
+                except Exception:
+                    pass  # Presentation failures cannot change the committed result.
         seen["n"] = len(events)
 
     def status(self, operation_id: str) -> dict:
-        return self._roundtrip({"token": self.token, "method": "status", "operation_id": operation_id})
+        row = self._roundtrip({"token": self.token, "method": "status", "operation_id": operation_id, "desk": self.desk})
+        if row.get("desk", self.desk) != self.desk:
+            return {"ok": False, "error": "unknown operation", "operation_id": operation_id}
+        return row
 
-    def call(self, name: str, *args, desk: str = "perp", **kwargs):
-        reply = self._roundtrip({
-            "token": self.token,
-            "method": "call",
-            "desk": desk,
-            "name": name,
-            "args": list(args),
-            "kwargs": kwargs,
-        })
+    def _read(self, name, *args):
+        from .trade_rpc import encode_value, decode_result
+        reply = self._roundtrip({"token": self.token, "method": "call", "desk": self.desk,
+                                 "name": name, "args": encode_value(list(args))})
         if not reply.get("ok"):
-            raise RuntimeError(reply.get("error") or "call failed")
-        return reply.get("result")
+            if reply.get("invalid_plan"):
+                raise ValueError(reply["error"])
+            raise RuntimeError(reply.get("error") or "read failed")
+        return decode_result(name, reply["result"])
 
-    def list_exchanges(self, desk: str = "perp"):
-        return self.call("list_exchanges", desk=desk)
+    def list_exchanges(self):
+        return self._read("list_exchanges")
 
-    def list_accounts(self, exchange: str, desk: str = "perp"):
-        return self.call("list_accounts", exchange, desk=desk)
+    def list_accounts(self, exchange):
+        return self._read("list_accounts", exchange)
 
-    def capabilities(self, exchange: str, desk: str = "perp"):
-        return self.call("capabilities", exchange, desk=desk)
+    def capabilities(self, exchange):
+        return self._read("capabilities", exchange)
+
+    def ladder_max_orders_per_instrument(self, exchange):
+        return self._read("ladder_max_orders_per_instrument", exchange)
+
+    def plan_ladder(self, request):
+        return self._read("plan_ladder", request)
+
+    def plan_protection(self, **kwargs):
+        return self._read("plan_protection", kwargs)
+
+    def progress_capability(self, exchange):
+        return self._read("progress_capability", exchange)
+
+    def reconcile_ladder(self, exchange, account, symbol, execution_id):
+        return self._read("reconcile_ladder", exchange, account, symbol, execution_id)
+
+    def reconcile_orders(self, exchange, account, symbol, scope):
+        return self._read("reconcile_orders", exchange, account, symbol, scope)
+
+    def preview_price(self, exchange, price, size_decimals):
+        return self._read("preview_price", exchange, price, size_decimals)
+
+    def preview_ladder_children(self, exchange, params):
+        return self._read("preview_ladder_children", exchange, params)
 
     def health(self) -> dict:
         reply = self._roundtrip({"token": self.token, "method": "health"})
@@ -176,31 +222,35 @@ class SocketTradeClient:
     def _roundtrip(self, body: dict) -> dict:
         import json
         import socket
-        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        conn.settimeout(self.timeout_s)
-        conn.connect(self.socket_path)
-        conn.sendall((json.dumps(body) + "\n").encode())
-        raw = b""
-        while b"\n" not in raw:
-            chunk = conn.recv(65536)
-            if not chunk:
-                break
-            raw += chunk
-        conn.close()
-        if not raw:
-            raise ConnectionError("empty reply")
-        return json.loads(raw.split(b"\n", 1)[0].decode())
+        from decimal import Decimal
+        def decimal_string(value):
+            if isinstance(value, Decimal):
+                return str(value)
+            raise TypeError("unsupported request value")
+        wire = json.dumps(body, default=decimal_string, allow_nan=False).encode() + b"\n"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(self.timeout_s)
+            conn.connect(self.socket_path)
+            conn.sendall(wire)
+            with conn.makefile("rb") as stream:
+                raw = stream.readline()
+        if not raw.endswith(b"\n"):
+            raise ConnectionError("incomplete backend reply")
+        return json.loads(raw)
 
 
-def frontend_client(name: str, perp, spot=None):
+def frontend_client(name: str, perp, spot=None, *, desk="perp"):
     """One client per frontend. Default is the shared in-process desk."""
     import os
     socket_path = os.environ.get("TRADE_BACKEND_SOCKET", "").strip()
     if not socket_path:
-        return perp
+        return spot if desk == "spot" and spot is not None else perp
     token_path = os.environ.get("TRADE_BACKEND_TOKEN", "")
     if not token_path:
         raise RuntimeError(f"{name} backend socket is set but no token path is configured")
-    return SocketTradeClient(socket_path, token_path)
+    from .trade_runtime_identity import attest_frontend
+    client = SocketTradeClient(socket_path, token_path, desk=desk)
+    attest_frontend(name, client)
+    return client
 
 

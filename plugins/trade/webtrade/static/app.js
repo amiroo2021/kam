@@ -1728,6 +1728,7 @@
     $("previewError").hidden = true;
     const snap = accountKey();
     const previewId = activePreview.id;
+    window.tradeReceipts?.watch(activePreview.data.operation_id);
     try {
       const { data } = await apiPost("/api/trade/execute", { preview_id: previewId });
       if (snap !== accountKey()) {

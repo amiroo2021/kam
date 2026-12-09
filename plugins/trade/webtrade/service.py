@@ -838,12 +838,9 @@ class WebTradeService:
         px_inc, _ = self._meta_increments(resolved)
         if str(exchange).lower() == "hyperliquid":
             try:
-                from ..agents.x_hyperliquid_agent import _normalize_hyperliquid_order_price
-
-                # szDecimals is size precision; HL price normalizer still needs it.
                 inst = resolved.get("instrument") or {}
                 sz_decimals = inst.get("size_decimals") or inst.get("sz_decimals")
-                return _normalize_hyperliquid_order_price(price, sz_decimals)
+                return self.desk.preview_price(exchange, price, sz_decimals)
             except Exception:
                 pass
         return quantize_to_increment(price, px_inc)
@@ -1007,51 +1004,15 @@ class WebTradeService:
         # Hyperliquid uses specialized price normalizer for each step.
         if str(exchange).lower() == "hyperliquid":
             try:
-                from ..agents.x_hyperliquid_agent import (
-                    _build_ladder_order_requests,
-                    _candidate_sz_decimals,
-                    _decimal_from_request,
-                )
-
-                # Prefer agent builder so children match Telegram exactly.
                 inst = resolved.get("instrument") or {}
-                # Build a candidate-like dict for sz decimals
-                candidate = {
-                    "public_symbol": native,
-                    "size_increment": str(sz_inc),
-                    "szDecimals": inst.get("sz_decimals") or inst.get("size_decimals"),
-                }
-                sz_decimals = None
-                try:
-                    from ..agents import x_hyperliquid_agent as hl
-
-                    # Use public builder with HL price rules when possible
-                    order_requests, submitted = _build_ladder_order_requests(
-                        symbol=native,
-                        side=side_n,
-                        distribution=dist,
-                        order_count=n,
-                        total_volume=tv,
-                        start_price=sp,
-                        end_price=ep,
-                        sz_decimals=candidate.get("szDecimals"),
-                        size_increment=sz_inc,
-                    )
-                    children = [
-                        {
-                            "price": format((_decimal_from_request(r.get("limit_px")) or Decimal("0")).normalize(), "f"),
-                            "size": format((_decimal_from_request(r.get("sz")) or Decimal("0")).normalize(), "f"),
-                        }
-                        for r in order_requests
-                    ]
-                    submitted_vol = submitted
-                    vwap = ladder_vwap(children)
-                except ValueError as exc:
-                    code = str(exc) or "INVALID_LADDER_REQUEST"
-                    return {
-                        "success": False,
-                        "error": {"code": code, "message": code.replace("_", " ").title()},
-                    }
+                children, submitted_vol, vwap = self.desk.preview_ladder_children(exchange, dict(
+                    symbol=native, side=side_n, distribution=dist, order_count=n, total_volume=tv,
+                    start_price=sp, end_price=ep, sz_decimals=inst.get("sz_decimals") or inst.get("size_decimals"),
+                    size_increment=sz_inc,
+                ))
+            except ValueError as exc:
+                code = str(exc) or "INVALID_LADDER_REQUEST"
+                return {"success": False, "error": {"code": code, "message": code.replace("_", " ").title()}}
             except Exception:
                 try:
                     children, submitted_vol, vwap = build_ladder_children(

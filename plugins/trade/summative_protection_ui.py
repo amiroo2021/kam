@@ -282,13 +282,14 @@ def build_plan(state: Any, desk: Any = None) -> ProtectionPlan:
         candidates = [
             c for c in candidates if f"{c.exchange}/{c.account}" in allowed
         ]
-    plan = protection.build_plan(
+    planner = getattr(desk, "plan_protection", protection.build_plan)
+    plan = planner(
         operation=operation,
         instrument_key=instrument,
         direction=direction,
         price=price,
         candidates=candidates,
-        eligible_exchanges=ELIGIBLE_EXCHANGES.keys(),
+        eligible_exchanges=list(ELIGIBLE_EXCHANGES),
         coverage_incomplete=coverage_incomplete(state),
     )
 

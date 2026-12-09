@@ -11,6 +11,8 @@ from fastapi import Body, FastAPI, Form, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from starlette.concurrency import run_in_threadpool
+from ..web_receipts import operation_status, receipt_script
 from .auth import LoginRateLimiter, SessionManager
 from .config import TradeMenuConfig, TradeMenuConfigError, load_config
 from .marketdata import SUPPORTED_TFS, fetch_candles
@@ -217,6 +219,15 @@ def create_app(
             _set_session_cookies(resp, token, csrf)
             return resp
         return JSONResponse({"success": True, "authenticated": True, "csrf": csrf, "rotated": False})
+
+    app.get("/operation-receipts.js")(receipt_script)
+
+    @app.get("/api/operations/{operation_id}")
+    def api_operation_status(request: Request, operation_id: str):
+        denied = _require_auth(request)
+        if denied:
+            return denied
+        return operation_status(svc.desk, operation_id)
 
     @app.get("/api/exchanges")
     async def api_exchanges(request: Request) -> JSONResponse:
@@ -455,7 +466,7 @@ def create_app(
         if denied:
             return denied
         body = await _read_json(request)
-        out = svc.execute_preview(str(body.get("preview_id") or ""))
+        out = await run_in_threadpool(svc.execute_preview, str(body.get("preview_id") or ""))
         return JSONResponse(out, status_code=200 if out.get("success") else 400)
 
     return app

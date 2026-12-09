@@ -10,6 +10,8 @@ from fastapi import Depends, FastAPI, Form, Header, HTTPException, Query, Reques
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from starlette.concurrency import run_in_threadpool
+from ..web_receipts import operation_status, receipt_script
 from .auth import LoginRateLimiter, SessionManager
 from .config import WebTrade2Config
 from .phase2 import WebTrade2Phase2Service
@@ -121,6 +123,12 @@ def create_app(
         response.delete_cookie(cfg.csrf_cookie_name)
         return response
 
+    app.get("/operation-receipts.js")(receipt_script)
+
+    @app.get("/api/operations/{operation_id}")
+    def api_operation_status(operation_id: str, _: str = Depends(require_auth)):
+        return operation_status(svc.desk, operation_id)
+
     @app.get("/api/exchanges")
     def api_exchanges(_: str = Depends(require_auth)) -> dict:
         return svc.exchanges()
@@ -231,7 +239,7 @@ def create_app(
     @app.post("/api/trade/execute")
     async def api_trade_execute(request: Request, _: str = Depends(require_csrf)) -> JSONResponse:
         body = await _read_json(request)
-        out = p2.execute_preview(str(body.get("preview_id") or ""))
+        out = await run_in_threadpool(p2.execute_preview, str(body.get("preview_id") or ""))
         return _send(out)
 
     @app.post("/api/position/set_tp")

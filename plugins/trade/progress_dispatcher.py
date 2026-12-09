@@ -109,14 +109,17 @@ async def dispatch_ladder_progress(
             pass
 
     # ── 4. initial frame ──
-    initial_count = _int_count(state.ladder.get("order_count"))
+    initial_count = _int_count(state.ladder.get("order_count") or getattr(state, "ladder_order_count", None))
     initial_volume = str(
         state.ladder.get("quantized_total_volume")
         or state.ladder.get("total_volume")
+        or getattr(state, "ladder_total_qty", None)
         or (state.ladder.get("incomplete") or {}).get("requested_volume")
         or "0"
     )
-    initial_symbol = str(state.ladder.get("symbol") or state.symbol or "BTC")
+    initial_symbol = str(state.ladder.get("symbol") or getattr(state, "symbol", None)
+                         or (getattr(state, "selected_instrument", None) or {}).get("symbol") or "BTC")
+    prefix = getattr(wizard, "callback_prefix", "trade")
 
     vmode = verify_mode or "ack"
     initial_payload = progress_payload(
@@ -216,7 +219,7 @@ async def dispatch_ladder_progress(
                     continue
                 button_row.append(
                     InlineKeyboardButton(
-                        label, callback_data=f"trade:{suffix_data}"
+                        label, callback_data=f"{prefix}:{suffix_data}"
                     )
                 )
             if button_row:
@@ -235,6 +238,8 @@ async def dispatch_ladder_progress(
                 chat_id = _chat_id_from_message(query_message)
                 if chat_id is not None:
                     metadata = _metadata_from_message(query_message)
+                    if prefix == "tradespot":
+                        from .tradespot_wizard import _send_screen
                     await _send_screen(adapter, str(chat_id), screen, metadata=metadata)
 
     asyncio.create_task(_job())
@@ -254,46 +259,9 @@ def _int_count(v: Any) -> int:
 def _read_capability(
     wizard: Any, exchange: str
 ) -> Tuple[Optional[str], Optional[str]]:
-    """Read AGENT_LADDER_PROGRESS_MODE and AGENT_LADDER_VERIFY_MODE from
-    the agent module identified by ``exchange``.
-
-    Returns (mode: str | None, verify_mode: str | None). Both None means
-    "not supported — fall back to static message."
-    """
-    desk = getattr(wizard, "_desk", None)
-    if desk is None:
-        return None, None
-    # Both desks load agents lazily; the registry is empty until loaded.
-    ensure = getattr(desk, "_ensure_loaded", None)
-    if callable(ensure):
-        try:
-            ensure()
-        except Exception:  # noqa: BLE001 - fall back to the static message
-            return None, None
-    registry = getattr(desk, "_agents", None) or {}
-    entry = registry.get(exchange)
-    if entry is None:
-        return None, None
-    # Production desks store the loaded agent MODULE directly; wrapper objects
-    # (``_agent_module`` / ``module``) are also accepted.
-    if hasattr(entry, "AGENT_LADDER_PROGRESS_MODE") or hasattr(entry, "capabilities"):
-        mod = entry
-    else:
-        mod = getattr(entry, "_agent_module", None) or getattr(entry, "module", None)
-    if mod is None:
-        return None, None
-    mode = getattr(mod, "AGENT_LADDER_PROGRESS_MODE", None)
-    if not mode or mode == "none":
-        return None, None
-    # Only agents that actually register the ``ladder`` capability can emit
-    # ladder progress; a stale mode flag on a non-ladder agent must not
-    # activate the pump.
-    cap_fn = getattr(mod, "capabilities", None)
+    """Ask the selected desk; a socket client has no local agent registry."""
     try:
-        caps = [str(c) for c in (cap_fn() if callable(cap_fn) else [])]
-    except Exception:  # noqa: BLE001
+        mode, verification = wizard._desk.progress_capability(exchange)
+        return mode, verification
+    except Exception:
         return None, None
-    if "ladder" not in caps:
-        return None, None
-    verify = getattr(mod, "AGENT_LADDER_VERIFY_MODE", "ack")
-    return str(mode), str(verify)

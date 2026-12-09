@@ -278,6 +278,8 @@ class SpotWizardState:
     cancel_side: Optional[str] = None
     cancel_symbol: Optional[str] = None
     cancel_pair: Optional[str] = None
+    # Separate ephemeral pump state; never included in the preview.
+    ladder: Dict[str, Any] = field(default_factory=dict)
     # Ladder state
     ladder_side: Optional[str] = None
     ladder_total_qty: Optional[str] = None
@@ -297,10 +299,11 @@ class TradeSpotWizard:
     # Test-only escape hatch: when True, the wizard renders the Ladder action
     # button even if the agent does not advertise the `ladder` capability.
     # Production keeps the agent cap off, so the button is hidden by default.
+    callback_prefix = "tradespot"
     _ladder_preview_only: bool = False
 
     def __init__(self, spotdesk: Optional[SpotDesk] = None) -> None:
-        self._desk = spotdesk or frontend_client("telegram", get_spotdesk())
+        self._desk = spotdesk or frontend_client("telegram", get_spotdesk(), desk="spot")
         self._states: Dict[Tuple[Any, ...], SpotWizardState] = {}
 
     def _state_for(self, chat_key: Tuple[Any, ...]) -> SpotWizardState:
@@ -1276,13 +1279,12 @@ class TradeSpotWizard:
             or ""
         )
         which = suffix[len("ladder_reconcile:") :].strip()
-        desk = getattr(self, "_spotdesk", None) or getattr(self, "spotdesk", None)
         try:
             if which == "open_orders":
-                rows = self._reconcile_open_orders(state.exchange or "", symbol)
+                rows = self._desk.reconcile_orders(state.exchange, state.account, symbol, "open_orders")
                 body = self._format_reconcile_open_orders(symbol, rows)
             elif which == "all_orders":
-                rows = self._reconcile_all_orders(state.exchange or "", symbol)
+                rows = self._desk.reconcile_orders(state.exchange, state.account, symbol, "all_orders")
                 body = self._format_reconcile_all_orders(symbol, rows, state)
             elif which == "by_execution_id":
                 body = self._reconcile_by_execution_id(state, symbol)
@@ -1315,61 +1317,12 @@ class TradeSpotWizard:
                 "No execution_id is stored for this ladder. "
                 "Use 📂 Reconcile Open Orders or 📜 Reconcile All Orders."
             )
-        # Read the durable record directly so we know the EXACT original
-        # expected client_order_ids (not derived from the current state).
-        try:
-            agent = self._spot_agent_instance(getattr(state, "exchange", ""))
-            loader = getattr(agent, "_ladder_load_record", None)
-            if not callable(loader):
-                return "🟦 Reconcile Ladder\n\nThis exchange does not expose ladder reconciliation."
-        except Exception as exc:  # noqa: BLE001
-            return f"🟦 Reconcile Ladder\n\nagent not importable: {exc}"
-        rec = None
-        load_err = None
-        try:
-            rec = loader(state.account, execution_id)
-        except Exception as exc:  # noqa: BLE001
-            load_err = str(exc)
-        if rec is None:
-            return (
-                f"🟦 Reconcile Ladder\n\n"
-                f"No durable record for execution_id={execution_id} "
-                f"({load_err or 'missing'}).\n\n"
-                f"Use 📂 Reconcile Open Orders or 📜 Reconcile All Orders."
-            )
-        expected = [
-            str(c.get("client_order_id") or "")
-            for c in (rec.get("children") or [])
-            if isinstance(c, dict)
-        ]
-        if not expected:
-            return (
-                f"🟦 Reconcile Ladder\n\n"
-                f"Execution {execution_id} has no children on record."
-            )
-        # Call the read-only bridge execute() op to keep the dispatcher
-        # path identical to all other reads. NO POST/DELETE.
-        try:
-            resp = self._desk.execute({
-                "operation": "ladder_reconcile",
-                "exchange": state.exchange,
-                "account": state.account,
-                "symbol": symbol,
-                "execution_id": execution_id,
-                "expected_client_order_ids": expected,
-            })
-        except Exception as exc:  # noqa: BLE001
-            return f"🟦 Reconcile Ladder\n\nreconcile failed: {exc}"
-        if not getattr(resp, "success", False):
-            return (
-                f"🟦 Reconcile Ladder\n\n"
-                f"reconcile failed: {getattr(resp, 'error', None) or resp}"
-            )
-        summary = (resp.data or {}).get("summary") or {}
+        rec = self._desk.reconcile_ladder(state.exchange, state.account, symbol, execution_id)
+        summary = rec["summary"]
         head = (
             f"🟦 {symbol} {rec.get('side') or ''}\n"
             f"Execution: {execution_id}\n\n"
-            f"Expected: {len(expected)}\n"
+            f"Expected: {rec['expected']}\n"
             f"Open: {summary.get('FOUND_OPEN', 0)}\n"
             f"Filled: {summary.get('FOUND_FILLED', 0)}\n"
             f"Canceled: {summary.get('FOUND_CANCELED', 0)}\n"
@@ -1384,33 +1337,6 @@ class TradeSpotWizard:
             )
         return head
 
-    def _reconcile_open_orders(self, exchange: str, symbol: str) -> List[Dict[str, Any]]:
-        """GET /api/v3/openOrders?symbol=<sym> via the spot agent's read path.
-        Returns a list of dicts (possibly empty). No POST/DELETE ever issued.
-        """
-        agent = self._spot_agent_instance(exchange)
-        if agent is None:
-            return []
-        return agent.open_orders(symbol=symbol)
-
-    def _reconcile_all_orders(self, exchange: str, symbol: str) -> List[Dict[str, Any]]:
-        """GET /api/v3/allOrders?symbol=<sym> via the spot agent's read path."""
-        agent = self._spot_agent_instance(exchange)
-        if agent is None:
-            return []
-        return agent.all_orders(symbol=symbol)
-
-    def _spot_agent_instance(self, exchange: str):
-        """Best-effort lookup of the selected generic spot adapter."""
-        getter = getattr(self._desk, "agent_for", None)
-        if callable(getter):
-            return getter(exchange)
-        try:
-            import importlib
-            return importlib.import_module(f"plugins.trade.agents.x_{exchange}_agent_spot")
-        except Exception:
-            return None
-
     def _format_reconcile_open_orders(self, symbol: str, rows: List[Dict[str, Any]]) -> str:
         if not rows:
             return (
@@ -1420,9 +1346,9 @@ class TradeSpotWizard:
         head = f"🟦 Reconcile Open Orders\n\n{symbol}: {len(rows)} live open orders\n\n"
         body_lines: List[str] = []
         for r in rows[:10]:
-            cid = r.get("clientOrderId") or r.get("origClientOrderId") or "—"
+            cid = r.get("clientOrderId") or r.get("origClientOrderId") or r.get("client_order_id") or "—"
             price = r.get("price") or "—"
-            qty = r.get("origQty") or r.get("quantity") or "—"
+            qty = r.get("origQty") or r.get("orig_qty") or r.get("quantity") or "—"
             side = r.get("side") or "—"
             status = r.get("status") or "—"
             body_lines.append(
