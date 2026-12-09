@@ -5357,7 +5357,8 @@ async def handle_trade_command(adapter: Any, msg: Any) -> bool:
         cmd_name = first.lstrip("/").split("@", 1)[0].lower()
         if cmd_name != "trade":
             return False
-        chat_key = _chat_key_from_message(msg)
+        from .confirmation import telegram_actor_key
+        chat_key = telegram_actor_key(_WIZARD, _chat_key_from_message(msg), getattr(msg, "from_user", None))
         metadata = _metadata_from_message(msg)
         screen = _WIZARD.open(chat_key)
         chat_id = _chat_id_from_message(msg)
@@ -6321,19 +6322,19 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
         if suffix.startswith("trade:"):
             suffix = suffix[len("trade:"):]
         query_message = getattr(query, "message", None)
-        chat_key = _chat_key_from_message(query_message)
+        from .confirmation import telegram_actor_key
+        chat_key = telegram_actor_key(_WIZARD, _chat_key_from_message(query_message), getattr(query, "from_user", None))
 
         # Ack early so Telegram does not show a stuck spinner while a
         # multi-minute ladder runs off the event loop.
+        from .confirmation import route_telegram_preview, display_telegram_preview
+        consumed, query = await route_telegram_preview(query, "trade", suffix, _WIZARD, chat_key)
+        if consumed:
+            return
         try:
             await query.answer()
         except Exception:
             pass
-
-        if suffix.startswith("receipt:"):
-            from .confirmation import follow_displayed_receipt
-            if await follow_displayed_receipt(query, "trade", suffix, _WIZARD._desk):
-                return
 
         # Summative Report entry → stream progress immediately instead of
         # blocking on the full snapshot.  Every other suffix uses the
@@ -6385,6 +6386,8 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
         # NEVER call sync desk/exchange I/O on the gateway event-loop
         # thread — watchdog liveness probes will fail (exit 75).
         screen = await asyncio.to_thread(_WIZARD.handle_callback, chat_key, suffix)
+        if await display_telegram_preview("trade", screen, _WIZARD, chat_key, query=query):
+            return
         # Build the inline keyboard for the new screen.
         from plugins.platforms.telegram.adapter import (
             InlineKeyboardButton,
@@ -6434,12 +6437,16 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
 async def handle_trade_text(adapter: Any, msg: Any) -> bool:
     """Handle free-text input for wizard states that explicitly await it."""
     try:
-        chat_key = _chat_key_from_message(msg)
+        from .confirmation import telegram_actor_key
+        chat_key = telegram_actor_key(_WIZARD, _chat_key_from_message(msg), getattr(msg, "from_user", None))
         text = getattr(msg, "text", "") or ""
         # Off-loop: free-text steps can still trigger exchange I/O.
         screen = await asyncio.to_thread(_WIZARD.handle_text, chat_key, text)
         if screen is None:
             return False
+        from .confirmation import display_telegram_preview
+        if await display_telegram_preview("trade", screen, _WIZARD, chat_key, source=msg):
+            return True
         chat_id = _chat_id_from_message(msg)
         if chat_id is None:
             logger.warning("trade wizard: cannot determine chat_id for text input")

@@ -2724,7 +2724,8 @@ async def handle_tradespot_command(adapter: Any, msg: Any) -> bool:
         cmd_name = first.lstrip("/").split("@", 1)[0].lower()
         if cmd_name != "tradespot":
             return False
-        chat_key = _chat_key_from_message(msg)
+        from .confirmation import telegram_actor_key
+        chat_key = telegram_actor_key(_WIZARD, _chat_key_from_message(msg), getattr(msg, "from_user", None))
         chat_id = _chat_id_from_message(msg)
         if chat_id is None:
             logger.warning("tradespot wizard: cannot determine chat_id; skipping")
@@ -2741,16 +2742,16 @@ async def handle_tradespot_callback(adapter: Any, query: Any, data: str) -> None
     try:
         suffix = data[len("tradespot:") :] if data.startswith("tradespot:") else data
         query_message = getattr(query, "message", None)
-        chat_key = _chat_key_from_message(query_message)
+        from .confirmation import telegram_actor_key
+        chat_key = telegram_actor_key(_WIZARD, _chat_key_from_message(query_message), getattr(query, "from_user", None))
+        from .confirmation import route_telegram_preview, display_telegram_preview
+        consumed, query = await route_telegram_preview(query, "tradespot", suffix, _WIZARD, chat_key)
+        if consumed:
+            return
         try:
             await query.answer()
         except Exception:
             pass
-
-        if suffix.startswith("receipt:"):
-            from .confirmation import follow_displayed_receipt
-            if await follow_displayed_receipt(query, "tradespot", suffix, _WIZARD._desk):
-                return
 
         # ── universal ladder progress (Phase D) ──
         if suffix.startswith("ladder_confirm:"):
@@ -2764,6 +2765,8 @@ async def handle_tradespot_callback(adapter: Any, query: Any, data: str) -> None
                 pass
 
         screen = await asyncio.to_thread(_WIZARD.handle_callback, chat_key, suffix)
+        if await display_telegram_preview("tradespot", screen, _WIZARD, chat_key, query=query):
+            return
         from plugins.platforms.telegram.adapter import (  # type: ignore[import-not-found]
             InlineKeyboardButton,
             InlineKeyboardMarkup,
@@ -2796,9 +2799,14 @@ async def handle_tradespot_callback(adapter: Any, query: Any, data: str) -> None
 
 async def handle_tradespot_text(adapter: Any, msg: Any) -> bool:
     try:
-        screen = await asyncio.to_thread(_WIZARD.handle_text, _chat_key_from_message(msg), getattr(msg, "text", "") or "")
+        from .confirmation import telegram_actor_key
+        chat_key = telegram_actor_key(_WIZARD, _chat_key_from_message(msg), getattr(msg, "from_user", None))
+        screen = await asyncio.to_thread(_WIZARD.handle_text, chat_key, getattr(msg, "text", "") or "")
         if screen is None:
             return False
+        from .confirmation import display_telegram_preview
+        if await display_telegram_preview("tradespot", screen, _WIZARD, chat_key, source=msg):
+            return True
         chat_id = _chat_id_from_message(msg)
         if chat_id is None:
             return True

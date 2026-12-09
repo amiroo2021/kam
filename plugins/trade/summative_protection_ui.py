@@ -726,13 +726,17 @@ def preview_screen(state: Any, desk: Any = None) -> ProtectionView:
     from .confirmation import confirmation_fingerprint
     from .summative_protection_exec import build_request
     register = getattr(desk, "register_preview", None)
+    receipts = []
     if callable(register):
-        for target in plan.targets:
-            register(build_request(plan, target))
+        for i, target in enumerate(plan.targets, 1):
+            request = build_request(plan, target)
+            register(request)
+            receipts.append([_b(f"Check child {i} status", "receipt:" + request["operation_id"])])
     state.report[JOB_KEY] = plan.preview_id
     state.report["protection_preview_hash"] = confirmation_fingerprint(asdict(plan))
     buttons = [
         [_b("✅ Confirm", f"{PROT_PREFIX}:confirm:{plan.preview_id}")],
+        *receipts,
         [_b("◀ Back", f"{PROT_PREFIX}:back:acct"),
          _b("🏠 Home", "sr:h"),
          _b("✕ Cancel", f"{PROT_PREFIX}:cancel")],

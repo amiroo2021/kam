@@ -257,7 +257,7 @@ def test_perp_cancel_registers_the_group_native_ids_shown_in_preview():
     assert not any(r['operation'] == 'cancel_order_group' for r in desk.requests)
 
 
-def test_restarted_telegram_handlers_follow_only_their_own_displayed_receipt(monkeypatch):
+def test_restarted_telegram_handlers_refuse_unbound_legacy_receipts(monkeypatch):
     import asyncio
     from types import SimpleNamespace as NS
     from plugins.trade import wizard, tradespot_wizard
@@ -276,7 +276,7 @@ def test_restarted_telegram_handlers_follow_only_their_own_displayed_receipt(mon
                 from_user=NS(id=12, is_bot=True), reply_markup=NS(inline_keyboard=[[NS(callback_data=data)]]))
             self.edits = []
         def get_bot(self): return NS(id=12)
-        async def answer(self): pass
+        async def answer(self, **kw): pass
         async def edit_message_text(self, **kw): self.edits.append(kw['text'])
     for mod, prefix in [(wizard, 'trade'), (tradespot_wizard, 'tradespot')]:
         desk = Observation()
@@ -286,8 +286,8 @@ def test_restarted_telegram_handlers_follow_only_their_own_displayed_receipt(mon
         data = prefix + ':receipt:' + ident
         query = Query(data)
         asyncio.run(handler(None, query, data))
-        assert 'RECONCILED_ACCEPTED' in query.edits[-1]
+        assert not query.edits and not desk.calls  # no originating principal/message binding
         query = Query(data)
         query.message.from_user.id = 88
         asyncio.run(handler(None, query, data))
-        assert desk.calls == [ident]
+        assert not desk.calls
