@@ -99,7 +99,7 @@ _PERP_MARKET_CANDIDATES_TTL_SECONDS = 60.0
 # will reject mismatches. We do require the 0x prefix and 40 hex chars.
 _WALLET_HEX_PATTERN = re.compile(r"^0x[a-fA-F0-9]{40}$")
 # ── universal progress capability (Phase B) ──
-AGENT_LADDER_PROGRESS_MODE = "sequential"
+AGENT_LADDER_PROGRESS_MODE = "batch"
 AGENT_LADDER_VERIFY_MODE = "ack"
 
 
@@ -1866,7 +1866,7 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         request,
         status="submitting", placed=0, total=len(final_requests),
         symbol=requested_symbol,
-        submission_mode="sequential",
+        submission_mode="batch",
         unsubmitted=len(final_requests),
         elapsed_seconds=max(0.0, time.monotonic() - t0),
     )
@@ -1945,8 +1945,11 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             request,
             status="acknowledged", placed=min(start + len(chunk), len(final_requests)),
             total=len(final_requests), symbol=requested_symbol,
-            submission_mode="sequential",
-            current_child=min(start + len(chunk), len(final_requests)),
+            submission_mode="batch",
+            batch=batch_index,
+            total_batches=(len(final_requests) + CANCEL_BATCH_SIZE - 1) // CANCEL_BATCH_SIZE if CANCEL_BATCH_SIZE else 0,
+            child_start=start + 1,
+            child_end=min(start + len(chunk), len(final_requests)),
             accepted=accepted_total,
             unsubmitted=len(final_requests) - min(start + len(chunk), len(final_requests)),
             elapsed_seconds=max(0.0, time.monotonic() - t0),
