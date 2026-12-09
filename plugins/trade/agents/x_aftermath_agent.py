@@ -272,6 +272,7 @@ def list_accounts() -> List[str]:
 def capabilities() -> List[str]:
     return [
         "balance",
+        "ladder_capacity",
         "positions_orders",
         "positions_management",
         "new_order",
@@ -1649,6 +1650,170 @@ def _aftermath_retry_backoff_seconds(error_text: str, attempt: int) -> float:
     return float(AFTERMATH_LADDER_RETRY_BACKOFF_SECONDS[idx])
 
 
+def _market_max_pending_orders(params: Mapping[str, Any]) -> Optional[int]:
+    """Read the per-market resting-order cap from ``marketParams``.
+
+    ``maxPendingOrders`` is the number of pending (resting) orders one account
+    may hold on a market. Returns ``None`` when the cap is absent or
+    unparseable so callers fail safe instead of assuming unlimited capacity.
+    """
+    if not isinstance(params, Mapping):
+        return None
+    raw = params.get("maxPendingOrders")
+    if raw is None:
+        return None
+    text = str(raw).strip().rstrip("n")
+    if not re.fullmatch(r"\d+", text):
+        return None
+    value = int(text)
+    return value if value >= 0 else None
+
+
+def _ladder_open_order_count(credentials: Dict[str, str], ch_id: str) -> Optional[int]:
+    """Count existing open orders (BUY and SELL) for one market/account.
+
+    Returns ``None`` when the authoritative read cannot be completed so the
+    preflight can fail safe rather than treat the count as zero.
+    """
+    try:
+        return len(_open_orders_for(credentials, ch_id))
+    except Exception:  # noqa: BLE001
+        logger.warning("Aftermath open-order count read failed", exc_info=True)
+        return None
+
+
+def _ladder_capacity_info(credentials: Dict[str, str], market: Mapping[str, Any]) -> Dict[str, Any]:
+    """Compute pending-order capacity for the selected market/account."""
+    ch_id = _ch_id(market) or _market_id(market)
+    max_pending = _market_max_pending_orders(_market_params(market))
+    existing = _ladder_open_order_count(credentials, ch_id)
+    verified = max_pending is not None and existing is not None
+    available = (max(0, max_pending - existing)) if verified else None
+    return {
+        "symbol": _market_symbol(market) or "",
+        "ch_id": ch_id,
+        "max_pending_orders": max_pending,
+        "existing_pending_orders": existing,
+        "available_slots": available,
+        "verified_capacity": verified,
+    }
+
+
+def _ladder_capacity_operation(credentials: Dict[str, str], request: Mapping[str, Any]) -> CanonicalResponse:
+    """Read-only capacity report for the wizard's order-count step."""
+    symbol = str(request.get("symbol") or "").strip()
+    if not symbol:
+        return make_failure(operation="ladder_capacity", exchange=name,
+                            account=credentials.get("account", ""),
+                            code="LADDER_CAPACITY_UNKNOWN",
+                            message="A symbol is required to query ladder capacity.")
+    try:
+        market = _find_market(credentials, symbol)
+    except Exception as exc:  # noqa: BLE001
+        return make_failure(operation="ladder_capacity", exchange=name,
+                            account=credentials.get("account", ""),
+                            code="LADDER_CAPACITY_UNKNOWN",
+                            message=_redact_credentials(str(exc), credentials))
+    info = _ladder_capacity_info(credentials, market)
+    return make_success(operation="ladder_capacity", exchange=name,
+                        account=credentials.get("account", ""), data=info)
+
+
+def _validate_ladder_pending_capacity(
+    credentials: Dict[str, str],
+    market: Mapping[str, Any],
+    count: int,
+    *,
+    existing_pending: Optional[int] = None,
+) -> Optional[CanonicalResponse]:
+    """Fail-safe pending-order capacity preflight for a ladder.
+
+    Returns a failure response when (a) the market cap cannot be read, (b) the
+    current open-order count cannot be read, or (c) the requested children plus
+    existing open orders exceed the per-market cap. Returns ``None`` when the
+    ladder fits. Never truncates, redistributes, or silently resizes.
+    """
+    ch_id = _ch_id(market) or _market_id(market)
+    max_pending = _market_max_pending_orders(_market_params(market))
+    if max_pending is None:
+        return make_failure(
+            operation="ladder", exchange=name,
+            account=credentials.get("account", ""),
+            code="LADDER_CAPACITY_UNKNOWN",
+            message=(
+                "Cannot verify Aftermath's maximum pending-order limit for this "
+                "market, so the ladder is being refused rather than risking an "
+                "on-chain rejection."
+            ),
+        )
+    existing = existing_pending if existing_pending is not None else _ladder_open_order_count(credentials, ch_id)
+    if existing is None:
+        return make_failure(
+            operation="ladder", exchange=name,
+            account=credentials.get("account", ""),
+            code="LADDER_CAPACITY_UNKNOWN",
+            message=(
+                "Cannot read the current open orders for this market, so the "
+                "ladder is being refused rather than assuming unlimited capacity."
+            ),
+        )
+    wanted = int(count)
+    if wanted <= 0:
+        return None
+    if existing + wanted > max_pending:
+        available = max(0, max_pending - existing)
+        return make_failure(
+            operation="ladder", exchange=name,
+            account=credentials.get("account", ""),
+            code="LADDER_OVER_MAX_PENDING_ORDERS",
+            message=(
+                f"A ladder of {wanted} orders would exceed Aftermath's "
+                f"{max_pending}-order limit for this market "
+                f"({existing} already open, {available} slots available). "
+                "Reduce the order count; the ladder will not be truncated or redistributed."
+            ),
+        )
+    return None
+
+
+def _build_ladder_batch_plan(
+    child_indices: Sequence[int],
+    submission_mode: str,
+    batch_size: int,
+    child_prices_q: Sequence[Decimal],
+    child_sizes_q: Sequence[Decimal],
+) -> List[Dict[str, Any]]:
+    """Build a batch plan over a (possibly resume-filtered) set of child indices.
+
+    Preserves the caller's original child indices so prices, sizes and
+    clientOrderIds are re-read from the original child lists rather than
+    regenerated or redistributed.
+    """
+    indices = list(child_indices)
+    if submission_mode == "sequential":
+        return [
+            {
+                "batch": batch_no,
+                "start_index": idx,
+                "end_index": idx,
+                "child_indices": [idx],
+                "notional_usd": str(child_prices_q[idx] * child_sizes_q[idx]),
+            }
+            for batch_no, idx in enumerate(indices, start=1)
+        ]
+    plan: List[Dict[str, Any]] = []
+    for batch_no, start in enumerate(range(0, len(indices), batch_size), start=1):
+        idxs = indices[start : start + batch_size]
+        plan.append({
+            "batch": batch_no,
+            "start_index": idxs[0],
+            "end_index": idxs[-1],
+            "child_indices": list(idxs),
+            "notional_usd": str(sum(child_prices_q[i] * child_sizes_q[i] for i in idxs)),
+        })
+    return plan
+
+
 def _aftermath_ladder_emit_progress(callback: Any, **payload: Any) -> None:
     if not callable(callback):
         return
@@ -2448,6 +2613,14 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
     )
     if capacity_error is not None:
         return capacity_error
+    resume = bool(request.get("resume"))
+    if not resume:
+        # Reject oversized ladders up front, before any child is built or
+        # submitted. Resume re-runs this against its eligible child count after
+        # restoring the persisted child states.
+        pending_capacity_error = _validate_ladder_pending_capacity(credentials, market, count)
+        if pending_capacity_error is not None:
+            return pending_capacity_error
     build_payload: Dict[str, Any] = {
         "accountId": _resolve_cap_id(credentials),
         "deallocateFreeCollateral": False,
@@ -2550,6 +2723,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
     submission_mode = _ladder_submission_mode()
     batch_size = _ladder_batch_size()
     batch_pause_seconds = _ladder_batch_pause_seconds()
+    max_pending = _market_max_pending_orders(_market_params(market))
     ladder_id = _ladder_id(request, credentials, count)
     if submission_mode == "sequential":
         batch_plan = [
@@ -2632,6 +2806,7 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
         journal_rows = _aftermath_ladder_load_journal(ladder_id)
         if journal_rows:
             restored_states = journal_rows[-1].get("child_states")
+    eligible_indices: Optional[List[int]] = None
     if resume and isinstance(restored_states, list):
         for row in restored_states:
             if not isinstance(row, dict):
@@ -2666,11 +2841,75 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
             (child_sizes_q[idx] for idx, child in enumerate(child_states) if child.get("state") == "failed"),
             Decimal("0"),
         )
+        # --- resume eligibility & safety --------------------------------
+        # Never resubmit confirmed children, never retry unknown outcomes
+        # with a new transaction, and never regenerate/redistribute the
+        # original ladder.
+        def _resume_rejection(code: str, message: str) -> CanonicalResponse:
+            rejected = make_failure(
+                operation="ladder", exchange=name, account=credentials.get("account", ""),
+                code=code, message=message,
+            )
+            object.__setattr__(rejected, "data", {
+                "requested_order_count": count,
+                "confirmed_order_count": accepted_total,
+                "unknown_order_count": sum(1 for c in child_states if c.get("state") == "unknown"),
+                "failed_order_count": sum(1 for c in child_states if c.get("state") == "failed"),
+                "unsubmitted_order_count": sum(1 for c in child_states if c.get("state") == "unsubmitted"),
+                "confirmed_volume": str(confirmed_volume),
+                "unknown_volume": str(unknown_volume),
+                "failed_volume": str(failed_volume),
+                "resume_blocked": True,
+            })
+            return rejected
+
+        if unknown_volume > 0:
+            return _resume_rejection(
+                "LADDER_RESUME_BLOCKED_UNKNOWN",
+                "Cannot resume: one or more children have unknown transaction "
+                "outcomes. Reconcile them before resuming; unknown children are "
+                "never resubmitted from newly built transactions.",
+            )
+        eligible_indices = [
+            i for i in range(count)
+            if child_states[i].get("state") in {"unsubmitted", "failed"}
+        ]
+        if not eligible_indices:
+            return _resume_rejection(
+                "LADDER_RESUME_NOTHING_TO_DO",
+                "Nothing to resume: every child is already confirmed.",
+            )
+        batch_plan = _build_ladder_batch_plan(
+            eligible_indices, submission_mode, batch_size, child_prices_q, child_sizes_q,
+        )
+        total_batches = len(batch_plan)
+        # Fresh order-capacity preflight against the eligible (not full) count.
+        cap_info = _ladder_capacity_info(credentials, market)
+        if not cap_info["verified_capacity"]:
+            return _resume_rejection(
+                "LADDER_RESUME_INSUFFICIENT_CAPACITY",
+                "Cannot resume: the market's pending-order capacity could not be verified.",
+            )
+        if int(cap_info["available_slots"]) < len(eligible_indices):
+            return _resume_rejection(
+                "LADDER_RESUME_INSUFFICIENT_CAPACITY",
+                (
+                    f"Cannot resume: {len(eligible_indices)} children remain but only "
+                    f"{cap_info['available_slots']} order slots are available "
+                    f"({cap_info['existing_pending_orders']} already open of "
+                    f"{cap_info['max_pending_orders']}). Cancel or wait for orders to "
+                    "fill before resuming."
+                ),
+            )
 
     client_order_ids = _stamp_ladder_child_client_order_ids(
         ladder_id, child_states, orders, expected_children, used_client_order_ids,
     )
-    pending_unsubmitted = sum(1 for child in child_states if child.get("state") == "unsubmitted")
+    pending_unsubmitted = (
+        len(eligible_indices)
+        if eligible_indices is not None
+        else sum(1 for child in child_states if child.get("state") == "unsubmitted")
+    )
     _emit_progress(status="gas preflight", current_child=1 if count else 0)
     gas_error = _validate_sui_direct_ladder_gas(credentials, pending_unsubmitted)
     if gas_error is not None:
@@ -2703,12 +2942,12 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
                 prior_state = str(child_states[child_index].get("state") or "unsubmitted")
                 if prior_state == "confirmed":
                     continue
-                if prior_state in {"unknown", "failed"}:
+                if prior_state == "unknown":
                     any_failed = True
                     first_error = first_error or (
-                        "Incomplete ladder has uncertain or failed children; those children were not resubmitted."
+                        "Incomplete ladder has uncertain children; they were not resubmitted."
                     )
-                    failed_stage = "submit" if prior_state == "unknown" else "build"
+                    failed_stage = "submit"
                     break
             if batch_no > 1 and batch_pause_seconds > 0:
                 _emit_progress(status="inter-batch waiting", backoff_seconds=batch_pause_seconds)
@@ -2717,6 +2956,19 @@ def _ladder(credentials: Dict[str, str], request: Mapping[str, Any]) -> Canonica
             batch_expected = [expected_children[i] for i in indices]
             effective_batch_size = 1 if submission_mode == "sequential" else batch_size
             attempted_end = indices[-1]
+            # Per-batch capacity recheck: concurrent external orders may have
+            # consumed slots since the preflight. Stop before building this
+            # batch; its children stay unsubmitted, never failed.
+            if max_pending is not None:
+                live_open_now = _ladder_open_order_count(credentials, ch_id)
+                if live_open_now is None or live_open_now + len(indices) > max_pending:
+                    any_failed = True
+                    failed_stage = "capacity"
+                    first_error = first_error or (
+                        "Aftermath pending-order capacity changed during execution; the remaining "
+                        "children were not submitted and can be resumed after slots are freed."
+                    )
+                    break
             preexisting_ids = order_ids_from_live(_open_orders_for(credentials, ch_id))
             client_order_id = ""
             if submission_mode == "sequential":
@@ -4767,6 +5019,8 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
     try:
         if operation == "balance":
             return _balance(credentials)
+        if operation == "ladder_capacity":
+            return _ladder_capacity_operation(credentials, request)
         if operation in {"positions_orders", "positions_management"}:
             return _positions_orders(credentials, operation)
         if operation == "new_order":

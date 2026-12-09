@@ -149,7 +149,7 @@ class AftermathAgentTests(unittest.TestCase):
         if path == "/api/perpetuals/accounts/positions":
             return self.native_positions_payload()
         if path == "/api/perpetuals/all-markets":
-            return {"markets": [{"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a", "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n", "lotSize": "10000n", "scalingFactor": 1e-6, "minOrderUsdValue": 1.0}}]}
+            return {"markets": [{"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a", "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n", "lotSize": "10000n", "scalingFactor": 1e-6, "minOrderUsdValue": 1.0, "maxPendingOrders": "80n"}}]}
         if path == "/api/perpetuals/markets":
             return {"markets": [{"marketId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a", "symbol": "SOL"}]}
         if path == "/api/perpetuals/markets/prices":
@@ -944,7 +944,7 @@ class AftermathAgentTests(unittest.TestCase):
                                 "tickSize": "10000n",
                                 "lotSize": "10000n",
                                 "scalingFactor": 1e-6,
-                                "minOrderUsdValue": 1.0,
+                                "minOrderUsdValue": 1.0, "maxPendingOrders": "80n",
                             },
                         }
                     ]
@@ -1007,7 +1007,7 @@ class AftermathAgentTests(unittest.TestCase):
                         {"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
                          "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n",
                                           "lotSize": "10000n", "scalingFactor": 1e-6,
-                                          "minOrderUsdValue": 1.0}}
+                                          "minOrderUsdValue": 1.0, "maxPendingOrders": "80n"}}
                     ]
                 }
             if path == "/api/ccxt/accounts":
@@ -1143,7 +1143,7 @@ class AftermathAgentTests(unittest.TestCase):
                         {"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
                          "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n",
                                           "lotSize": "10000n", "scalingFactor": 1e-6,
-                                          "minOrderUsdValue": 1.0}}
+                                          "minOrderUsdValue": 1.0, "maxPendingOrders": "80n"}}
                     ]
                 }
             if path == "/api/ccxt/accounts":
@@ -1231,7 +1231,7 @@ class AftermathAgentTests(unittest.TestCase):
                                 "tickSize": "10000n",
                                 "lotSize": "10000n",
                                 "scalingFactor": 1e-6,
-                                "minOrderUsdValue": 1.0,
+                                "minOrderUsdValue": 1.0, "maxPendingOrders": "80n",
                             },
                         }
                     ]
@@ -1335,7 +1335,7 @@ class AftermathAgentTests(unittest.TestCase):
                                 "tickSize": "10000n",
                                 "lotSize": "10000n",
                                 "scalingFactor": 1e-6,
-                                "minOrderUsdValue": 1.0,
+                                "minOrderUsdValue": 1.0, "maxPendingOrders": "80n",
                             },
                         }
                     ]
@@ -1489,7 +1489,7 @@ class AftermathAgentTests(unittest.TestCase):
                                 "tickSize": "10000n",
                                 "lotSize": "10000n",
                                 "scalingFactor": 1e-6,
-                                "minOrderUsdValue": 1.0,
+                                "minOrderUsdValue": 1.0, "maxPendingOrders": "80n",
                             },
                         }
                     ]
@@ -1572,7 +1572,7 @@ class AftermathAgentTests(unittest.TestCase):
             if path == "/api/perpetuals/all-markets":
                 return {"markets": [{"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
                                      "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n", "lotSize": "10000n",
-                                                      "scalingFactor": 1e-6, "minOrderUsdValue": 1.0}}]}
+                                                      "scalingFactor": 1e-6, "minOrderUsdValue": 1.0, "maxPendingOrders": "80n"}}]}
             if path == "/api/ccxt/accounts":
                 return [{"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563", "type": "capability", "accountNumber": "672"}]
             if path == "/api/perpetuals/account/max-order-size":
@@ -1633,7 +1633,7 @@ class AftermathAgentTests(unittest.TestCase):
             if path == "/api/perpetuals/all-markets":
                 return {"markets": [{"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
                                      "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n", "lotSize": "10000n",
-                                                      "scalingFactor": 1e-6, "minOrderUsdValue": 1.0}}]}
+                                                      "scalingFactor": 1e-6, "minOrderUsdValue": 1.0, "maxPendingOrders": "80n"}}]}
             if path == "/api/ccxt/accounts":
                 return [{"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563", "type": "capability", "accountNumber": "672"}]
             if path == "/api/perpetuals/account/max-order-size":
@@ -1692,7 +1692,7 @@ class AftermathAgentTests(unittest.TestCase):
             if path == "/api/perpetuals/all-markets":
                 return {"markets": [{"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
                                      "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n", "lotSize": "10000n",
-                                                      "scalingFactor": 1e-6, "minOrderUsdValue": 1.0}}]}
+                                                      "scalingFactor": 1e-6, "minOrderUsdValue": 1.0, "maxPendingOrders": "80n"}}]}
             if path == "/api/ccxt/accounts":
                 return [{"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563", "type": "capability", "accountNumber": "672"}]
             if path == "/api/perpetuals/account/max-order-size":
@@ -1745,7 +1745,7 @@ class AftermathAgentTests(unittest.TestCase):
             if path == "/api/perpetuals/all-markets":
                 return {"markets": [{"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
                                      "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n", "lotSize": "10000n",
-                                                      "scalingFactor": 1e-6, "minOrderUsdValue": 1.0}}]}
+                                                      "scalingFactor": 1e-6, "minOrderUsdValue": 1.0, "maxPendingOrders": "80n"}}]}
             if path == "/api/ccxt/accounts":
                 return [{"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563", "type": "capability", "accountNumber": "672"}]
             if path == "/api/perpetuals/account/max-order-size":
@@ -1809,7 +1809,7 @@ class AftermathAgentTests(unittest.TestCase):
             if path == "/api/perpetuals/all-markets":
                 return {"markets": [{"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
                                      "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n", "lotSize": "10000n",
-                                                      "scalingFactor": 1e-6, "minOrderUsdValue": 1.0}}]}
+                                                      "scalingFactor": 1e-6, "minOrderUsdValue": 1.0, "maxPendingOrders": "80n"}}]}
             if path == "/api/ccxt/accounts":
                 return [{"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563", "type": "capability", "accountNumber": "672"}]
             if path == "/api/perpetuals/account/max-order-size":
@@ -1863,7 +1863,7 @@ class AftermathAgentTests(unittest.TestCase):
             if path == "/api/perpetuals/all-markets":
                 return {"markets": [{"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
                                      "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n", "lotSize": "10000n",
-                                                      "scalingFactor": 1e-6, "minOrderUsdValue": 1.0}}]}
+                                                      "scalingFactor": 1e-6, "minOrderUsdValue": 1.0, "maxPendingOrders": "80n"}}]}
             if path == "/api/ccxt/accounts":
                 return [{"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563", "type": "capability", "accountNumber": "672"}]
             if path == "/api/perpetuals/account/max-order-size":
@@ -1922,7 +1922,7 @@ class AftermathAgentTests(unittest.TestCase):
                 if path == "/api/perpetuals/all-markets":
                     return {"markets": [{"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
                                          "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n", "lotSize": "10000n",
-                                                          "scalingFactor": 1e-6, "minOrderUsdValue": 1.0}}]}
+                                                          "scalingFactor": 1e-6, "minOrderUsdValue": 1.0, "maxPendingOrders": "80n"}}]}
                 if path == "/api/ccxt/accounts":
                     return [{"id": "0x55d70f824bde7d1a5541e5fb4322d1dc53a1ec9c36e827f17469b70b1b310563", "type": "capability", "accountNumber": "672"}]
                 if path == "/api/perpetuals/account/max-order-size":
@@ -2095,7 +2095,7 @@ class AftermathAgentTests(unittest.TestCase):
                         {"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
                          "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n",
                                           "lotSize": "10000n", "scalingFactor": 1e-6,
-                                          "minOrderUsdValue": 1.0}}
+                                          "minOrderUsdValue": 1.0, "maxPendingOrders": "80n"}}
                     ]
                 }
             if path == "/api/ccxt/accounts":
@@ -2150,7 +2150,7 @@ class AftermathAgentTests(unittest.TestCase):
                         {"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
                          "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n",
                                           "lotSize": "10000n", "scalingFactor": 1e-6,
-                                          "minOrderUsdValue": 1.0}}
+                                          "minOrderUsdValue": 1.0, "maxPendingOrders": "80n"}}
                     ]
                 }
             if path == "/api/ccxt/accounts":
@@ -2240,7 +2240,7 @@ class AftermathAgentTests(unittest.TestCase):
                                     "tickSize": "10000n",
                                     "lotSize": "10000n",
                                     "scalingFactor": 1e-6,
-                                    "minOrderUsdValue": 1.0,
+                                    "minOrderUsdValue": 1.0, "maxPendingOrders": "1000n",
                                 },
                             }
                         ]
@@ -2382,7 +2382,7 @@ class AftermathAgentTests(unittest.TestCase):
                                 "tickSize": "10000n",
                                 "lotSize": "10000n",
                                 "scalingFactor": 1e-6,
-                                "minOrderUsdValue": 1.0,
+                                "minOrderUsdValue": 1.0, "maxPendingOrders": "80n",
                             },
                         }
                     ]
@@ -2505,7 +2505,7 @@ class AftermathAgentTests(unittest.TestCase):
                         {"objectId": "0x5072ccd95e6ff7bd724f89aa8b8dc58d31f09a93467ef7b694e9f24c50a1e49a",
                          "marketParams": {"baseAssetSymbol": "SOLUSD", "tickSize": "10000n",
                                           "lotSize": "10000n", "scalingFactor": 1e-6,
-                                          "minOrderUsdValue": 1.0}}
+                                          "minOrderUsdValue": 1.0, "maxPendingOrders": "80n"}}
                     ]
                 }
             if path == "/api/ccxt/accounts":
@@ -2637,7 +2637,7 @@ class AftermathAgentTests(unittest.TestCase):
                                 "tickSize": "10000n",
                                 "lotSize": "10000n",
                                 "scalingFactor": 1e-6,
-                                "minOrderUsdValue": 1.0,
+                                "minOrderUsdValue": 1.0, "maxPendingOrders": "80n",
                             },
                         }
                     ]

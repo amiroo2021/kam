@@ -97,6 +97,7 @@ BUTTON_LADDER_SELL = ("Sell", "side:sell")
 BUTTON_LADDER_CONFIRM = ("✅ Confirm", "confirm")
 BUTTON_LADDER_INSPECT = ("Inspect incomplete ladder", "inspect")
 BUTTON_LADDER_RESUME = ("Resume unsubmitted", "resume")
+BUTTON_LADDER_RESUME_CONFIRM = ("✅ Confirm resume", "resume_confirm")
 
 
 def _int_count(value: Any, default: int = 0) -> int:
@@ -104,6 +105,38 @@ def _int_count(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _decimal_or_zero(value: Any) -> Decimal:
+    try:
+        return Decimal(str(value if value not in (None, "") else "0"))
+    except Exception:  # noqa: BLE001
+        return Decimal("0")
+
+
+def _aftermath_volume_breakdown_lines(data: Optional[Mapping[str, Any]] = None) -> List[str]:
+    """Phase 2 display: every volume category shown separately.
+
+    Remaining eligible volume = definitively failed (pre-submission build/gas
+    rejections) + unsubmitted. Lot-size flooring is reported as the gap between
+    requested volume and the quantized executable target, not as missing orders.
+    """
+    payload = dict(data or {})
+    failed = _decimal_or_zero(payload.get("failed_volume"))
+    unsubmitted = _decimal_or_zero(payload.get("unsubmitted_volume"))
+    remaining_eligible = failed + unsubmitted
+    requested_n = payload.get("requested_order_count") or payload.get("order_count") or "—"
+    requested_v = payload.get("requested_volume") or payload.get("total_volume") or "—"
+    target = payload.get("executable_target_volume") or payload.get("quantized_total_volume") or "—"
+    return [
+        f"Requested: {requested_n} orders / {requested_v}",
+        f"Executable target (lot-rounded): {target}",
+        f"Confirmed: {payload.get('confirmed_order_count') or 0} orders / {payload.get('confirmed_volume') or '0'}",
+        f"Definitively failed (not submitted): {payload.get('failed_order_count') or 0} orders / {payload.get('failed_volume') or '0'}",
+        f"Unsubmitted: {payload.get('unsubmitted_order_count') or 0} orders / {payload.get('unsubmitted_volume') or '0'}",
+        f"Unknown: {payload.get('unknown_order_count') or 0} orders / {payload.get('unknown_volume') or '0'}",
+        f"Remaining eligible volume: {remaining_eligible if (failed or unsubmitted) else '0'}",
+    ]
 
 
 def _aftermath_ladder_fully_complete(data: Optional[Mapping[str, Any]] = None, ladder_obj: Any = None) -> bool:
@@ -834,6 +867,8 @@ class TradeWizard:
         if suffix == "inspect" and state.exchange == "aftermath":
             return self._render_aftermath_incomplete_ladder(chat_key)
         if suffix == "resume" and state.exchange == "aftermath":
+            return self._render_aftermath_resume_confirm(chat_key)
+        if suffix == "resume_confirm" and state.exchange == "aftermath":
             return self._handle_ladder_confirm(chat_key, "resume")
         if not suffix.startswith("action:"):
             return self._render_action(chat_key)
@@ -3208,18 +3243,13 @@ class TradeWizard:
             f"Symbol: {data.get('symbol') or state.symbol or '—'}",
             f"Side: {data.get('side') or '—'}",
             f"Distribution: {data.get('distribution') or '—'}",
-            f"Requested: {data.get('requested_order_count') or data.get('order_count') or '—'} / {data.get('requested_volume') or data.get('total_volume') or '—'}",
-            f"Confirmed: {data.get('confirmed_order_count') or 0} / {data.get('confirmed_volume') or '0'}",
-            f"Unknown: {unknown} / {data.get('unknown_volume') or '0'}",
-            f"Failed: {data.get('failed_order_count') or 0} / {data.get('failed_volume') or '0'}",
-            f"Unsubmitted: {unsubmitted} / {data.get('unsubmitted_volume') or '0'}",
-            f"Remaining quantity: {data.get('unsubmitted_volume') or '0'}",
-        ]
+        ] + _aftermath_volume_breakdown_lines(data)
         if unknown:
             lines.append("")
             lines.append("Unknown children will not be submitted. Resume is blocked until they are reconciled.")
         buttons = [[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]]
-        if unknown == 0 and unsubmitted > 0 and not _aftermath_ladder_fully_complete(data):
+        eligible_resume = int(data.get("failed_order_count") or 0) + unsubmitted
+        if unknown == 0 and eligible_resume > 0 and not _aftermath_ladder_fully_complete(data):
             buttons.append([_button_row(*BUTTON_LADDER_RESUME)])
         return Screen(text="\n".join(lines), buttons=buttons, state="ladder_inspect")
 
@@ -3227,11 +3257,38 @@ class TradeWizard:
         if suffix == "back":
             return self._render_action(chat_key)
         if suffix == "resume":
+            return self._render_aftermath_resume_confirm(chat_key)
+        if suffix == "resume_confirm":
             return self._handle_ladder_confirm(chat_key, "resume")
         if suffix == "exit":
             self.reset(chat_key)
             return Screen(text="Trade closed.", buttons=[], state="closed")
         return self._render_aftermath_incomplete_ladder(chat_key)
+
+    def _render_aftermath_resume_confirm(self, chat_key: Tuple[Any, ...]) -> Screen:
+        """Explicit confirmation before any resume submission."""
+        state = self._state_for(chat_key)
+        if state.state == "ladder_submitting":
+            return Screen(
+                text="A ladder is already executing. Wait for it to finish before resuming.",
+                buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
+                state="ladder_result",
+            )
+        data = state.ladder.get("incomplete") if isinstance(state.ladder.get("incomplete"), dict) else {}
+        eligible = int(data.get("failed_order_count") or 0) + int(data.get("unsubmitted_order_count") or 0)
+        lines = [
+            "Confirm resume of Aftermath ladder",
+            "",
+            f"Children to place: {eligible} (definitively failed before submission + unsubmitted).",
+            "Confirmed children will NOT be resubmitted. Original prices, sizes and client IDs are preserved.",
+            "Fresh order-slot and gas checks run before anything is submitted.",
+            "",
+        ] + _aftermath_volume_breakdown_lines(data)
+        return Screen(
+            text="\n".join(lines),
+            buttons=[[_button_row(*BUTTON_LADDER_RESUME_CONFIRM)], [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
+            state="ladder_inspect",
+        )
 
     def _render_cancel_orders(self, chat_key: Tuple[Any, ...], refresh: bool) -> Screen:
         state = self._state_for(chat_key)
