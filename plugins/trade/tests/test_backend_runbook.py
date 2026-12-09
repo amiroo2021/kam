@@ -44,4 +44,18 @@ def test_loaded_code_not_just_file_and_config(tmp_path, monkeypatch):
 def test_absent_identity_report_never_counts_as_migrated(tmp_path):
     from plugins.trade.backend_admin import verify_migrated
     import pytest
-    with pytest.raises(RuntimeError): verify_migrated({}, tmp_path, lambda _: {'LoadState':'loaded','ActiveState':'active','MainPID':str(os.getpid())})
+    with pytest.raises(RuntimeError):
+        verify_migrated({}, tmp_path, lambda _: {'LoadState':'loaded','ActiveState':'active','MainPID':str(os.getpid())})
+
+
+def test_manifest_is_from_exact_git_commit_not_working_copy(tmp_path):
+    import json
+    from plugins.trade.trade_runtime_identity import blob_id
+    repo=tmp_path/'source'; src=repo/'plugins/trade/probe.py'; src.parent.mkdir(parents=True); src.write_bytes(b'x=1\n')
+    def git(*args):
+        return subprocess.check_output(['git','-C',str(repo),'-c','user.name=test','-c','user.email=none@invalid',*args], text=True).strip()
+    git('init','-q');git('add','plugins/trade/probe.py');git('commit','-qm','fixture');rev=git('rev-parse','HEAD');src.write_bytes(b'x=2\n')
+    out=tmp_path/'build.json'
+    subprocess.run([sys.executable,'-m','plugins.trade.backend_admin','manifest','--repo',str(repo),'--revision',rev,'--release-root',str(repo),'--out',str(out)],check=True)
+    obj=json.loads(out.read_text()); assert obj['modules']['plugins.trade.probe']==blob_id(b'x=1\n');assert obj['revision']==rev
+    assert (out.stat().st_mode & 0o777)==0o600
