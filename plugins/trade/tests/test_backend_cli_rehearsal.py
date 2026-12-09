@@ -23,7 +23,7 @@ def test_process_cli_readonly_origins_transfer_rehearsal(tmp_path):
         pytest.skip('disposable rehearsal mount namespace required')
     assert Path('/proc/net/dev').read_text().splitlines()[-1].split(':')[0].strip()=='lo'
     from plugins.trade import trade_runtime_identity as identity
-    assert not identity.MANIFEST.exists() and not identity.STATE.exists()
+    assert not any(p.exists() for p in (identity.MANIFEST.parent, identity.RUNTIME, identity.STATE))
     assert Path('/usr/bin/systemctl').read_text().startswith('#!/bin/sh\n# isolated unit fixture')
     cli=[sys.executable,'-m','plugins.trade.backend_admin']
     def call(*args,success=True):
@@ -84,3 +84,9 @@ def test_process_cli_readonly_origins_transfer_rehearsal(tmp_path):
             child.terminate()
             try: child.wait(timeout=8)
             except subprocess.TimeoutExpired: child.kill();child.wait()
+        # These exact directories were absent at entry and are on private tmpfs.
+        # Restore absence for other tests; keep the rehearsal evidence until namespace exit.
+        for path in (identity.MANIFEST.parent, identity.RUNTIME, identity.STATE):
+            if path.exists(): path.rename(path.with_name(path.name+'.rehearsal-'+tmp_path.name))
+        for role in ('masked','telegram','webtrade','webtrade2'):
+            Path('/run/fixture-'+role).unlink(missing_ok=True)
