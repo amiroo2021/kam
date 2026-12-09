@@ -42,13 +42,33 @@ def ladder_progress_text(payload: Optional[Mapping[str, Any]] = None) -> str:
     # ── volume line ──
     confirm_label = str(info.get("confirm_label") or "")
     if confirm_label:
-        vol = (info.get("confirmed_volume") or info.get("accepted_volume")
-               or info.get("submitted_volume") or "0")
-        lines.append(f"{confirm_label}: {vol} {symbol}")
+        # Label follows the volume kind actually present: an accepted amount must
+        # never be displayed as "Confirmed" (accepted != independently confirmed).
+        if info.get("confirmed_volume"):
+            vol, label = info["confirmed_volume"], confirm_label
+        elif info.get("accepted_volume"):
+            # Keep an agent-declared label (e.g. MT5 "Posted volume"); only the
+            # generic confirmed label is remapped to the accepted kind.
+            generic = confirm_label in ("", "Confirmed volume")
+            vol, label = info["accepted_volume"], ("Accepted volume" if generic else confirm_label)
+        elif info.get("submitted_volume"):
+            vol, label = info["submitted_volume"], "Submitted volume"
+        else:
+            vol, label = "0", confirm_label
+        lines.append(f"{label}: {vol} {symbol}")
     else:
-        # legacy Aftermath path: confirmed_volume key directly
-        vol = info.get("confirmed_volume") or "0"
-        lines.append(f"Confirmed volume: {vol} {symbol}")
+        # Fallback when no confirm_label was supplied (e.g. a raw frame): show the
+        # genuine volume that is present, with a label that names its real kind.
+        # Never show 0 while a real accepted/submitted volume is in the frame.
+        if info.get("confirmed_volume"):
+            vol, label = info["confirmed_volume"], "Confirmed volume"
+        elif info.get("accepted_volume"):
+            vol, label = info["accepted_volume"], "Accepted volume"
+        elif info.get("submitted_volume"):
+            vol, label = info["submitted_volume"], "Submitted volume"
+        else:
+            vol, label = "0", "Confirmed volume"
+        lines.append(f"{label}: {vol} {symbol}")
 
     # ── target volume (requested quantized) ──
     target_volume = info.get("target_volume") or info.get("quantized_total_volume")

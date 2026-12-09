@@ -386,3 +386,101 @@ class TestEdgeXProgress:
         assert callable(ed._emit_progress_entry)
         # The cancellation _emit is separate and should not be confused.
         # Ladder-specific emit sites are added in the _ladder() function.
+
+class TestRegistryInvariants:
+    """Every agent that advertises a progress mode must register ``ladder``.
+
+    Regression guard for the AZverse-spot case: a stale ``sequential`` flag on
+    an agent whose capabilities() is ``["balance"]`` must not activate the pump.
+    """
+
+    def _agent_modules(self):
+        import importlib
+        import pkgutil
+        import plugins.trade.agents as pkg
+
+        mods = []
+        for info in pkgutil.iter_modules(pkg.__path__):
+            if not info.name.startswith("x_"):
+                continue
+            try:
+                mods.append((info.name, importlib.import_module(f"plugins.trade.agents.{info.name}")))
+            except Exception:  # noqa: BLE001 - import failures are reported elsewhere
+                continue
+        return mods
+
+    def test_progress_flagged_agents_register_ladder_capability(self):
+        offenders = []
+        for name, mod in self._agent_modules():
+            mode = getattr(mod, "AGENT_LADDER_PROGRESS_MODE", None)
+            if mode in (None, "", "none"):
+                continue
+            fn = getattr(mod, "capabilities", None)
+            caps = [str(c) for c in (fn() if callable(fn) else [])]
+            if "ladder" not in caps:
+                offenders.append((name, mode, caps))
+        assert not offenders, offenders
+
+    def test_azverse_spot_is_not_a_progress_agent(self):
+        import plugins.trade.agents.x_azverse_agent_spot as spot_az
+        assert getattr(spot_az, "AGENT_LADDER_PROGRESS_MODE", None) == "none"
+        assert spot_az.capabilities() == ["balance"]
+
+    def test_stale_mode_flag_without_ladder_capability_does_not_activate(self):
+        from types import SimpleNamespace
+        from plugins.trade.progress_dispatcher import _read_capability
+
+        mod = SimpleNamespace(
+            AGENT_LADDER_PROGRESS_MODE="sequential",
+            AGENT_LADDER_VERIFY_MODE="ack",
+            capabilities=lambda: ["balance"],
+        )
+        agent = SimpleNamespace(_agent_module=mod)
+        wizard = SimpleNamespace(_desk=SimpleNamespace(_agents={"fake": agent}))
+        assert _read_capability(wizard, "fake") == (None, None)
+
+    def test_ladder_agent_with_mode_is_discovered(self):
+        from types import SimpleNamespace
+        from plugins.trade.progress_dispatcher import _read_capability
+
+        mod = SimpleNamespace(
+            AGENT_LADDER_PROGRESS_MODE="batch",
+            AGENT_LADDER_VERIFY_MODE="accepted",
+            capabilities=lambda: ["ladder", "balance"],
+        )
+        wizard = SimpleNamespace(_desk=SimpleNamespace(_agents={"fake": SimpleNamespace(_agent_module=mod)}))
+        assert _read_capability(wizard, "fake") == ("batch", "accepted")
+
+
+class TestVolumeSemantics:
+    """Accepted volume must never be labelled as confirmed volume."""
+
+    def test_accepted_volume_is_labelled_accepted_even_with_effects_label(self):
+        from plugins.trade.progress_formatter import ladder_progress_text
+
+        text = ladder_progress_text({
+            "status": "acknowledged", "placed": 3, "total": 5, "symbol": "BTC",
+            "accepted_volume": "0.3", "confirm_label": "Confirmed volume",
+            "submission_mode": "sequential", "current_child": 3,
+        })
+        assert "Accepted volume: 0.3 BTC" in text
+        assert "Confirmed volume" not in text
+
+    def test_confirmed_volume_keeps_confirmed_label(self):
+        from plugins.trade.progress_formatter import ladder_progress_text
+
+        text = ladder_progress_text({
+            "status": "complete", "placed": 2, "total": 2, "symbol": "BTC",
+            "confirmed_volume": "0.2", "confirm_label": "Confirmed volume",
+            "submission_mode": "sequential",
+        })
+        assert "Confirmed volume: 0.2 BTC" in text
+
+    def test_no_label_with_accepted_volume_is_not_zero(self):
+        from plugins.trade.progress_formatter import ladder_progress_text
+
+        text = ladder_progress_text({
+            "status": "complete", "placed": 1, "total": 1, "symbol": "X",
+            "accepted_volume": "230.4", "submission_mode": "batch",
+        })
+        assert "Accepted volume: 230.4 X" in text
