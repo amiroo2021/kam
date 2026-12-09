@@ -484,3 +484,50 @@ class TestVolumeSemantics:
             "accepted_volume": "230.4", "submission_mode": "batch",
         })
         assert "Accepted volume: 230.4 X" in text
+
+
+class TestTelegramEditIsolation:
+    """A failing Telegram edit must never interrupt or duplicate execution."""
+
+    def test_in_flight_reply_edit_failure_is_swallowed(self):
+        state = mock.MagicMock()
+        state.ladder.get.side_effect = lambda k, d=None: {"in_flight": True}.get(k, d)
+        state.state = "ladder_submitting"
+        state.exchange = "test_ex"
+
+        class FakeWizard:
+            class _desk:
+                _agents = {}
+
+            def _state_for(self, _key):
+                return state
+
+        async def _run():
+            from plugins.trade.progress_dispatcher import dispatch_ladder_progress
+
+            q = mock.AsyncMock()
+            q.edit_message_text.side_effect = RuntimeError("Telegram: message not modified")
+            return await dispatch_ladder_progress(mock.MagicMock(), q, ("chat",), "confirm", FakeWizard())
+
+        import asyncio
+        handled = asyncio.run(_run())
+        assert handled is True, "busy duplicate must still be absorbed, not re-submitted"
+
+
+class TestDeskRouting:
+    """/trade must read TradeDesk agents and /tradespot must read SpotDesk agents."""
+
+    def test_wizards_bind_their_own_desk(self):
+        from plugins.trade import wizard as perp_wizard
+        from plugins.trade import tradespot_wizard as spot_wizard
+        from plugins.trade.progress_dispatcher import _read_capability
+
+        assert perp_wizard._WIZARD._desk is perp_wizard.get_tradedesk()
+        assert spot_wizard._WIZARD._desk is spot_wizard.get_spotdesk()
+        assert perp_wizard._WIZARD._desk is not spot_wizard._WIZARD._desk
+
+        # Perp agent with a live ladder path reads through TradeDesk.
+        perp_mode, _ = _read_capability(perp_wizard._WIZARD, "azverse")
+        assert perp_mode == "sequential"
+        # AZverse spot registers only "balance": SpotDesk must not activate progress.
+        assert _read_capability(spot_wizard._WIZARD, "azverse") == (None, None)

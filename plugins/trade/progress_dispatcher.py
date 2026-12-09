@@ -259,10 +259,23 @@ def _read_capability(
     desk = getattr(wizard, "_desk", None)
     if desk is None:
         return None, None
-    agent = desk._agents.get(exchange)
-    if agent is None:
+    # Both desks load agents lazily; the registry is empty until loaded.
+    ensure = getattr(desk, "_ensure_loaded", None)
+    if callable(ensure):
+        try:
+            ensure()
+        except Exception:  # noqa: BLE001 - fall back to the static message
+            return None, None
+    registry = getattr(desk, "_agents", None) or {}
+    entry = registry.get(exchange)
+    if entry is None:
         return None, None
-    mod = getattr(agent, "_agent_module", None) or getattr(agent, "module", None)
+    # Production desks store the loaded agent MODULE directly; wrapper objects
+    # (``_agent_module`` / ``module``) are also accepted.
+    if hasattr(entry, "AGENT_LADDER_PROGRESS_MODE") or hasattr(entry, "capabilities"):
+        mod = entry
+    else:
+        mod = getattr(entry, "_agent_module", None) or getattr(entry, "module", None)
     if mod is None:
         return None, None
     mode = getattr(mod, "AGENT_LADDER_PROGRESS_MODE", None)
