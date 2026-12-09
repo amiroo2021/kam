@@ -18,6 +18,7 @@ from plugins.trade.canonical_codec import response_from_dict
 from plugins.trade.execution_owner import write_owner
 from plugins.trade.summative_protection import Exclusion, ProtectionPlan, ProtectionTarget
 from plugins.trade.canonical_codec import protection_plan_from_dict, protection_plan_to_dict
+from plugins.trade.confirmation import apply_confirmation
 from plugins.trade.trade_backend import TradeBackend, release_ownership
 from plugins.trade.trade_client import SocketTradeClient, frontend_client
 from plugins.trade.tests.test_unified_trade_backend import Desk, _allow_local_socket
@@ -82,7 +83,7 @@ def test_progress_events_reach_a_reconnecting_subscriber(tmp_path, monkeypatch):
     try:
         writer = SocketTradeClient(backend.socket_path, backend.token_path)
         watcher = SocketTradeClient(backend.socket_path, backend.token_path)
-        writer.execute({"operation": "new_order", "exchange": "nado", "account": "main", "side": "buy", "operation_id": "op-live", "confirmed": True})
+        writer.execute(apply_confirmation({"operation": "new_order", "exchange": "nado", "account": "main", "side": "buy", "operation_id": "op-live", "confirmed": True}))
         row = watcher.status("op-live")
         assert any(event.get("phase") == "submitted" and event.get("accepted") == 1 for event in row["events"])
         assert len(desk.calls) == 1
@@ -137,7 +138,7 @@ def test_legacy_write_is_blocked_while_backend_owns_execution(tmp_path, monkeypa
         assert blocked.error.code == "EXECUTION_OWNED"
         assert allowed.success is True
         client = SocketTradeClient(backend.socket_path, backend.token_path)
-        remote = client.execute({"operation": "new_order", "exchange": "demo", "account": "a1", "operation_id": "op-own", "confirmed": True})
+        remote = client.execute(apply_confirmation({"operation": "new_order", "exchange": "demo", "account": "a1", "operation_id": "op-own", "confirmed": True}))
         assert remote.success is True
         assert len(desk.calls) == 2
     finally:

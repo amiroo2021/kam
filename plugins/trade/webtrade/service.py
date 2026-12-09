@@ -156,6 +156,12 @@ class WebTradeService:
             out.append({"account": alias, "label": _account_label(entry)})
         return out
 
+    def operation_progress(self, operation_id: str):
+        status = getattr(self.desk, "status", None)
+        if not callable(status):
+            return {"available": False, "operation_id": operation_id}
+        return status(operation_id)
+
     def validate_exchange_account(self, exchange: str, account: str) -> Optional[str]:
         ex = str(exchange or "").strip()
         acct = str(account or "").strip()
@@ -666,7 +672,8 @@ class WebTradeService:
         }
         if extra:
             req.update(extra)
-        req["confirmed"] = True
+        from plugins.trade.confirmation import apply_confirmation
+        req = apply_confirmation(req)
         t0 = time.perf_counter()
         resp = self.desk.execute(req)
         desk_ms = (time.perf_counter() - t0) * 1000.0
@@ -1179,6 +1186,8 @@ class WebTradeService:
                 "volume": plan.get("final_size"),
                 "price": plan.get("final_price"),
             }
+            from plugins.trade.confirmation import apply_confirmation
+            req = apply_confirmation(req)
             t0 = time.perf_counter()
             resp = self.desk.execute(req)
             desk_ms = (time.perf_counter() - t0) * 1000.0
@@ -1229,6 +1238,8 @@ class WebTradeService:
                 # Audit only — agents may ignore; execution still uses same inputs.
                 "preview_children": plan.get("children"),
             }
+            from plugins.trade.confirmation import apply_confirmation
+            req = apply_confirmation(req)
             t0 = time.perf_counter()
             resp = self.desk.execute(req)
             desk_ms = (time.perf_counter() - t0) * 1000.0

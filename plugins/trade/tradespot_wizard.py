@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple, cast
 from .canonical import CanonicalResponse
 from .spotdesk import SpotDesk, get_spotdesk
 from .trade_client import frontend_client
+from .confirmation import apply_confirmation
 from .wizard import _account_option_parts, _button_row, _render_error_lines
 
 logger = logging.getLogger(__name__)
@@ -1027,7 +1028,7 @@ class TradeSpotWizard:
                 "client_order_id": f"ts_{execution_id}_{idx:03d}"[:32],
             })
 
-        response = self._desk.execute({
+        response = self._desk.execute(apply_confirmation({
             "operation": "ladder",
             "confirmed": True,
             "exchange": state.exchange,
@@ -1039,7 +1040,7 @@ class TradeSpotWizard:
             # was minted for. This is what lets the wizard's reconcile
             # button later find the exact persisted record by id.
             "execution_id": state.ladder_execution_id,
-        })
+        }))
         # Persist the durable execution_id on the wizard state so the
         # reconcile button can find the persisted record after restart.
         if response.success and isinstance(getattr(response, "data", None), dict):
@@ -2238,7 +2239,7 @@ class TradeSpotWizard:
             state.state = "order_result"
             return screen
         pair = self._selected_pair_name(state)
-        response = self._desk.execute(
+        response = self._desk.execute(apply_confirmation(
             {
                 "operation": "new_order",
                 "confirmed": True,
@@ -2251,7 +2252,7 @@ class TradeSpotWizard:
                 "price": self._format_decimal(price),
                 "client_order_id": token,
             }
-        )
+        ))
         if not response.success:
             err = getattr(response, "error", None)
             code = getattr(err, "code", "") if err is not None else ""
@@ -2567,7 +2568,7 @@ class TradeSpotWizard:
             state.last_submit_screen = screen
             state.state = "cancel_result"
             return screen
-        response = self._desk.execute(
+        response = self._desk.execute(apply_confirmation(
             {
                 "operation": "cancel_orders",
                 "confirmed": True,
@@ -2577,7 +2578,7 @@ class TradeSpotWizard:
                 "side": side,
                 "order_ids": order_ids,
             }
-        )
+        ))
         err = getattr(response, "error", None)
         code = getattr(err, "code", "") if err is not None else ""
         if code == "CANCEL_STATUS_UNKNOWN" or (not response.success and code == "CANCEL_STATUS_UNKNOWN"):

@@ -170,6 +170,12 @@ class WebTrade2Service:
         self.desk = desk or frontend_client("webtrade2", get_tradedesk())
         self.preview_store = PreviewPlanStore(session_secret or "webtrade2-preview", ttl_seconds=300)
 
+    def operation_progress(self, operation_id: str):
+        status = getattr(self.desk, "status", None)
+        if not callable(status):
+            return {"available": False, "operation_id": operation_id}
+        return status(operation_id)
+
     def exchanges(self) -> Dict[str, Any]:
         items = []
         for exchange in self.desk.list_exchanges():

@@ -72,10 +72,6 @@ class TradeBackend:
         if self.socket_path.exists():
             self.socket_path.unlink()
         self._release_lock()
-        owner = getattr(self, "_owner_path", None)
-        if owner is not None:
-            from plugins.trade.execution_owner import clear_owner
-            clear_owner(owner)
 
     def drain(self) -> None:
         self._drain.set()
@@ -194,6 +190,10 @@ class TradeBackend:
         operation = str(request.get("operation") or "")
         if operation not in READ_OPERATIONS and not message.get("confirmed"):
             return {"ok": False, "error": "confirmation required", "operation_id": operation_id}
+        if operation not in READ_OPERATIONS:
+            from plugins.trade.confirmation import confirmation_fingerprint
+            if request.get("confirmation_fingerprint") != confirmation_fingerprint(request):
+                return {"ok": False, "error": "confirmation mismatch", "operation_id": operation_id}
         fingerprint = _fingerprint(request)
         with self._ops_lock:
             existing = self._ops.get(operation_id)
@@ -246,6 +246,7 @@ def release_ownership(root: Path) -> None:
     journal = Path(root) / "operations.jsonl"
     if not journal.is_file():
         return
+    latest = {}
     for line in journal.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -253,5 +254,49 @@ def release_ownership(root: Path) -> None:
             row = json.loads(line)
         except json.JSONDecodeError as exc:
             raise RuntimeError("ownership transfer blocked: unfinished operations") from exc
+        latest[row.get("operation_id") or f"line-{len(latest)}"] = row
+    for row in latest.values():
         if row.get("state") in {"running", "ambiguous"}:
             raise RuntimeError("ownership transfer blocked: unfinished operations")
+
+
+def reconcile_operation(root: Path, operation_id: str, verifier=None) -> dict:
+    """Read-only resolution. Never resubmits."""
+    journal = Path(root) / "operations.jsonl"
+    last = None
+    if journal.is_file():
+        for line in journal.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row.get("operation_id") == operation_id:
+                last = row
+    if last is None:
+        return {"operation_id": operation_id, "state": "unknown", "resubmitted": False}
+    if last.get("state") != "ambiguous":
+        return {"action": "unchanged", "resubmitted": False, **last}
+    outcome = verifier(last) if verifier is not None else None
+    if outcome in {"accepted", "rejected"}:
+        resolved = dict(last)
+        resolved["state"] = f"reconciled_{outcome}"
+        resolved["resubmitted"] = False
+        with journal.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(resolved, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        return resolved
+    return {
+        "action": "needs_operator",
+        "resubmitted": False,
+        "procedure": (
+            "Query the exchange with the stored operation id. Do not resubmit. "
+            "Record accepted or rejected only after that read. If the venue cannot say, leave the operation ambiguous."
+        ),
+        **last,
+    }
+
+
+def transfer_to_legacy(root: Path, owner_file: Path) -> None:
+    release_ownership(root)
+    from plugins.trade.execution_owner import clear_owner
+    clear_owner(owner_file)

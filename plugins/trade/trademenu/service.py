@@ -666,7 +666,8 @@ class TradeMenuService:
         }
         if extra:
             req.update(extra)
-        req["confirmed"] = True
+        from ..confirmation import apply_confirmation
+        req = apply_confirmation(req)
         t0 = time.perf_counter()
         resp = self.desk.execute(req)
         desk_ms = (time.perf_counter() - t0) * 1000.0

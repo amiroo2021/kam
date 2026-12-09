@@ -48,7 +48,10 @@ def load_owner() -> Optional[dict]:
 
 
 def write_owner(path: Path, token: str) -> None:
-    path.write_text(json.dumps({"owner": "backend", "token": token}) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps({"owner": "backend", "token": token, "pid": os.getpid()}) + "\n",
+        encoding="utf-8",
+    )
     os.chmod(path, 0o600)
 
 
@@ -60,10 +63,14 @@ def clear_owner(path: Path) -> None:
 def write_blocked(request: dict) -> Optional[str]:
     """Return an error code when this process must not perform a live write."""
     owner = load_owner()
-    if owner is None:
+    backend_mode = bool(os.environ.get("TRADE_BACKEND_SOCKET", "").strip())
+    if owner is None and not backend_mode:
         return None
-    if owner.get("invalid"):
+    if owner is None or owner.get("invalid"):
         return "EXECUTION_OWNER_INVALID"
+    pid = owner.get("pid")
+    if pid and not _pid_alive(int(pid)):
+        return "EXECUTION_OWNER_STALE"
     operation = str(request.get("operation") or "")
     if operation in READ_OPERATIONS:
         return None
@@ -73,8 +80,17 @@ def write_blocked(request: dict) -> Optional[str]:
     return "EXECUTION_OWNED"
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
 def strip_owner_token(request: dict) -> dict:
     cleaned = dict(request)
     cleaned.pop("execution_owner_token", None)
     cleaned.pop("confirmed", None)
+    cleaned.pop("confirmation_fingerprint", None)
     return cleaned

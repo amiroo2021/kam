@@ -992,6 +992,8 @@ class WebTrade2Phase2Service:
                 "price": plan.get("final_price"),
                 "confirmed": True,
             }
+            from ..confirmation import apply_confirmation
+            req = apply_confirmation(req)
             t0 = time.perf_counter()
             resp = self.desk.execute(req)
             desk_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -1157,6 +1159,8 @@ class WebTrade2Phase2Service:
                 "preview_children": plan.get("children"),
                 "confirmed": True,
             }
+            from ..confirmation import apply_confirmation
+            req = apply_confirmation(req)
             t0 = time.perf_counter()
             resp = self.desk.execute(req)
             desk_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -1332,7 +1336,8 @@ class WebTrade2Phase2Service:
             req["side"] = normalized_side
         if extra:
             req.update(extra)
-        req["confirmed"] = True
+        from ..confirmation import apply_confirmation
+        req = apply_confirmation(req)
         # LIVE-path gate (Step 8): block desk.execute when the account is
         # not in the LIVE allowlist. This MUST run before TradeDesk.execute.
         live_gate = self._gate_live_account(exchange, account)

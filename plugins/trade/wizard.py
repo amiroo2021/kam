@@ -2539,6 +2539,8 @@ class TradeWizard:
             request["price"] = state.order.get("price") or ""
         self._invalidate_list_screens(chat_key)
         request["confirmed"] = True
+        from plugins.trade.confirmation import apply_confirmation
+        request = apply_confirmation(request)
         response: CanonicalResponse = self._desk.execute(request)
         return self._render_new_order_result(chat_key, response)
 
@@ -2975,6 +2977,8 @@ class TradeWizard:
             state.state = "ladder_submitting"
         try:
             request["confirmed"] = True
+            from plugins.trade.confirmation import apply_confirmation
+            request = apply_confirmation(request)
             response: CanonicalResponse = self._desk.execute(request)
         except Exception:
             if state.exchange in {"pacifica", "lighter", "aftermath"}:
@@ -3633,6 +3637,8 @@ class TradeWizard:
         }
         self._invalidate_list_screens(chat_key)
         request["confirmed"] = True
+        from plugins.trade.confirmation import apply_confirmation
+        request = apply_confirmation(request)
         response: CanonicalResponse = self._desk.execute(request)
         state.state = "cancel_result"
         lines = ["Cancel Orders"]
@@ -3686,6 +3692,8 @@ class TradeWizard:
             request["on_progress"] = progress
         self._invalidate_list_screens(chat_key)
         request["confirmed"] = True
+        from plugins.trade.confirmation import apply_confirmation
+        request = apply_confirmation(request)
         response: CanonicalResponse = self._desk.execute(request)
         state.state = "cancel_result"
         lines = ["Cancel Orders"]
@@ -4529,6 +4537,8 @@ class TradeWizard:
             request["tickets"] = tickets
         self._invalidate_list_screens(chat_key)
         request["confirmed"] = True
+        from plugins.trade.confirmation import apply_confirmation
+        request = apply_confirmation(request)
         response: CanonicalResponse = self._desk.execute(request)
         return self._render_position_action_result(chat_key, response, "set_tp")
 
@@ -4566,6 +4576,8 @@ class TradeWizard:
             request["tickets"] = tickets
         self._invalidate_list_screens(chat_key)
         request["confirmed"] = True
+        from plugins.trade.confirmation import apply_confirmation
+        request = apply_confirmation(request)
         response: CanonicalResponse = self._desk.execute(request)
         return self._render_position_action_result(chat_key, response, "set_sl")
 
@@ -4594,6 +4606,8 @@ class TradeWizard:
             request["tickets"] = tickets
         self._invalidate_list_screens(chat_key)
         request["confirmed"] = True
+        from plugins.trade.confirmation import apply_confirmation
+        request = apply_confirmation(request)
         response: CanonicalResponse = self._desk.execute(request)
         return self._render_position_action_result(chat_key, response, "close_position")
 

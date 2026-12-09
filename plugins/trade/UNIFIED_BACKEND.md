@@ -15,7 +15,11 @@ The three frontends call the same desk methods:
 
 `SocketTradeClient` is used only when `TRADE_BACKEND_SOCKET` and `TRADE_BACKEND_TOKEN` are both set. A missing token does not fall back to a second live engine. The default path returns the existing desk object, so current frontend identity is unchanged.
 
-Socket writes require `confirmed`. Existing confirm handlers set that flag. There is no second user prompt. The backend records the existing `on_progress` payloads. A reconnecting client reads them with `status`. A repeated operation id with a different payload is rejected. A corrupt journal line blocks ownership release.
+Socket writes require a confirmation fingerprint of the exact account, instrument, side, ticket and price fields. `confirmed=True` alone is rejected. The socket token is the trusted client. A changed payload with an old fingerprint is rejected. Replaying the same operation id returns the stored result and does not execute again.
+
+The existing Telegram pump is unchanged. `SocketTradeClient` feeds remote `on_progress` payloads into that callback, so the current formatter and Aftermath verification label are preserved. WebTrade and WebTrade2 read the same operation with `operation_progress`.
+
+`TRADE_BACKEND_SOCKET` without a valid owner file fails closed. A dead owner pid stays blocked. `stop()` does not hand writes back to the legacy desks. `transfer_to_legacy` clears the owner file only after unfinished operations are reconciled. Ambiguous operations are resolved by a read-only verifier or left for the operator. They are never resubmitted.
 
 `TRADE_EXECUTION_OWNER_FILE` makes legacy desk writes fail closed while the backend is the owner. Reads still work. The backend supplies the owner token internally. Direct agent calls in tests are not a production write path.
 

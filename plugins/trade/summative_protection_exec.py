@@ -349,7 +349,8 @@ def build_request(
 
 def _write_once(desk: Any, request: Dict[str, Any]) -> Any:
     request = dict(request)
-    request["confirmed"] = True
+    from plugins.trade.confirmation import apply_confirmation
+    request = apply_confirmation(request)
     return desk.execute(request)
 
 

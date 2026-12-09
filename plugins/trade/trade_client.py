@@ -59,6 +59,12 @@ class SocketTradeClient:
 
     def execute(self, request: dict, desk: str = "perp"):
         operation_id = str(request.get("operation_id") or "")
+        if not operation_id:
+            import uuid
+            operation_id = uuid.uuid4().hex
+            request = dict(request)
+            request["operation_id"] = operation_id
+        callback = request.get("on_progress")
         body = {
             "token": self.token,
             "method": "execute",
@@ -67,12 +73,15 @@ class SocketTradeClient:
             "confirmed": bool(request.get("confirmed")),
             "request": {k: v for k, v in request.items() if k not in {"operation_id", "confirmed", "on_progress"}},
         }
+        poller = self._start_progress_poll(operation_id, callback)
         try:
             reply = self._roundtrip(body)
         except (TimeoutError, ConnectionError, OSError):
             if not operation_id:
                 raise
             reply = self.status(operation_id)
+        finally:
+            self._stop_progress_poll(poller, callback, operation_id)
         if not reply.get("ok") and reply.get("error"):
             raise RuntimeError(reply["error"])
         result = reply.get("result")
@@ -87,6 +96,51 @@ class SocketTradeClient:
             )
         from plugins.trade.trade_backend import _response_from_dict
         return _response_from_dict(result)
+
+    def _start_progress_poll(self, operation_id: str, callback):
+        if not operation_id or not callable(callback):
+            return None
+        import threading
+        import time
+        stop = threading.Event()
+        seen = {"n": 0}
+
+        def poll() -> None:
+            while not stop.is_set():
+                try:
+                    row = self.status(operation_id)
+                except Exception:
+                    time.sleep(0.02)
+                    continue
+                self._emit_new(callback, row.get("events") or [], seen)
+                if row.get("state") in {"complete", "ambiguous"}:
+                    return
+                time.sleep(0.02)
+
+        thread = threading.Thread(target=poll, daemon=True)
+        thread.start()
+        return stop, thread, seen
+
+    def _stop_progress_poll(self, poller, callback, operation_id: str) -> None:
+        if poller is None:
+            return
+        stop, thread, seen = poller
+        stop.set()
+        thread.join(timeout=0.5)
+        if not callable(callback):
+            return
+        try:
+            row = self.status(operation_id)
+        except Exception:
+            return
+        self._emit_new(callback, row.get("events") or [], seen)
+
+    @staticmethod
+    def _emit_new(callback, events, seen) -> None:
+        for event in events[seen["n"]:]:
+            if event.get("kind") in {"progress", "milestone"} or event.get("milestone") or event.get("phase"):
+                callback(event)
+        seen["n"] = len(events)
 
     def status(self, operation_id: str) -> dict:
         return self._roundtrip({"token": self.token, "method": "status", "operation_id": operation_id})
