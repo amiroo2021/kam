@@ -48,12 +48,12 @@ def verify_migrated(manifest, runtime, probe=lambda role:unit_state(role,MIGRATE
     for surface, anchors in identity.SURFACES.items():
         role='telegram' if surface.startswith('telegram-') else surface
         try:
-            report=json.loads((runtime/(surface+'.origins.json')).read_text())
             if role=='backend': pid=os.getpid()
             else:
                 unit=probe(role)
                 if unit['LoadState']!='loaded' or unit['ActiveState']!='active': raise ValueError()
                 pid=int(unit['MainPID'])
+            report=json.loads((runtime/f'{surface}.{pid}.origins.json').read_text())
             if (pid<=0 or report['pid']!=pid or report['generation']!=identity.generation(pid) or
                 report['revision']!=manifest['revision'] or report['surface']!=surface or
                 report['epoch']!=(runtime/'epoch').read_text() or set(report['modules'])!=set(anchors)):

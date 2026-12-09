@@ -14,7 +14,7 @@ from types import CodeType
 RUNTIME = Path('/run/kam-trade-backend')
 STATE = Path('/var/lib/kam-trade-backend')
 MANIFEST = Path('/etc/kam-trade-backend/build.json')
-COMMON = {'plugins.trade.trade_client': 'SocketTradeClient.execute', 'plugins.trade.execution_owner': 'write_blocked'}
+COMMON = {'plugins.trade.trade_client': 'SocketTradeClient.execute', 'plugins.trade.execution_owner': 'desk_gate'}
 PERP = {'plugins.trade.tradedesk':'TradeDesk.execute'}
 SPOT = {'plugins.trade.spotdesk':'SpotDesk.execute'}
 SURFACES = {
@@ -22,7 +22,7 @@ SURFACES = {
     'telegram-spot': {**COMMON, **SPOT, 'plugins.trade.tradespot_wizard':'TradeSpotWizard.handle_callback'},
     'webtrade': {**COMMON, **PERP, 'plugins.trade.webtrade.service':'WebTradeService.__init__'},
     'webtrade2': {**COMMON, **PERP, 'plugins.trade.webtrade2.service':'WebTrade2Service.__init__', 'plugins.trade.webtrade2.phase2':'WebTrade2Phase2Service.execute_preview'},
-    'backend': {**PERP, **SPOT, 'plugins.trade.trade_backend':'TradeBackend._execute', 'plugins.trade.execution_owner':'write_blocked', 'plugins.trade.backend_admin':'serve'},
+    'backend': {**PERP, **SPOT, 'plugins.trade.trade_backend':'TradeBackend._execute', 'plugins.trade.execution_owner':'desk_gate', 'plugins.trade.backend_admin':'serve'},
 }
 
 
@@ -85,6 +85,10 @@ def measure(manifest, anchors):
         if digest != manifest['modules'].get(name): raise RuntimeError('release blob differs: '+name)
         func=mod
         for part in anchor.split('.'): func=getattr(func,part)
+        if name=='plugins.trade.execution_owner' and anchor=='desk_gate':
+            from contextlib import contextmanager
+            if func.__code__ is not contextmanager(lambda: None).__code__: raise RuntimeError('unknown authority wrapper')
+            func=func.__wrapped__
         live=getattr(func,'__code__',None)
         if live is None or live.co_qualname!=anchor or Path(live.co_filename).resolve()!=file or not any(
             c.co_qualname==anchor and c==live for c in _codes(compile(data,str(file),'exec',dont_inherit=True,optimize=sys.flags.optimize))
@@ -96,7 +100,7 @@ def measure(manifest, anchors):
 def record(surface, manifest_path, runtime):
     manifest=json.loads(manifest_path.read_text()); observed=measure(manifest,SURFACES[surface])
     observed.update(surface=surface,epoch=(runtime/'epoch').read_text())
-    private_json(runtime/(surface+'.origins.json'),observed)
+    private_json(runtime/f'{surface}.{os.getpid()}.origins.json',observed)
     return observed
 
 
@@ -104,6 +108,8 @@ def attest_frontend(name, client):
     # Required for actual cutover; missing evidence always blocks enable-live.
     if not MANIFEST.is_file(): return
     from .trade_client import SocketTradeClient
+    from .execution_owner import owner_path
+    if owner_path() != STATE/'owner.json': raise RuntimeError('unexpected local ownership gate')
     if type(client) is not SocketTradeClient: raise RuntimeError('frontend must use socket client')
     if (Path(client.socket_path) != RUNTIME/'trade.sock' or Path(client.token_path) != RUNTIME/'token'):
         raise RuntimeError('frontend transport points to a different backend')

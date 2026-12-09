@@ -1,0 +1,80 @@
+"""Exercise operator commands in a disposable mount namespace (never the host).
+
+Run via the isolated runner described in UNIFIED_BACKEND.md. This file has no
+standalone main and intentionally refuses a non-tmpfs runtime/state/config.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+import pytest
+
+
+def test_process_cli_readonly_origins_transfer_rehearsal(tmp_path):
+    # This test starts a real subprocess with the production path layout. Don't
+    # infer isolation from environment variables alone. Require the runner's
+    # canary mount + isolated filesystem sources, and a new empty net namespace.
+    mounts=Path('/proc/self/mountinfo').read_text().splitlines()
+    if not (Path('/unified-rehearsal-fixture').is_file() and all(
+        any(row.split()[4]==d and ' - tmpfs ' in row for row in mounts) for d in ('/etc','/run','/var'))):
+        pytest.skip('disposable rehearsal mount namespace required')
+    assert Path('/proc/net/dev').read_text().splitlines()[-1].split(':')[0].strip()=='lo'
+    from plugins.trade import trade_runtime_identity as identity
+    assert not identity.MANIFEST.exists() and not identity.STATE.exists()
+    assert Path('/usr/bin/systemctl').read_text().startswith('#!/bin/sh\n# isolated unit fixture')
+    cli=[sys.executable,'-m','plugins.trade.backend_admin']
+    def call(*args,success=True):
+        run=subprocess.run(cli+list(args), text=True,capture_output=True,timeout=10)
+        assert (run.returncode==0)==success, (args,run.stderr)
+        return json.loads(run.stdout) if success and run.stdout.strip() else run.stderr
+    # Make an actual local commit from the code mounted by the isolation harness.
+    repo=tmp_path/'release-index'; repo.mkdir(); dst=repo/'plugins/trade'; dst.mkdir(parents=True)
+    import shutil
+    trade=Path(identity.__file__).resolve().parent
+    for p in trade.rglob('*.py'):
+        rel=p.relative_to(trade)
+        if 'tests' in rel.parts: continue
+        target=dst/rel; target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(p,target)
+    def git(*args):
+        return subprocess.check_output(['git','-C',str(repo),'-c','user.name=fixture','-c','user.email=nobody@invalid',*args],text=True).strip()
+    git('init','-q');git('add','plugins');git('commit','-qm','rehearsal release')
+    identity.MANIFEST.parent.mkdir(mode=0o700);call('manifest','--repo',str(repo),'--revision',git('rev-parse','HEAD'),'--release-root',str(trade.parents[1]),'--out',str(identity.MANIFEST))
+    env=dict(os.environ,TRADE_BACKEND_SOCKET=str(identity.RUNTIME/'trade.sock'),TRADE_BACKEND_TOKEN=str(identity.RUNTIME/'token'),WEB_PASSWORD='fixture-only',WEB_SESSION_SECRET='inert-local-fixture')
+    # A fixture manager reads only these synthetic PIDs. No system bus is available.
+    processes=[]
+    def launch(args, **kw):
+        child=subprocess.Popen(args,stderr=subprocess.PIPE,stdout=subprocess.DEVNULL,text=True,**kw); processes.append(child);return child
+    def ready(path, child):
+        end=time.monotonic()+10
+        while time.monotonic()<end:
+            if child.poll() is not None: pytest.fail(child.stderr.read())
+            if path.exists(): return
+            time.sleep(.02)
+        pytest.fail('timeout waiting for '+str(path))
+    try:
+        backend=launch(cli+['serve']);ready(identity.RUNTIME/'admin.sock',backend)
+        start=call('status'); assert not start.get('live_enabled',start.get('live_writes',False))
+        call('acquire',success=False)  # old units not masked
+        Path('/run/fixture-masked').touch();call('acquire');call('enable-live',success=False)
+        for name,setup,surface in (
+                ('telegram','from plugins.trade.wizard import TradeWizard; from plugins.trade.tradespot_wizard import TradeSpotWizard; TradeWizard(); TradeSpotWizard()', 'telegram-spot'),
+                ('webtrade','from plugins.trade.webtrade.app import create_app; app=create_app()', 'webtrade'),
+                ('webtrade2','from plugins.trade.webtrade2.app import create_app; app=create_app(); assert app.state.phase2.desk is app.state.service.desk', 'webtrade2')):
+            bound=tmp_path/(name+'.ready')
+            child=launch([sys.executable,'-c',setup+'; from pathlib import Path; Path('+repr(str(bound))+').touch(); import signal;signal.pause()'],env=env)
+            Path('/run/fixture-'+name).write_text(str(child.pid));ready(bound,child);ready(identity.RUNTIME/f'{surface}.{child.pid}.origins.json',child)
+        reports=call('origins');assert set(reports)==set(identity.SURFACES)
+        assert call('enable-live')['mode']=='live'
+        assert call('drain')['mode']=='draining'
+        assert call('transfer')['mode']=='transferred'
+        assert call('status')['live_writes'] is False
+        assert json.loads((identity.STATE/'owner.json').read_text())['owner']=='legacy'
+        assert (identity.STATE/'operations.jsonl').read_bytes()==b''
+    finally:
+        for child in reversed(processes):
+            child.terminate()
+            try: child.wait(timeout=8)
+            except subprocess.TimeoutExpired: child.kill();child.wait()
