@@ -4037,7 +4037,7 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                     child_order_ids.append(str(child_response.order.exchange_order_id))
                 _emit_progress_entry(
                     request,
-                    status="acknowledged", placed=accepted_count, total=len(children),
+                    status="acknowledged", placed=child_idx + 1, total=len(children),
                     symbol=requested_symbol, submission_mode="sequential",
                     current_child=child_idx + 1, accepted=accepted_count,
                     accepted_volume=_decimal_text(accepted_volume),
@@ -4047,7 +4047,7 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 continue
             _emit_progress_entry(
                 request,
-                status="complete", placed=accepted_count, total=len(children),
+                status="complete", placed=child_idx + 1, total=len(children),
                 symbol=requested_symbol, submission_mode="sequential",
                 current_child=child_idx + 1, accepted=accepted_count, rejected=1,
                 accepted_volume=_decimal_text(accepted_volume),

@@ -3129,9 +3129,10 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     def _vest_emit(child_index: int, status: str, *, milestone: bool = False) -> None:
         _emit_progress_entry(
             request,
-            status=status, placed=len(succeeded), total=len(children),
+            status=status, placed=child_index + 1, total=len(children),
             symbol=resolved_symbol, submission_mode="sequential",
             current_child=child_index + 1, accepted=len(succeeded),
+            accepted_volume=str(sum((Decimal(p["size"]) for p in succeeded), Decimal("0"))),
             rejected=len(failed_children),
             unsubmitted=len(children) - child_index - 1,
             elapsed_seconds=max(0.0, time.monotonic() - t0),
@@ -3333,9 +3334,11 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         )
     _emit_progress_entry(
         request,
-        status="complete", placed=len(succeeded), total=len(children),
+        status="complete", placed=len(succeeded) + len(failed_children), total=len(children),
         symbol=resolved_symbol, submission_mode="sequential",
-        accepted=len(succeeded), rejected=len(failed_children), unsubmitted=0,
+        accepted=len(succeeded),
+        accepted_volume=str(sum((Decimal(p["size"]) for p in succeeded), Decimal("0"))),
+        rejected=len(failed_children), unsubmitted=0,
         elapsed_seconds=max(0.0, time.monotonic() - t0), milestone=True,
     )
     return make_success(

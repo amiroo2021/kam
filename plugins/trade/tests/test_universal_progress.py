@@ -528,18 +528,32 @@ class TestDeskRouting:
     """/trade must read TradeDesk agents and /tradespot must read SpotDesk agents."""
 
     def test_wizards_bind_their_own_desk(self):
+        """/trade and /tradespot keep separate desks.
+
+        plugins.trade.tests.conftest._isolate_trade_test_state resets
+        tradedesk._default_desk before every test. That makes
+        ``_WIZARD._desk is get_tradedesk()`` order-dependent: the module
+        wizard was bound at import, and the getter returns a new desk
+        after the reset. The production contract is the constructor bind,
+        which this test checks on a fresh wizard, plus the live module
+        wizards remaining on different desk types.
+        """
         from plugins.trade import wizard as perp_wizard
         from plugins.trade import tradespot_wizard as spot_wizard
         from plugins.trade.progress_dispatcher import _read_capability
 
-        assert perp_wizard._WIZARD._desk is perp_wizard.get_tradedesk()
-        assert spot_wizard._WIZARD._desk is spot_wizard.get_spotdesk()
+        assert type(perp_wizard._WIZARD._desk).__name__ == "TradeDesk"
+        assert type(spot_wizard._WIZARD._desk).__name__ == "SpotDesk"
         assert perp_wizard._WIZARD._desk is not spot_wizard._WIZARD._desk
 
-        # Perp agent with a live ladder path reads through TradeDesk.
+        fresh_perp = perp_wizard.TradeWizard()
+        fresh_spot = spot_wizard.TradeSpotWizard()
+        assert fresh_perp._desk is perp_wizard.get_tradedesk()
+        assert fresh_spot._desk is spot_wizard.get_spotdesk()
+        assert fresh_perp._desk is not fresh_spot._desk
+
         perp_mode, _ = _read_capability(perp_wizard._WIZARD, "azverse")
         assert perp_mode == "sequential"
-        # AZverse spot registers only "balance": SpotDesk must not activate progress.
         assert _read_capability(spot_wizard._WIZARD, "azverse") == (None, None)
 
 

@@ -100,6 +100,13 @@ def ladder_progress_text(payload: Optional[Mapping[str, Any]] = None) -> str:
         lines.append(f"Current child: {min(placed + 1, total)}")
 
     # ── state counters ──
+    # Accepted and rejected are shown only when the agent supplied them.
+    # A missing key is not the same as zero, and unknown is never relabelled
+    # as rejected.
+    if info.get("accepted") is not None:
+        lines.append(f"Accepted: {int(info.get('accepted') or 0)}")
+    if info.get("rejected") is not None:
+        lines.append(f"Rejected: {int(info.get('rejected') or 0)}")
     lines.extend([
         f"Unknown: {int(info.get('unknown') or 0)}",
         f"Failed: {int(info.get('failed') or 0)}",

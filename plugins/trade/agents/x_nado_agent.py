@@ -1846,7 +1846,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             ok_children = [c for _i, c in done_results if c.get("ok") and c.get("digest")]
             _emit_progress_entry(
                 request,
-                status="acknowledged", placed=len(ok_children), total=count,
+                status="acknowledged", placed=len(done_results), total=count,
                 symbol=_display_symbol(meta), submission_mode=mode,
                 current_child=len(done_results), accepted=len(ok_children),
                 rejected=len(done_results) - len(ok_children),
@@ -1953,7 +1953,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                 else None
             ),
         )
-        _emit_progress_entry(request, status="complete", placed=len(ids), total=count, symbol=_display_symbol(meta), submission_mode="sequential", accepted=len(ids), elapsed_seconds=max(0.0, time.monotonic()-t0), milestone=True)
+        _emit_progress_entry(request, status="complete", placed=count, total=count, symbol=_display_symbol(meta), submission_mode="sequential", accepted=len(ids), elapsed_seconds=max(0.0, time.monotonic()-t0), milestone=True)
         if result.verified:
             return make_success(
                 operation="ladder",

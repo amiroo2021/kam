@@ -2632,7 +2632,7 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 })
         batches.append({"submitted": len(chunk), "accepted": len(added) if isinstance(added, list) else 0, "ok": True})
         _emit_progress_entry(
-            request, status="acknowledged", placed=accepted, total=order_count,
+            request, status="acknowledged", placed=accepted + rejected_total, total=order_count,
             symbol=requested_symbol, submission_mode="batch",
             current_batch=start // _LADDER_MAX_BATCH + 1, total_batches=ladder_batch_total,
             accepted=accepted, rejected=rejected_total,
