@@ -114,6 +114,22 @@ _USER_AGENT = (
 _CONTRACT_CACHE: Dict[str, Any] = {"ts": 0.0, "by_symbol": {}, "by_base": {}}
 _CONTRACT_CACHE_TTL = 300.0
 
+# ── universal progress capability (Phase C) ──
+AGENT_LADDER_PROGRESS_MODE = "sequential"
+AGENT_LADDER_VERIFY_MODE = "ack"
+
+
+def _emit_progress_entry(request: Dict[str, Any], **payload: Any) -> None:
+    """Safe emit into the shared progress contract.  Never raises."""
+    cb = request.get("on_progress")
+    if not callable(cb):
+        return
+    try:
+        cb(payload)
+    except Exception:
+        pass
+
+
 
 # ---------------------------------------------------------------------------
 # Env

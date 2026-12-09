@@ -237,6 +237,22 @@ _BASE_URL_SUFFIXES = ("BASE_URL", "API_BASE", "URL")
 _AGENT_PUBLIC_KEY_SUFFIXES = ("AGENT_PUBLIC_KEY", "AGENT_PUBKEY", "SIGNER", "SIGNER_PUBLIC_KEY")
 _SIGNATURE_DOMAIN_SUFFIXES = ("SIGNATURE_DOMAIN", "DOMAIN", "NETWORK")
 
+# ── universal progress capability (Phase C) ──
+AGENT_LADDER_PROGRESS_MODE = "batch"
+AGENT_LADDER_VERIFY_MODE = "ack"
+
+
+def _emit_progress_entry(request: Dict[str, Any], **payload: Any) -> None:
+    """Safe emit into the shared progress contract.  Never raises."""
+    cb = request.get("on_progress")
+    if not callable(cb):
+        return
+    try:
+        cb(payload)
+    except Exception:
+        pass
+
+
 
 def _hermes_home() -> Path:
     return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()

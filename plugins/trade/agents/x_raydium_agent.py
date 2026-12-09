@@ -60,6 +60,22 @@ _ALIAS_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _BASE58_INDEX = {ch: index for index, ch in enumerate(_BASE58_ALPHABET)}
 
+# ── universal progress capability (Phase C) ──
+AGENT_LADDER_PROGRESS_MODE = "sequential"
+AGENT_LADDER_VERIFY_MODE = "ack"
+
+
+def _emit_progress_entry(request: Dict[str, Any], **payload: Any) -> None:
+    """Safe emit into the shared progress contract.  Never raises."""
+    cb = request.get("on_progress")
+    if not callable(cb):
+        return
+    try:
+        cb(payload)
+    except Exception:
+        pass
+
+
 
 def _hermes_home() -> Path:
     return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()

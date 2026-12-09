@@ -64,6 +64,22 @@ name = "rise"
 RISE_V2_MAX_INT = (1 << 48) - 1
 RISE_V2_DEFAULT_ID = "0"
 
+# ── universal progress capability (Phase C) ──
+AGENT_LADDER_PROGRESS_MODE = "sequential"
+AGENT_LADDER_VERIFY_MODE = "ack"
+
+
+def _emit_progress_entry(request: Dict[str, Any], **payload: Any) -> None:
+    """Safe emit into the shared progress contract.  Never raises."""
+    cb = request.get("on_progress")
+    if not callable(cb):
+        return
+    try:
+        cb(payload)
+    except Exception:
+        pass
+
+
 
 def _rise_normalize_v2_client_order_id(candidate):
     """Validate and normalize a caller-supplied client_order_id for Rise.

@@ -28,6 +28,22 @@ API_TIMEOUT_SECONDS = 30
 _USER_AGENT = "Hermes-KAM-AZverseSpotAgent/1.0"
 _STABLE_ASSETS = frozenset({"USDT", "USDC", "USD", "FDUSD", "BUSD", "TUSD", "DAI"})
 
+# ── universal progress capability (Phase C) ──
+AGENT_LADDER_PROGRESS_MODE = "sequential"
+AGENT_LADDER_VERIFY_MODE = "ack"
+
+
+def _emit_progress_entry(request: Dict[str, Any], **payload: Any) -> None:
+    """Safe emit into the shared progress contract.  Never raises."""
+    cb = request.get("on_progress")
+    if not callable(cb):
+        return
+    try:
+        cb(payload)
+    except Exception:
+        pass
+
+
 
 def list_accounts() -> List[str]:
     return sorted(futures._discover_credential_map())

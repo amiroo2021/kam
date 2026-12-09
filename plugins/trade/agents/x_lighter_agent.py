@@ -209,6 +209,22 @@ LIGHTER_VOLUME_QUOTA_HEADROOM_RATIO = 0.10
 # How long a tier/quota probe result is trusted before re-reading.
 LIGHTER_TIER_CACHE_TTL_SECONDS = 300.0
 
+# ── universal progress capability (Phase C) ──
+AGENT_LADDER_PROGRESS_MODE = "sequential"
+AGENT_LADDER_VERIFY_MODE = "ack"
+
+
+def _emit_progress_entry(request: Dict[str, Any], **payload: Any) -> None:
+    """Safe emit into the shared progress contract.  Never raises."""
+    cb = request.get("on_progress")
+    if not callable(cb):
+        return
+    try:
+        cb(payload)
+    except Exception:
+        pass
+
+
 # Per-account ceiling on how many transactions we will place in one
 # rolling window even for Premium. This is the "conservative,
 # configurable headroom rather than assuming unlimited throughput"

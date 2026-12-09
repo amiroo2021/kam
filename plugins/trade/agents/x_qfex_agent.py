@@ -70,6 +70,22 @@ _SECRET_KEY_ALIASES = ("SECRET_KEY", "SECRETKEY", "API_SECRET", "APISECRET", "SE
 _BASE_URL_ALIASES = ("BASE_URL", "API_BASE", "URL")
 _ACCOUNT_ID_ALIASES = ("ACCOUNT_ID", "ACCOUNTID", "SUBACCOUNT_ID", "SUBACCOUNTID")
 
+# ── universal progress capability (Phase C) ──
+AGENT_LADDER_PROGRESS_MODE = "sequential"
+AGENT_LADDER_VERIFY_MODE = "ack"
+
+
+def _emit_progress_entry(request: Dict[str, Any], **payload: Any) -> None:
+    """Safe emit into the shared progress contract.  Never raises."""
+    cb = request.get("on_progress")
+    if not callable(cb):
+        return
+    try:
+        cb(payload)
+    except Exception:
+        pass
+
+
 
 def _hermes_home() -> Path:
     return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()

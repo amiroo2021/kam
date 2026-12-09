@@ -89,6 +89,22 @@ _POS_SHORT = 2
 # OrderStatus open-ish
 _ST_OPEN = {1, 2, 3, 8, 9}  # Pending, Open, PartiallyFilled, Untriggered, Triggered
 
+# ── universal progress capability (Phase C) ──
+AGENT_LADDER_PROGRESS_MODE = "sequential"
+AGENT_LADDER_VERIFY_MODE = "ack"
+
+
+def _emit_progress_entry(request: Dict[str, Any], **payload: Any) -> None:
+    """Safe emit into the shared progress contract.  Never raises."""
+    cb = request.get("on_progress")
+    if not callable(cb):
+        return
+    try:
+        cb(payload)
+    except Exception:
+        pass
+
+
 
 # ---------------------------------------------------------------------------
 # Env / credentials
