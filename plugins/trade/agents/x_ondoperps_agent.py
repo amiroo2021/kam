@@ -2560,8 +2560,12 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         try:
             response = _signed_post(credentials, f"{_PATH_PERPS_ORDERS}/batch", {"orders": chunk})
         except OndoHTTPError as exc:
-            batches.append({"submitted": len(chunk), "accepted": 0, "ok": False, "reason": str(exc.code)})
-            failed_orders.append({"batch_index": start // _LADDER_MAX_BATCH, "size": len(chunk), "error": str(exc.code)})
+            # OndoHTTPError exposes ``status``/``path``/``body``; there is no
+            # ``code`` attribute (reading it raised AttributeError and masked
+            # the real batch failure).
+            reason = f"HTTP {exc.status}"
+            batches.append({"submitted": len(chunk), "accepted": 0, "ok": False, "reason": reason})
+            failed_orders.append({"batch_index": start // _LADDER_MAX_BATCH, "size": len(chunk), "error": reason})
             break
         except Exception as exc:  # noqa: BLE001
             batches.append({"submitted": len(chunk), "accepted": 0, "ok": False, "reason": "BATCH_FAILED"})
@@ -3127,7 +3131,7 @@ def _cancel_order_group(account: str, request: Dict[str, Any]) -> CanonicalRespo
             status_code = "CANCEL_FAILED"
             if exc.status == 429 or "too_many_requests" in exc.body or "rate" in exc.body.lower():
                 status_code = "RATE_LIMITED"
-            status_message = _redact(sanitize_error_message(exc.body or f"HTTP {exc.code}"))
+            status_message = _redact(sanitize_error_message(exc.body or f"HTTP {exc.status}"))
             batches.append({
                 "submitted": len(chunk),
                 "accepted": 0,
