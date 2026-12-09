@@ -14,7 +14,7 @@ import stat
 STATE_DIR = Path('/var/lib/kam-trade-backend')
 RUNTIME_DIR = Path('/run/kam-trade-backend')
 READ_OPERATIONS = frozenset({
-    'balance', 'positions_orders', 'positions', 'open_orders', 'market_price',
+    'balance', 'positions_orders', 'positions_management', 'positions', 'open_orders', 'market_price', 'candles',
     'resolve_instrument', 'list_instruments', 'get_tickers', 'plan_ladder',
     'preview', 'portfolio', 'account_snapshot', 'ladder_capacity',
     'ladder_reconcile', 'orders', 'order_history', 'preview_order', 'fills', 'order_status',

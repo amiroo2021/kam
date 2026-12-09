@@ -188,7 +188,12 @@ def test_ambiguous_normal_failure_restarted_and_reconciled(site):
         # Same-process fixture: prior PID and /proc start still match, so even
         # after a clean stop there is insufficient proof to reclaim here.
         with pytest.raises(RuntimeError, match='still alive'): successor.reclaim_stale_owner()
-        assert request(successor)['state'] == 'reconciled_accepted'
+        replay = request(successor)
+        assert replay['state'] == 'reconciled_accepted'
+        assert replay['result']['success'] is True
+        assert replay['result']['data']['operation_id'] == 'preview-one'
+        assert replay['result']['data']['state'] == 'reconciled_accepted'
+        assert replay['result'].get('error') is None
         assert len(agent.calls) == 1
     finally: successor.stop()
 
@@ -273,6 +278,48 @@ def test_pre_dispatch_correlation_includes_allowlisted_child_references(site):
         assert payload['correlation']['children'] == [{'client_order_id':'child-1','order_id':'o1'}]
         assert payload['started_at'] > 0
     finally: backend.stop()
+
+
+def test_environment_never_redirects_authority(tmp_path, monkeypatch):
+    monkeypatch.setenv('TRADE_EXECUTION_OWNER_FILE', str(tmp_path / 'redirect.json'))
+    monkeypatch.setenv('TRADE_BACKEND_SOCKET', str(tmp_path / 'redirect.sock'))
+    assert owner.owner_path() == Path('/var/lib/kam-trade-backend/owner.json')
+
+
+def test_private_artifacts_even_with_wide_service_umask(site):
+    import os, stat
+    root, perp, spot, _ = site
+    backend = TradeBackend(perp,root,spot,fence_check=lambda:True)
+    saved = os.umask(0)
+    try:
+        backend.start()
+        backend.acquire_execution()
+        assert stat.S_IMODE(backend.runtime_dir.stat().st_mode) == 0o700
+        for path in (backend.socket_path,backend.token_path,backend.owner_file,backend.journal_path,
+                     root/'owner.lock',root/'transition.lock'):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    finally:
+        os.umask(saved); backend.stop()
+
+
+def test_stop_holds_process_lock_until_worker_exits(site):
+    root, perp, spot, agent = site
+    backend = TradeBackend(perp,root,spot,fence_check=lambda:True)
+    successor = TradeBackend(perp,root,spot)
+    backend.start()
+    try:
+        backend.acquire_execution(); backend.enable_live_writes()
+        agent.release.clear()
+        job = threading.Thread(target=request,args=(backend,)); job.start(); assert agent.started.wait(2)
+        halt = threading.Thread(target=backend.stop); halt.start()
+        halt.join(.3)
+        assert halt.is_alive()
+        with pytest.raises(RuntimeError,match='in progress'): successor.start()
+        agent.release.set(); job.join(2); halt.join(2)
+        assert not halt.is_alive()
+        successor.start(); assert successor._status('preview-one')['state'] == 'complete'
+    finally:
+        agent.release.set(); backend.stop(); successor.stop()
 
 
 def test_definite_rejection_is_not_complete(site):

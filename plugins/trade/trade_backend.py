@@ -262,7 +262,16 @@ class TradeBackend:
                 raise ValueError('authoritative venue evidence required')
             if operation_id in self._active or row['state'] not in {'pending','ambiguous'}:
                 raise RuntimeError('only inactive pending or ambiguous writes can be reconciled')
-            resolved = dict(row, state='reconciled_' + outcome, evidence=evidence, resubmitted=False)
+            state = 'reconciled_' + outcome
+            context = row['correlation']
+            # The original venue response remains in the preceding durable row.
+            # Do not return its old failure (or success) as the reconciled result.
+            receipt = {k:context.get(k, '') for k in ('operation','exchange','account')}
+            receipt.update(success=outcome == 'accepted',
+                           data={'state':state,'operation_id':operation_id,'resubmitted':False})
+            if outcome == 'rejected':
+                receipt['error'] = {'code':'RECONCILED_REJECTED','message':'Venue rejection confirmed by reconciliation.'}
+            resolved = dict(row, state=state, result=receipt, evidence=evidence, resubmitted=False)
             self._append(resolved)
             return dict(resolved)
 
