@@ -1060,16 +1060,6 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         total_volume = _decimal_or_zero(_resolve_request_value(request, "total_volume", aliases=["volume"]))
         start_price = _decimal_or_zero(_resolve_request_value(request, "start_price"))
         end_price = _decimal_or_zero(_resolve_request_value(request, "end_price"))
-
-        # ── universal progress: initial ladder milestone ──
-        t0 = time.monotonic()
-        _emit_progress_entry(request,
-            status="submitting", placed=0, total=order_count,
-            symbol=symbol,
-            submission_mode="sequential",
-            unsubmitted=order_count,
-            elapsed_seconds=0.0,
-        )
         if not symbol:
             return make_failure(operation="ladder", exchange=name, account=account, code="MISSING_SYMBOL", message="Symbol is required.")
         if side not in {"buy", "sell"}:
@@ -1092,6 +1082,8 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         child_order_ids: List[int] = []
         batches: List[Dict[str, Any]] = []
         accepted_volume = Decimal("0")
+        t0 = time.monotonic()
+        _emit_progress_entry(request, status="submitting", placed=0, total=order_count, symbol=symbol, submission_mode="sequential", unsubmitted=order_count, elapsed_seconds=0.0)
         for child in children:
             try:
                 submission = _submit_order(
@@ -1128,6 +1120,7 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             if submission.get("exchange_order_id") is not None:
                 child_order_ids.append(int(submission["exchange_order_id"]))
             batches.append({"submitted": 1, "accepted": 1, "ok": True})
+            _emit_progress_entry(request, status="submitting", placed=accepted, total=order_count, symbol=symbol, submission_mode="sequential", current_child=accepted, accepted=accepted, unsubmitted=order_count-accepted, elapsed_seconds=max(0.0, time.monotonic()-t0))
         orders = _fetch_open_orders(credentials)
         verified_count = 0
         matched_ids: List[int] = []
@@ -1163,6 +1156,7 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             child_order_ids=(matched_ids or child_order_ids) or None,
             batches=batches or None,
         )
+        _emit_progress_entry(request, status="complete", placed=accepted, total=order_count, symbol=symbol, submission_mode="sequential", accepted=accepted, elapsed_seconds=max(0.0, time.monotonic()-t0), milestone=True)
         if verified:
             return make_success(operation="ladder", exchange=name, account=credentials["account"], ladder=ladder_result)
         return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="VERIFICATION_FAILED", message="Ladder submission could not be verified.", ladder=ladder_result)

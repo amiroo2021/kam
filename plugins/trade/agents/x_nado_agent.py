@@ -1937,6 +1937,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                 else None
             ),
         )
+        _emit_progress_entry(request, status="complete", placed=len(ids), total=count, symbol=_display_symbol(meta), submission_mode="sequential", accepted=len(ids), elapsed_seconds=max(0.0, time.monotonic()-t0), milestone=True)
         if result.verified:
             return make_success(
                 operation="ladder",

@@ -2277,6 +2277,8 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         omitted_below_minimum = 0
         first_error: Optional[str] = None
 
+        t0 = time.monotonic()
+        _emit_progress_entry(request, status="submitting", placed=0, total=count, symbol=_display_symbol(native) or native, submission_mode="sequential", unsubmitted=count, elapsed_seconds=0.0)
         for idx, (price, size) in enumerate(zip(prices, sizes)):
             child = _place_limit_child(
                 credentials,
@@ -2310,6 +2312,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                     omitted_below_minimum += 1
                 if first_error is None:
                     first_error = err
+            _emit_progress_entry(request, status="submitting", placed=idx+1, total=count, symbol=_display_symbol(native) or native, submission_mode="sequential", current_child=idx+1, accepted=len(submitted_children), unsubmitted=count-(idx+1), elapsed_seconds=max(0.0, time.monotonic()-t0))
             if idx + 1 < count:
                 time.sleep(LADDER_CHILD_PAUSE_SECONDS)
 
@@ -2351,6 +2354,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                 _redact(first_error, credentials) if first_error and partial else None
             ),
         )
+        _emit_progress_entry(request, status="complete", placed=len(ids), total=count, symbol=_display_symbol(native) or native, submission_mode="sequential", accepted=len(ids), elapsed_seconds=max(0.0, time.monotonic()-t0), milestone=True)
         if result.verified:
             return make_success(
                 operation="ladder",

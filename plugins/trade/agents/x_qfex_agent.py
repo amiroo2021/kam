@@ -1001,16 +1001,6 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         side_q = _qfex_side(side_in)
         count = int(str(request.get("order_count") or "0").strip())
         total = Decimal(str(request.get("total_volume") or "0").strip())
-
-        # ── universal progress: initial ladder milestone ──
-        t0 = time.monotonic()
-        _emit_progress_entry(request,
-            status="submitting", placed=0, total=count,
-            symbol=native,
-            submission_mode="sequential",
-            unsubmitted=count,
-            elapsed_seconds=0.0,
-        )
         start = Decimal(str(request.get("start_price") or "0").strip())
         end = Decimal(str(request.get("end_price") or "0").strip())
     except Exception:  # noqa: BLE001
@@ -1037,6 +1027,8 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         child_ids: list[str | int] = []
         submitted_volume = Decimal("0")
         first_error = ""
+        t0 = time.monotonic()
+        _emit_progress_entry(request, status="submitting", placed=0, total=count, symbol=_display_symbol(native), submission_mode="sequential", unsubmitted=count, elapsed_seconds=0.0)
         for idx, (price, size) in enumerate(zip(prices, sizes)):
             child_client_id = uuid.uuid4().hex[:32]
             resp = _new_order(
@@ -1068,6 +1060,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                     "error": None if ok else (resp.error.message if resp.error else "failed"),
                 }
             )
+            _emit_progress_entry(request, status="submitting", placed=idx+1, total=count, symbol=_display_symbol(native), submission_mode="sequential", current_child=idx+1, accepted=len(child_ids), unsubmitted=count-(idx+1), elapsed_seconds=max(0.0, time.monotonic()-t0))
         submitted = sum(1 for b in batches if b.get("ok"))
         verified = submitted == count
         partial = submitted not in {0, count}
@@ -1089,6 +1082,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             batches=batches,
             exchange_reason=first_error or None,
         )
+        _emit_progress_entry(request, status="complete", placed=submitted, total=count, symbol=_display_symbol(native), submission_mode="sequential", accepted=submitted, elapsed_seconds=max(0.0, time.monotonic()-t0), milestone=True)
         if verified:
             return make_success(operation="ladder", exchange=name, account=credentials["account"], ladder=result)
         return make_failure(operation="ladder", exchange=name, account=credentials["account"], code="PARTIAL_LADDER" if partial else "LADDER_FAILED", message=first_error or f"Submitted {submitted}/{count} QFEX ladder orders.", ladder=result)

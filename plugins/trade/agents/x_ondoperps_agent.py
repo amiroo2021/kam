@@ -2571,6 +2571,8 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     child_order_ids: List[int] = []
     raw_child_order_ids: List[str] = []
     failed_orders: List[Dict[str, Any]] = []
+    t0 = time.monotonic()
+    _emit_progress_entry(request, status="submitting", placed=0, total=order_count, symbol=requested_symbol, submission_mode="batch", unsubmitted=order_count, elapsed_seconds=0.0)
     for start in range(0, len(child_orders), _LADDER_MAX_BATCH):
         chunk = child_orders[start:start + _LADDER_MAX_BATCH]
         try:
@@ -2638,6 +2640,7 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         child_order_ids=child_order_ids or None,
         batches=batches or None,
     )
+    _emit_progress_entry(request, status="complete", placed=accepted, total=order_count, symbol=requested_symbol, submission_mode="batch", accepted=accepted, elapsed_seconds=max(0.0, time.monotonic()-t0), milestone=True)
     if verified:
         return make_success(
             operation="ladder",

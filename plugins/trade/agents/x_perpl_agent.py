@@ -2026,6 +2026,8 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
             raise
         prices = _build_ladder_prices(start, end, count, pd)
         ttl = int(matched.get("order_ttl_blocks") or 20)
+        t0 = time.monotonic()
+        _emit_progress_entry(request, status="submitting", placed=0, total=count, symbol=str(matched["name"]), submission_mode="batch", unsubmitted=count, elapsed_seconds=0.0)
         frames: List[Dict[str, Any]] = []
         omitted = 0
         for px, sz in zip(prices, sizes):
@@ -2079,6 +2081,7 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
             oid = row.get("oid")
             if oid is not None:
                 child_ids.append(oid)
+        _emit_progress_entry(request, status="complete", placed=n_ok, total=count, symbol=str(matched["name"]), submission_mode="batch", accepted=n_ok, elapsed_seconds=max(0.0, time.monotonic()-t0), milestone=True)
         return make_success(
             operation="ladder",
             exchange=name,
