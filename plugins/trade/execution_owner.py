@@ -197,8 +197,14 @@ def desk_gate(request):
             elif worker:
                 expected = dict(process_identity(), owner='backend', generation=worker[1])
                 error = None if record == expected else 'EXECUTION_OWNED'
+            elif record['owner'] == 'legacy':
+                # A surviving owner record alone is not authority after history loss.
+                # Use the same read-only journal check as handoff, under our fence.
+                from .trade_backend import release_ownership
+                release_ownership(path.parent)
+                error = None
             else:
-                error = None if record['owner'] == 'legacy' else 'EXECUTION_OWNED'
+                error = 'EXECUTION_OWNED'
         except (ValueError, OSError, RuntimeError):
             error = 'EXECUTION_OWNER_INVALID'
         yield error

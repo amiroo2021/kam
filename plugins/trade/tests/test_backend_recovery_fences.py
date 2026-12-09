@@ -43,6 +43,27 @@ def test_lost_authority_is_not_fresh_even_after_clean_completion(site, lose_jour
     assert not b.owner_file.exists() and len(agent.calls) == 1
 
 
+@pytest.mark.parametrize('damage', ['missing', 'symlink', 'permissions', 'corrupt'])
+def test_legacy_desks_require_safe_authoritative_journal(site, damage):
+    root, perp, spot, agent = site
+    journal = root / 'operations.jsonl'
+    if damage == 'missing':
+        journal.unlink()
+    elif damage == 'symlink':
+        target = journal.rename(root / 'other')
+        journal.symlink_to(target)
+    elif damage == 'permissions':
+        journal.chmod(0o644)
+    else:
+        journal.write_text('invalid history\n')
+    for desk in (perp, spot):
+        result = desk.execute(dict(operation='new_order', account='paper', exchange='demo'))
+        assert not result.success and result.error.code == 'EXECUTION_OWNER_INVALID'
+    assert not agent.calls
+    if damage == 'missing':
+        assert not journal.exists()
+
+
 def test_malformed_legacy_generation_is_not_authority(site):
     root, perp, spot, agent = site
     b = TradeBackend(perp, root, spot, fence_check=lambda: True); b.start()
@@ -154,6 +175,32 @@ def test_mexc_spot_journals_exact_wire_reference_before_dispatch(site, alias):
     finally: b.stop()
 
 
+@pytest.mark.parametrize('accepted', [False, True])
+def test_coherent_hibachi_ladder_can_transfer_without_replay(site, accepted):
+    root, perp, spot, agent = site
+    perp._agents['hibachi'] = agent
+    def execute(req):
+        agent.calls.append(req)
+        ladder = CanonicalLadderResult('BTC','buy','linear',2,2,'2','2',1,accepted,
+            status='success' if accepted else 'failed', child_order_ids=[42,43] if accepted else None,
+            accepted_child_count=2 if accepted else 0)
+        if accepted:
+            return make_success(operation='ladder', exchange='hibachi', account='paper', ladder=ladder)
+        return make_failure(operation='ladder', exchange='hibachi', account='paper', ladder=ladder,
+                            code='ORDER_REJECTED', message='rejected')
+    agent.execute = execute
+    b = TradeBackend(perp, root, spot, fence_check=lambda: True); b.start()
+    try:
+        b.acquire_execution(); b.enable_live_writes()
+        req = dict(operation='ladder', desk='perp', operation_id='coherent', exchange='hibachi', account='paper')
+        client = SocketTradeClient(b.socket_path,b.token_path); client.register_preview(req)
+        assert client.execute(apply_confirmation(req)).success == accepted
+        assert client.status('coherent')['state'] == ('complete' if accepted else 'rejected')
+        b.drain(); b.transfer_to_legacy()
+        assert client.execute(apply_confirmation(req)).success == accepted and len(agent.calls) == 1
+    finally: b.stop()
+
+
 @pytest.mark.parametrize('legacy_state', [None, 'rejected', 'partial'])
 def test_hibachi_failed_mixed_receipt_cannot_transfer_even_after_restart(site, legacy_state):
     root, perp, spot, agent = site
@@ -185,6 +232,58 @@ def test_hibachi_failed_mixed_receipt_cannot_transfer_even_after_restart(site, l
     finally: b.stop()
 
 
+@pytest.mark.parametrize('old_terminal', ['partial', 'complete'])
+def test_upgrade_mexc_conflict_blocks_offline_desk_until_independent_reconciliation(site, old_terminal):
+    root, perp, spot, agent = site
+    spot._agents['mexc'] = agent
+    def conflicting(req):
+        agent.calls.append(req)
+        flat = [dict(client_order_id='a', status='ACCEPTED', exchange_order_id='42'),
+                dict(client_order_id='b', status='REJECTED')]
+        batch = dict(status='PARTIAL', child_results=[flat[0], dict(flat[1], status='ACCEPTED')])
+        ladder = CanonicalLadderResult('BTC','buy','linear',2,1,'2','1',1,False,
+            partial=True, status='partial', child_order_ids=['42'], accepted_child_count=1,
+            omitted_order_count=1, batches=[batch])
+        return make_success(operation='ladder', exchange='mexc', account='paper', ladder=ladder,
+            data=dict(planned_child_count=2, accepted=1, rejected=1, unknown=0, not_attempted=0,
+                      ambiguous=False, submission_state='PARTIAL_REJECTED', child_results=flat))
+    agent.execute = conflicting
+    b = TradeBackend(perp, root, spot, fence_check=lambda: True); b.start()
+    try:
+        b.acquire_execution(); b.enable_live_writes()
+        client = SocketTradeClient(b.socket_path,b.token_path,desk='spot')
+        req = dict(operation='ladder', desk='spot', operation_id='old', exchange='mexc', account='paper')
+        client.register_preview(req); confirmed = apply_confirmation(req); client.execute(confirmed)
+    finally: b.stop()
+    history = rows(b); history[-1]['state'] = old_terminal
+    # A copied receipt is no more independent when persisted by an older operator tool.
+    if old_terminal == 'complete':
+        history.append(dict(history[-1], state='reconciled_accepted',
+                            evidence=json.dumps(history[-1]['result']['data']), resubmitted=False))
+    b.journal_path.write_text(''.join(json.dumps(row)+'\n' for row in history))
+    # An old release had already transferred to legacy using this verdict.
+    owner.set_owner(b.owner_file, 'legacy')
+    denied = spot.execute(dict(operation='new_order', account='paper', exchange='mexc'))
+    assert denied.error.code == 'EXECUTION_OWNER_INVALID' and len(agent.calls) == 1
+    b.start()
+    try:
+        assert b.reconcile('old')['state'] == 'pending'
+        receipt = client.status('old')['result']
+        for evidence in (None, receipt, json.dumps(receipt), json.dumps(receipt['data'])):
+            with pytest.raises(ValueError): b.reconcile('old', 'accepted', evidence)
+        with pytest.raises(ValueError): b.reconcile('old', 'partial', 'independent mixed ledger')
+        with pytest.raises(RuntimeError, match='unfinished'): b.acquire_execution()
+        assert client.execute(confirmed).data['state'] == 'pending'
+        b.reconcile('old', 'rejected', 'independent venue ledger case 84: neither child was accepted')
+    finally: b.stop()
+    b.start()
+    try:
+        assert client.status('old')['state'] == 'reconciled_rejected'
+        assert not client.execute(confirmed).success and len(agent.calls) == 1
+        b.acquire_execution(); b.drain(); b.transfer_to_legacy()
+    finally: b.stop()
+
+
 @pytest.mark.parametrize('alias', ['clientId','client_id','client_order_index','clOrdID','clientOrderIndex'])
 def test_supported_client_reference_aliases_remain_intact(site, alias):
     root, perp, spot, agent = site
@@ -197,8 +296,14 @@ def test_supported_client_reference_aliases_remain_intact(site, alias):
     finally: b.stop()
 
 
-@pytest.mark.parametrize('case,expected', [('all-known','partial'), ('missing-child','pending'),
-    ('duplicate-id','pending'), ('unknown','ambiguous'), ('still-pending','pending')])
+@pytest.mark.parametrize('case,expected', [
+    ('all-known','partial'), ('all-accepted','complete'), ('missing-child','pending'),
+    ('duplicate-id','pending'), ('unknown','ambiguous'), ('still-pending','pending'),
+    ('batch-disagrees','pending'), ('batch-missing','pending'), ('different-client','pending'),
+    ('accepted-without-id','pending'), ('rejected-with-id','pending'), ('duplicate-venue-id','pending'),
+    ('batch-ids','pending'), ('verified-ids','pending'), ('attempted-ids','pending'), ('ladder-ids','pending'),
+    ('omitted-disposition','pending'), ('child-disposition','pending'), ('conflicting-count','pending'), ('verified-mixed','pending'), ('complete-conflict','pending'),
+])
 def test_mexc_partial_rejected_requires_complete_child_accounting(site, case, expected):
     root, perp, spot, agent = site
     spot._agents['mexc'] = agent
@@ -213,22 +318,56 @@ def test_mexc_partial_rejected_requires_complete_child_accounting(site, case, ex
             if case == 'missing-child': children.pop()
             if case == 'unknown': children[1]['status'] = 'UNKNOWN'
             if case == 'still-pending': children[1]['status'] = 'PENDING'
-            ladder = CanonicalLadderResult('BTC','buy','linear',2,1,'2','1',1,False,
-                partial=True, status='partial', child_order_ids=['42'], accepted_child_count=1,
-                omitted_order_count=1, batches=[dict(status='PARTIAL',child_results=children)])
+            complete = case in {'all-accepted','complete-conflict','duplicate-venue-id'}
+            if complete: children[1].update(status='ACCEPTED',exchange_order_id='43')
+            if case == 'accepted-without-id': del children[0]['exchange_order_id']
+            if case == 'rejected-with-id': children[1]['exchange_order_id'] = '43'
+            if case == 'duplicate-venue-id': children[1]['exchange_order_id'] = '42'
+            if case == 'child-disposition': children[1]['submission_classification'] = 'ACCEPTED'
+            accepted = 2 if complete else 1
+            ids = [c['exchange_order_id'] for c in children if c['status']=='ACCEPTED' and 'exchange_order_id' in c]
+            batch = dict(status='ACCEPTED' if complete else 'PARTIAL', child_results=[dict(c) for c in children],
+                         children_attempted=[c['client_order_id'] for c in children], exchange_order_ids=ids.copy())
+            if case in {'batch-disagrees','complete-conflict'}: batch['child_results'][1]['status'] = 'NOT_ATTEMPTED'
+            if case == 'batch-missing': batch['child_results'].pop()
+            if case == 'different-client': batch['child_results'][1]['client_order_id'] = 'c'
+            if case == 'batch-ids': batch['exchange_order_ids'] = ['999']
+            if case == 'verified-ids': batch['verified_exchange_order_ids'] = ['999']
+            if case == 'attempted-ids': batch['children_attempted'] = ['a','c']
+            if case == 'ladder-ids': ids = ['999']
+            ladder = CanonicalLadderResult('BTC','buy','linear',2,accepted,'2',str(accepted),1,complete or case=='verified-mixed',
+                partial=not complete, status='success' if complete else 'partial', child_order_ids=ids,
+                accepted_child_count=accepted, omitted_order_count=2-accepted, batches=[batch],
+                not_attempted_child_count=int(case == 'omitted-disposition'))
             return make_success(operation='ladder', exchange='mexc', account='paper', ladder=ladder,
-                data=dict(planned_child_count=2,accepted=1,rejected=1,unknown=0,not_attempted=0,
-                          ambiguous=False,submission_state='PARTIAL_REJECTED',child_results=children))
+                data=dict(planned_child_count=2,accepted=accepted,rejected=2-accepted,unknown=0,not_attempted=0,
+                          ambiguous=False,submission_state='ACCEPTED' if complete else 'PARTIAL_REJECTED',child_results=children,
+                          accepted_child_count=0 if case == 'conflicting-count' else accepted))
         agent.execute = mixed
         req = dict(operation='ladder', desk='spot', operation_id='mixed', exchange='mexc', account='paper')
         client = SocketTradeClient(b.socket_path,b.token_path,desk='spot'); client.register_preview(req)
-        client.execute(apply_confirmation(req)); assert client.status('mixed')['state'] == expected
-        b.drain()
-        if expected == 'partial': b.transfer_to_legacy()
+        confirmed = apply_confirmation(req)
+        client.execute(confirmed)
+        if expected in {'partial','complete'}:
+            assert client.status('mixed')['state'] == expected
+            b.drain(); b.transfer_to_legacy()
         else:
-            with pytest.raises(RuntimeError): b.transfer_to_legacy()
+            b.drain()
+            with pytest.raises(RuntimeError, match='unfinished'): b.transfer_to_legacy()
+            assert client.execute(confirmed).data['state'] == expected
+            assert b.active_or_ambiguous() == ['mixed']
         assert len(agent.calls) == 1
     finally: b.stop()
+    if expected in {'pending','ambiguous'}:
+        # An older process may already have persisted the unsafe terminal verdict.
+        history = rows(b); history[-1]['state'] = 'complete' if case == 'complete-conflict' else 'partial'
+        b.journal_path.write_text(''.join(json.dumps(row)+'\n' for row in history))
+        b.start()
+        try:
+            assert client.execute(confirmed).data['state'] == expected
+            with pytest.raises(RuntimeError, match='unfinished'): b.reclaim_stale_owner()
+            assert len(agent.calls) == 1
+        finally: b.stop()
     if expected == 'partial':
         # A pre-upgrade backend stored this exact receipt as pending.
         history = rows(b); history[-1]['state'] = 'pending'

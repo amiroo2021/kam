@@ -91,12 +91,16 @@ def _latest(journal):
                 effective = _result_state(row['result'], True, row['desk'])
                 if effective in {'pending', 'ambiguous', 'partial'}:
                     row['state'] = effective
+            if (state in {'reconciled_accepted', 'reconciled_rejected'} and previous is not None
+                    and not _independent_mexc_reference(previous, row.get('evidence'))):
+                # Retain the unresolved receipt: this was not an independent decision.
+                continue
             latest[op] = row
     for row in latest.values():
         if not row['write'] and row['state'] == 'ambiguous':  # older interrupted-read recovery
             row.update(state='rejected', error='Interrupted')
         elif (row['state'] == 'pending' and isinstance(row.get('result'), dict)
-              and _settled_mexc_partial(row['result'], row['desk'])
+              and _mexc_ladder(row['result'], row['desk'])
               and _result_state(row['result'], row['write'], row['desk']) == 'partial'):
             row['state'] = 'partial'
     return latest
@@ -141,35 +145,99 @@ def _verification_states(payload):
             yield from _verification_states(value)
 
 
-def _settled_mexc_partial(payload, desk):
-    # MEXC's verified bit means *all accepted*, not *all dispositions known*.
-    if desk != 'spot' or (payload.get('exchange'), payload.get('operation'), payload.get('success')) != ('mexc','ladder',True):
+def _mexc_ladder(payload, desk):
+    return desk == 'spot' and payload.get('exchange') == 'mexc' and payload.get('operation') == 'ladder'
+
+
+def _independent_mexc_reference(row, evidence):
+    """An operator attests a separate venue/case reference, not the submission receipt."""
+    receipt = row.get('result')
+    if not isinstance(receipt, dict) or not _mexc_ladder(receipt, row['desk']):
+        return True
+    if not isinstance(evidence, str) or not evidence.strip():
         return False
+    reference = evidence.strip()
+    try:
+        reference = json.loads(reference)
+    except ValueError:
+        pass  # Normal operator-supplied text reference.
+    if isinstance(reference, dict):
+        reference = reference.get('result', reference)
+
+    def present(value):
+        if value == reference or (isinstance(value, str) and value == evidence.strip()):
+            return True
+        parts = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+        return any(present(part) for part in parts)
+
+    return not present(receipt)
+
+
+def _mexc_ladder_state(payload):
+    """MEXC exposes the same submission in flat, per-batch and summary views."""
     data, ladder = payload.get('data'), payload.get('ladder')
-    if not isinstance(data, dict) or not isinstance(ladder, dict):
-        return False
-    if (data.get('submission_state') != 'PARTIAL_REJECTED' or data.get('ambiguous') is not False
-            or ladder.get('status') != 'partial' or ladder.get('partial') is not True):
-        return False
-    counts = [data.get(k) for k in ('planned_child_count','accepted','rejected','unknown','not_attempted')]
-    if any(type(n) is not int for n in counts):
-        return False
-    planned, accepted, rejected, unknown, not_attempted = counts
-    children = data.get('child_results')
-    if (min(accepted, rejected) < 1 or unknown != 0 or not_attempted != 0 or planned != accepted + rejected
-            or not isinstance(children, list) or len(children) != planned
-            or ladder.get('requested_order_count') != planned or ladder.get('accepted_child_count') != accepted
-            or ladder.get('submitted_order_count') != accepted or ladder.get('omitted_order_count') != rejected):
-        return False
-    dispositions = {}
-    for child in children:
-        if not isinstance(child, dict):
-            return False
-        cid, status = child.get('client_order_id'), child.get('status')
-        if not isinstance(cid, str) or not cid or cid in dispositions or status not in ('ACCEPTED','REJECTED'):
-            return False
-        dispositions[cid] = status
-    return sum(value == 'ACCEPTED' for value in dispositions.values()) == accepted
+    if not isinstance(data, dict) or not isinstance(ladder, dict) or payload.get('success') is not True:
+        return 'pending'
+    children, batches = data.get('child_results'), ladder.get('batches')
+    if not isinstance(children, list) or not isinstance(batches, list) or not batches:
+        return 'pending'
+
+    seen_clients, accepted_ids, flat = set(), [], []
+    for index, batch in enumerate(batches):
+        if not isinstance(batch, dict) or not isinstance(batch.get('child_results'), list) or not batch['child_results']:
+            return 'pending'
+        attempted, accepted = [], []
+        for child in batch['child_results']:
+            if not isinstance(child, dict):
+                return 'pending'
+            cid, oid = child.get('client_order_id'), child.get('exchange_order_id')
+            if not isinstance(cid, str) or not cid.strip() or cid != cid.strip() or cid in seen_clients:
+                return 'pending'
+            status = child.get('status')
+            if child.get('submission_classification', status) != status:
+                return 'pending'
+            seen_clients.add(cid)
+            attempted.append(cid)
+            if status == 'ACCEPTED':
+                if (not isinstance(oid, str) or not oid.strip() or oid != oid.strip()
+                        or child.get('error_code') not in (None, 0, '0')):
+                    return 'pending'
+                accepted.append(oid)
+            elif status != 'REJECTED' or oid is not None:
+                return 'pending'
+        flat.extend(batch['child_results'])
+        accepted_ids.extend(accepted)
+        # The agent's PARTIAL batch label is cumulative over preceding batches.
+        batch_status = 'ACCEPTED' if len(flat) == len(accepted_ids) else 'PARTIAL'
+        if (batch.get('status') != batch_status or batch.get('batch_index', index) != index
+                or batch.get('children_attempted', attempted) != attempted
+                or batch.get('exchange_order_ids', accepted) != accepted):
+            return 'pending'
+        verified = batch.get('verified_exchange_order_ids', [])
+        if (not isinstance(verified, list) or any(not isinstance(v, str) for v in verified)
+                or len(set(verified)) != len(verified) or not set(verified).issubset(accepted)):
+            return 'pending'
+
+    planned, accepted = len(flat), len(accepted_ids)
+    rejected = planned - accepted
+    if (not accepted or children != flat or len(set(accepted_ids)) != accepted
+            or ladder.get('child_order_ids') != accepted_ids or data.get('ambiguous') is not False
+            or ladder.get('verified') is not (rejected == 0) or ladder.get('partial') is not (rejected > 0)
+            or ladder.get('status') != ('partial' if rejected else 'success')
+            or data.get('submission_state') != ('PARTIAL_REJECTED' if rejected else 'ACCEPTED')):
+        return 'pending'
+    data_counts = dict(planned_child_count=planned, accepted=accepted, rejected=rejected, unknown=0, not_attempted=0)
+    ladder_counts = dict(requested_order_count=planned, accepted_child_count=accepted, submitted_order_count=accepted,
+                         omitted_order_count=rejected, batch_count=len(batches))
+    counts = dict(**data_counts, **ladder_counts, accepted_count=accepted, rejected_count=rejected,
+                  rejected_child_count=rejected, not_attempted_child_count=0, uncertain_child_count=0,
+                  unknown_count=0, not_attempted_count=0, omitted_below_minimum=0)
+    for view, required in ((data, data_counts), (ladder, ladder_counts)):
+        for key, expected in counts.items():
+            value = view.get(key)
+            if (key in required or value is not None) and (type(value) is not int or value != expected):
+                return 'pending'
+    return 'partial' if rejected else 'complete'
 
 
 def _result_state(payload, write, desk):
@@ -178,10 +246,12 @@ def _result_state(payload, write, desk):
         return 'ambiguous'
     if 'pending' in flags:
         return 'pending'
+    if write and _mexc_ladder(payload, desk) and (payload.get('success') is True or payload.get('ladder') is not None):
+        return _mexc_ladder_state(payload)
     failed_with_ids = payload.get('success') is False and 'accepted_evidence' in flags
     if 'partial' in flags or failed_with_ids:
         if 'unverified' in flags:
-            return 'partial' if _settled_mexc_partial(payload, desk) else 'pending'
+            return 'pending'
         if 'verified' in flags or 'accounted_partial' in flags:
             return 'partial'
         return 'ambiguous'  # partial is not by itself a disposition for every child
@@ -359,6 +429,10 @@ class TradeBackend:
                 raise ValueError('authoritative venue evidence required')
             if operation_id in self._active or row['state'] not in {'pending','ambiguous'}:
                 raise RuntimeError('only inactive pending or ambiguous writes can be reconciled')
+            if not _independent_mexc_reference(row, evidence):
+                raise ValueError('independent venue evidence required, not the original MEXC receipt')
+            # This operator contract records only wholly accepted/rejected outcomes.
+            # Independently confirmed mixed dispositions must remain unresolved.
             state = 'reconciled_' + outcome
             context = row['correlation']
             # The original venue response remains in the preceding durable row.
