@@ -79,16 +79,20 @@ def test_write_requires_preview_identity_before_transport(wire):
     assert not wire.perp.calls and not wire.spot.calls
 
 
-@pytest.mark.parametrize("site", ["webtrade", "webtrade2"])
+@pytest.mark.parametrize("site", ["trademenu", "webtrade", "webtrade2"])
 def test_status_is_authenticated_and_reads_backend_receipt(site, wire, monkeypatch):
     from fastapi.testclient import TestClient
     import importlib
     monkeypatch.setenv("WEB_PASSWORD", "synthetic-only")
+    monkeypatch.setenv("TRADE_WEB_PASSWORD", "synthetic-only")
+    monkeypatch.setenv("TRADE_WEB_SESSION_SECRET", "synthetic-only-session")
     monkeypatch.setenv("WEB_SESSION_SECRET", "synthetic-only-session")
     desk = SocketTradeClient(wire.socket_path, wire.token_path)
     desk.execute(dict(operation="balance", exchange="overlap", account="shared", operation_id="receipt"))
     app = importlib.import_module(f"plugins.trade.{site}.app")
-    if site == "webtrade":
+    if site == "trademenu":
+        server = app.create_app(service=app.TradeMenuService(desk=desk))
+    elif site == "webtrade":
         server = app.create_app(service=app.WebTradeService(desk=desk))
     else:
         server = app.create_app(config=app.WebTrade2Config(password="synthetic-only", session_secret="test"),
@@ -250,3 +254,115 @@ def test_ui_callback_exception_does_not_mask_venue_result(wire):
     def broken(_): raise RuntimeError("telegram disconnected")
     result = client.execute(dict(operation="balance", exchange="overlap", account="shared", on_progress=broken))
     assert result.success and len(wire.perp.calls) == 1
+
+
+def test_webtrade2_candles_is_a_read_on_a_readonly_backend(wire):
+    from plugins.trade.webtrade2.service import WebTrade2Service
+    assert WebTrade2Service().candles("overlap", "shared", "PAIR")["success"]
+    assert [r["operation"] for r in wire.perp.calls] == ["candles"]
+
+
+def test_positions_management_screen_is_a_read_on_a_readonly_backend(wire):
+    from plugins.trade.wizard import TradeWizard
+    wizard = TradeWizard()
+    key = ("synthetic",)
+    state = wizard._state_for(key)
+    state.exchange, state.account, state.state = "overlap", "shared", "action"
+    out = wizard._render_positions_management(key, refresh=True)
+    assert out.state == "positions_management"
+    assert [r["operation"] for r in wire.perp.calls] == ["positions_management"]
+
+
+def test_http_confirm_can_be_followed_while_the_worker_is_running(wire, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from fastapi.testclient import TestClient
+    from plugins.trade import execution_owner
+    from plugins.trade.webtrade.app import create_app
+    from plugins.trade.webtrade.service import WebTradeService
+    monkeypatch.setenv("WEB_PASSWORD", "synthetic-only")
+    monkeypatch.setenv("WEB_SESSION_SECRET", "synthetic-session")
+    monkeypatch.setattr(execution_owner, "owner_path", lambda: wire.owner_file)
+    wire._fence_check = lambda: True
+    wire.acquire_execution(); wire.enable_live_writes()
+    emitted, release = Event(), Event()
+    original = wire.perp.execute
+    def slow(req):
+        req["on_progress"]({"placed": 1, "total": 2})
+        emitted.set()
+        assert release.wait(4)
+        return original(req)
+    wire.perp.execute = slow
+    svc = WebTradeService(desk=SocketTradeClient(wire.socket_path, wire.token_path))
+    with TestClient(create_app(service=svc)) as http, ThreadPoolExecutor(max_workers=1) as workers:
+        http.post("/login", data={"password": "synthetic-only"}, follow_redirects=False)
+        headers = {"X-CSRF-Token": http.get("/api/session").json()["csrf"]}
+        preview = http.post("/api/position/set_tp", headers=headers, json=dict(exchange="overlap", account="shared",
+                            symbol="PAIR", side="long", price="101")).json()
+        receipt = "/api/operations/" + preview["operation_id"]
+        submit = workers.submit(http.post, "/api/trade/execute", headers=headers, json={"preview_id": preview["preview_id"]})
+        try:
+            assert emitted.wait(3)
+            row = http.get(receipt).json()
+            assert row["state"] == "running" and row["events"][-1]["placed"] == 1
+            assert not submit.done()
+        finally:
+            release.set()
+        assert submit.result().json()["success"]
+        assert http.get(receipt).json()["state"] == "complete"
+        assert len(wire.perp.calls) == 1
+
+
+def test_nested_canonical_read_round_trip_preserves_optional_fields(wire):
+    from plugins.trade.canonical import CanonicalMarketPrice, CanonicalTickersBatch
+    price = CanonicalMarketPrice(requested_symbol="PAIR", market="perp", mark_price="1.000000000000000011")
+    snapshots = CanonicalTickersBatch({"PAIR": price}, failed_symbols=("other",))
+    def read(req):
+        return CanonicalResponse(True, "get_tickers", "overlap", "shared", tickers_batch=snapshots,
+                                 data={"fraction": Decimal(".0000000000000123")})
+    wire.perp.execute = read
+    client = SocketTradeClient(wire.socket_path, wire.token_path)
+    result = client.execute(dict(operation="get_tickers", exchange="overlap", account="shared"))
+    assert result.tickers_batch == snapshots and result.positions is None
+    assert result.tickers_batch.tickers["PAIR"].oracle_price is None
+    assert result.data["fraction"] == Decimal(".0000000000000123")
+
+
+def test_spot_open_and_history_stay_account_scoped_and_read_only(wire):
+    from plugins.trade.spotdesk import SpotDesk
+    from plugins.trade.tradespot_wizard import TradeSpotWizard
+    calls = []
+    class Synthetic:
+        def execute(self, req):
+            assert req["operation"] == "open_orders"
+            calls.append((req["account"], req["symbol"], req["operation"]))
+            return CanonicalResponse(True, "open_orders", "mexc", "shared", data={"orders": [{"client_order_id":"OPEN"}]})
+        def _lookup_credentials(self, account): return {"account": account}
+        def _signed_request(self, scope, method, path, params):
+            assert method == "GET" and path == "/api/v3/allOrders"
+            calls.append((scope["account"], params["symbol"], method))
+            return [{"clientOrderId": "FILLED_CHILD", "status": "FILLED"}]
+    desk = SpotDesk(); desk._loaded = True; desk._agents = {"mexc": Synthetic()}; wire.spot = desk
+    wizard = TradeSpotWizard(); key = ("synthetic",); state = wizard._state_for(key)
+    state.exchange, state.account, state.state = "mexc", "shared", "ladder_result"
+    state.selected_instrument = {"symbol": "PAIR"}
+    for scope, cid in [("open_orders", "OPEN"), ("all_orders", "FILLED_CHILD")]:
+        assert cid in wizard.handle_callback(key, "ladder_reconcile:" + scope).text
+    assert calls == [("shared", "PAIR", "open_orders"), ("shared", "PAIR", "GET")] and not wire.perp.calls
+
+
+def test_lost_conflict_reply_cannot_return_another_requests_result(wire):
+    client = SocketTradeClient(wire.socket_path, wire.token_path)
+    first = dict(operation="balance", exchange="overlap", account="shared", operation_id="same-id")
+    assert client.execute(first).success
+    original = client._roundtrip
+    def lose_reply(body):
+        reply = original(body)
+        if body["method"] == "execute":
+            assert not reply["ok"] and "conflict" in reply["error"]
+            raise ConnectionError("discard this response")
+        return reply
+    client._roundtrip = lose_reply
+    with pytest.raises(RuntimeError, match="conflict"):
+        client.execute(dict(first, account="other"))
+    assert len(wire.perp.calls) == 1

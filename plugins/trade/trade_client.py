@@ -82,20 +82,22 @@ class SocketTradeClient:
         body = {"token": self.token, "method": "execute", "desk": self.desk,
                 "operation_id": operation_id, "confirmed": request.get("confirmed", False),
                 "request": {k: v for k, v in request.items() if k != "on_progress"}}
-        poller = self._start_progress_poll(operation_id, callback)
+        from .confirmation import confirmation_fingerprint
+        expected = confirmation_fingerprint(dict(body["request"], desk=self.desk, operation_id=operation_id))
+        poller = self._start_progress_poll(operation_id, callback, expected)
         try:
             try:
                 reply = self._roundtrip(body)
             except (OSError, ValueError):
                 # The submit may have reached the backend. Only read its receipt.
-                reply = self._recover_status(operation_id)
+                reply = self._recover_status(operation_id, expected)
             if callable(callback):
                 deadline = time.monotonic() + 300
-                while reply.get("state") in {"running", "pending"} and time.monotonic() < deadline:
+                while reply.get("state") == "running" and time.monotonic() < deadline:
                     time.sleep(0.1)
-                    reply = self._recover_status(operation_id)
+                    reply = self._recover_status(operation_id, expected)
         finally:
-            self._stop_progress_poll(poller, callback, operation_id)
+            self._stop_progress_poll(poller, callback, operation_id, expected)
         if not reply.get("ok"):
             raise RuntimeError(reply.get("error") or "backend rejected request")
         state = reply.get("state")
@@ -107,16 +109,18 @@ class SocketTradeClient:
         from dataclasses import replace
         return replace(result, success=False, data=dict(result.data or {}, state=state or "unknown", operation_id=operation_id))
 
-    def _recover_status(self, operation_id):
+    def _recover_status(self, operation_id, expected):
         try:
             row = self.status(operation_id)
+            if row.get("ok") and row.get("fingerprint") != expected:
+                raise RuntimeError("operation payload conflict")
             if row.get("ok") and row.get("state") != "preview":
                 return row
         except (OSError, ValueError):
             pass
         return {"ok": True, "state": "unknown", "operation_id": operation_id}
 
-    def _start_progress_poll(self, operation_id: str, callback):
+    def _start_progress_poll(self, operation_id: str, callback, expected):
         if not operation_id or not callable(callback):
             return None
         import threading
@@ -131,7 +135,8 @@ class SocketTradeClient:
                 except Exception:
                     time.sleep(0.02)
                     continue
-                self._emit_new(callback, row.get("events") or [], seen)
+                if row.get("fingerprint") == expected:
+                    self._emit_new(callback, row.get("events") or [], seen)
                 if row.get("state") not in {None, "preview", "running", "pending"}:
                     return
                 time.sleep(0.02)
@@ -140,7 +145,7 @@ class SocketTradeClient:
         thread.start()
         return stop, thread, seen
 
-    def _stop_progress_poll(self, poller, callback, operation_id: str) -> None:
+    def _stop_progress_poll(self, poller, callback, operation_id: str, expected) -> None:
         if poller is None:
             return
         stop, thread, seen = poller
@@ -152,7 +157,8 @@ class SocketTradeClient:
             row = self.status(operation_id)
         except Exception:
             return
-        self._emit_new(callback, row.get("events") or [], seen)
+        if row.get("fingerprint") == expected:
+            self._emit_new(callback, row.get("events") or [], seen)
 
     @staticmethod
     def _emit_new(callback, events, seen) -> None:

@@ -17,10 +17,10 @@ function page(state, events) {
   return {rows, timers, watch: ctx.window.tradeReceipts.watch};
 }
 (async () => {
-  const first = page('running', [{placed: 1, total: 2}]);
+  const first = page('running', [{placed: 1, total: 2, confirm_label: 'Accepted volume', accepted_volume: '0.20'}]);
   first.watch(id); first.watch(id);
   await new Promise(setImmediate);
-  assert.match(first.rows[0].textContent, /running.*1\/2.*do not resubmit/);
+  assert.match(first.rows[0].textContent, /running.*1\/2.*Accepted volume: 0.20.*do not resubmit/);
   assert.equal(first.timers.length, 1);
   const restored = page('complete', []);
   await new Promise(setImmediate);

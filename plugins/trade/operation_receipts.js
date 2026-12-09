@@ -27,8 +27,15 @@
       const state = response.ok && row.operation_id === id ? row.state : 'unknown';
       const event = (row.events || []).slice().reverse().find(e => e.placed != null && e.total != null);
       const progress = event ? ` — ${event.placed}/${event.total} placed` : '';
+      const counts = row.result?.ladder || row.result?.cancel_group;
+      const accepted = counts?.accepted_child_count ?? counts?.cancelled_order_count;
+      const total = counts?.requested_order_count ?? counts?.targeted_order_count;
+      const reported = accepted != null && total != null ? ` — ${accepted}/${total} reported` : '';
+      const detail = counts?.partial ? ' (partial)' : '';
+      const volume = event?.confirmed_volume ?? event?.accepted_volume;
+      const verification = event?.confirm_label && volume != null ? ` — ${event.confirm_label}: ${volume}` : '';
       const final = ['complete', 'rejected', 'reconciled_accepted', 'reconciled_rejected'].includes(state);
-      render(id, `${state}${progress}${final ? '' : ' — do not resubmit'}`);
+      render(id, `${state}${detail}${reported}${progress}${verification}${final ? '' : ' — do not resubmit'}`);
       if (final) { pending.delete(id); save(); return; }
     } catch (_) { render(id, 'Status unavailable — do not resubmit'); }
     setTimeout(() => poll(id), 1500);
