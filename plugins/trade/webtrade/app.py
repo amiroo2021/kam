@@ -378,6 +378,7 @@ def create_app(
             str(body.get("symbol") or ""),
             str(body.get("price") or ""),
             side=str(body.get("side") or ""),
+            target={k: body[k] for k in ("ticket", "tickets") if k in body},
         )
         return JSONResponse(out, status_code=200 if out.get("success") else 400)
 
@@ -393,6 +394,7 @@ def create_app(
             str(body.get("symbol") or ""),
             str(body.get("price") or ""),
             side=str(body.get("side") or ""),
+            target={k: body[k] for k in ("ticket", "tickets") if k in body},
         )
         return JSONResponse(out, status_code=200 if out.get("success") else 400)
 
@@ -407,6 +409,7 @@ def create_app(
             str(body.get("account") or ""),
             str(body.get("symbol") or ""),
             side=str(body.get("side") or ""),
+            target={k: body[k] for k in ("ticket", "tickets") if k in body},
         )
         return JSONResponse(out, status_code=200 if out.get("success") else 400)
 
@@ -416,6 +419,10 @@ def create_app(
         if denied:
             return denied
         body = await _read_json(request)
+        from ..webtrade.preview_plans import valid_target_ids
+        if "order_ids" in body and not valid_target_ids(body["order_ids"]):
+            return JSONResponse({"success": False, "error": {"code": "INVALID_TARGET",
+                                "message": "Invalid order ID selection."}}, status_code=400)
         out = svc.cancel_order_group(
             str(body.get("exchange") or ""),
             str(body.get("account") or ""),
@@ -423,7 +430,7 @@ def create_app(
             str(body.get("side") or ""),
             str(body.get("type") or body.get("order_type") or body.get("display_type") or "limit"),
             str(body.get("classification") or ""),
-            body.get("order_ids") if isinstance(body.get("order_ids"), list) else None,
+            body.get("order_ids"),
         )
         return JSONResponse(out, status_code=200 if out.get("success") else 400)
 

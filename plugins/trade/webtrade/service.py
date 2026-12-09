@@ -485,6 +485,7 @@ class WebTradeService:
                     "symbol": row.get("symbol"),
                     "side": row.get("side"),
                     "size": row.get("size"),
+                    **{k: row[k] for k in ("ticket", "tickets") if row.get(k) is not None},
                     "entry": row.get("entry_price"),
                     "mark": mark,
                     "pnl": pnl_raw,
@@ -752,28 +753,28 @@ class WebTradeService:
             )
         return out
 
-    def set_tp(self, exchange: str, account: str, symbol: str, price: str, side: str = "") -> Dict[str, Any]:
+    def set_tp(self, exchange: str, account: str, symbol: str, price: str, side: str = "", *, target=None) -> Dict[str, Any]:
         return self._execute_write(
             "set_tp",
             exchange,
             account,
-            {**({"side": side} if side else {}), "symbol": str(symbol or "").strip(), "price": str(price or "").strip()},
+            {**(target or {}), **({"side": side} if side else {}), "symbol": str(symbol or "").strip(), "price": str(price or "").strip()},
         )
 
-    def set_sl(self, exchange: str, account: str, symbol: str, price: str, side: str = "") -> Dict[str, Any]:
+    def set_sl(self, exchange: str, account: str, symbol: str, price: str, side: str = "", *, target=None) -> Dict[str, Any]:
         return self._execute_write(
             "set_sl",
             exchange,
             account,
-            {**({"side": side} if side else {}), "symbol": str(symbol or "").strip(), "price": str(price or "").strip()},
+            {**(target or {}), **({"side": side} if side else {}), "symbol": str(symbol or "").strip(), "price": str(price or "").strip()},
         )
 
-    def close_position(self, exchange: str, account: str, symbol: str, side: str = "") -> Dict[str, Any]:
+    def close_position(self, exchange: str, account: str, symbol: str, side: str = "", *, target=None) -> Dict[str, Any]:
         return self._execute_write(
             "close_position",
             exchange,
             account,
-            {**({"side": side} if side else {}), "symbol": str(symbol or "").strip()},
+            {**(target or {}), **({"side": side} if side else {}), "symbol": str(symbol or "").strip()},
         )
 
     def cancel_order_group(

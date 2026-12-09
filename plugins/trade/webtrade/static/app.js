@@ -1043,14 +1043,17 @@
     return data;
   }
 
-  async function confirmProtectionAfterWrite(kind, symbol, price) {
+  async function confirmProtectionAfterWrite(kind, position, price) {
+    const symbol = position.symbol;
+    const matches = p => symbolsMatch(p.symbol, symbol, symbol) && p.side === position.side &&
+      p.ticket === position.ticket && JSON.stringify(p.tickets) === JSON.stringify(position.tickets);
     showToast(`${kind} request accepted at ${price}. Confirming…`, "busy");
     // Invalidate short TTL so we don't re-read stale pre-write cache.
     // (server invalidates on write; force client re-fetch)
     await loadPositions(true);
     await loadOrders(true);
     loadAccountFinancials(true);
-    const row = (lastPositions || []).find((p) => symbolsMatch(p.symbol, symbol, symbol));
+    const row = (lastPositions || []).find(matches);
     const field = kind === "TP" ? "tp" : "sl";
     const got = row ? String(row[field] ?? "").replace(/,/g, "") : "";
     const want = String(price).replace(/,/g, "");
@@ -1061,7 +1064,7 @@
     // One brief readback retry (eventual consistency); READ only.
     await new Promise((r) => setTimeout(r, 800));
     await loadPositions(true);
-    const row2 = (lastPositions || []).find((p) => symbolsMatch(p.symbol, symbol, symbol));
+    const row2 = (lastPositions || []).find(matches);
     const got2 = row2 ? String(row2[field] ?? "").replace(/,/g, "") : "";
     if (got2 && want && Number(got2) === Number(want)) {
       showToast(`${kind} confirmed at ${got2}`, "ok");
@@ -1093,6 +1096,9 @@
     } catch (err) {
       data = {status: "UNKNOWN", message: `Unknown outcome: ${preview.operation_id}. Check status; do not resubmit.`};
     }
+    if (data && typeof data.success !== "boolean") {
+      data = {status:"UNKNOWN", message:`Unknown outcome: ${preview.operation_id}. Check status; do not resubmit.`};
+    }
     if (["PENDING", "UNKNOWN"].includes(data?.status)) {
       closeModal();
       showToast(data.message, "busy");
@@ -1105,6 +1111,11 @@
   function wirePositionActions() {
     positionsBody.querySelectorAll("[data-act]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const position = lastPositions[Number(btn.dataset.posIndex)];
+        if (!position) return;
+        const targets = {ticket: position.ticket ?? undefined, tickets: position.tickets ?? undefined};
+        const ticketLabel = [targets.ticket, ...(targets.tickets || [])].filter(x => x != null).join(", ");
+        const scope = ticketLabel ? ` (tickets: ${ticketLabel})` : "";
         const act = btn.getAttribute("data-act");
         const sym = btn.getAttribute("data-symbol");
         const side = btn.getAttribute("data-side") || "";
@@ -1126,19 +1137,19 @@
               const preview = await prepareManagement("/api/position/set_tp", {
                 exchange: exchangeEl.value,
                 account: accountEl.value,
-                symbol: sym,
+                symbol: sym, ...targets,
                 side,
                 price,
               }, snap);
               if (!preview) return;
-              const ok = window.confirm(`Set ${sym} ${String(side).toUpperCase()} TP to ${price}?`);
+              const ok = window.confirm(`Set ${sym} ${String(side).toUpperCase()}${scope} TP to ${price}?`);
               if (!ok) return { aborted: true };
               modalConfirm.disabled = true;
               modalConfirm.textContent = "Setting TP…";
               const data = await submitManagement(preview, snap);
               if (!data) return { aborted: true };
               if (!data.success) throw new Error((data.error && data.error.message) || "Failed to update TP");
-              await confirmProtectionAfterWrite("TP", sym, price);
+              await confirmProtectionAfterWrite("TP", position, price);
               return data;
             },
           });
@@ -1154,19 +1165,19 @@
               const preview = await prepareManagement("/api/position/set_sl", {
                 exchange: exchangeEl.value,
                 account: accountEl.value,
-                symbol: sym,
+                symbol: sym, ...targets,
                 side,
                 price,
               }, snap);
               if (!preview) return;
-              const ok = window.confirm(`Set ${sym} ${String(side).toUpperCase()} stop loss to ${price}?`);
+              const ok = window.confirm(`Set ${sym} ${String(side).toUpperCase()}${scope} stop loss to ${price}?`);
               if (!ok) return { aborted: true };
               modalConfirm.disabled = true;
               modalConfirm.textContent = "Setting SL…";
               const data = await submitManagement(preview, snap);
               if (!data) return { aborted: true };
               if (!data.success) throw new Error((data.error && data.error.message) || "Failed to update SL");
-              await confirmProtectionAfterWrite("SL", sym, price);
+              await confirmProtectionAfterWrite("SL", position, price);
               return data;
             },
           });
@@ -1174,12 +1185,12 @@
           const preview = await prepareManagement("/api/position/close", {
                 exchange: exchangeEl.value,
                 account: accountEl.value,
-                symbol: sym,
+                symbol: sym, ...targets,
                 side,
               }, snap);
           if (!preview) return;
           openModal({
-            title: `Close ${sym} ${String(side).toUpperCase()}?`,
+            title: `Close ${sym} ${String(side).toUpperCase()}${scope}?`,
             body: `Size: ${size}\nMark: ${mark}\n\nThis will close the full position.`,
             danger: true,
             confirmLabel: "Close Position",
@@ -1246,10 +1257,9 @@
         const displayType = btn.getAttribute("data-display-type") || "";
         const trigger = btn.getAttribute("data-trigger") || "";
         const limit = btn.getAttribute("data-limit") || "";
-        const idsRaw = btn.getAttribute("data-order-ids") || "";
-        const orderIds = idsRaw
-          ? idsRaw.split(",").map((x) => x.trim()).filter(Boolean)
-          : [];
+        const group = lastOrderGroups[Number(btn.dataset.groupIndex)];
+        if (!group) return;
+        const orderIds = group.order_ids ?? undefined;
         const snap = accountKey();
         const isTp = classification === "take_profit";
         const isSl = classification === "stop_loss";
@@ -1369,7 +1379,7 @@
         positionsBody.innerHTML = `<tr><td colspan="9">No open positions</td></tr>`;
       } else {
         positionsBody.innerHTML = rows
-          .map((p) => {
+          .map((p, idx) => {
             const side = String(p.side || "").toLowerCase();
             const sideClass =
               side === "long" || side === "buy" ? "side-long" : side === "short" || side === "sell" ? "side-short" : "";
@@ -1387,9 +1397,9 @@
               <td class="num">${dash(d.sl || p.sl)}</td>
               <td class="num">${dash(d.tp || p.tp)}</td>
               <td class="actions">
-                <button type="button" class="btn-ghost" data-act="tp" data-symbol="${esc(p.symbol)}" data-native="${native}" data-side="${esc(p.side)}" data-tp="${esc(d.tp || p.tp || "—")}">TP</button>
-                <button type="button" class="btn-ghost" data-act="sl" data-symbol="${esc(p.symbol)}" data-native="${native}" data-side="${esc(p.side)}" data-sl="${esc(d.sl || p.sl || "—")}">SL</button>
-                <button type="button" class="btn-danger" data-act="close" data-symbol="${esc(p.symbol)}" data-native="${native}" data-side="${esc(p.side)}" data-size="${esc(d.size || p.size)}" data-mark="${esc(d.mark || p.mark)}">Close</button>
+                <button type="button" class="btn-ghost" data-pos-index="${idx}" data-act="tp" data-symbol="${esc(p.symbol)}" data-native="${native}" data-side="${esc(p.side)}" data-tp="${esc(d.tp || p.tp || "—")}">TP</button>
+                <button type="button" class="btn-ghost" data-pos-index="${idx}" data-act="sl" data-symbol="${esc(p.symbol)}" data-native="${native}" data-side="${esc(p.side)}" data-sl="${esc(d.sl || p.sl || "—")}">SL</button>
+                <button type="button" class="btn-danger" data-pos-index="${idx}" data-act="close" data-symbol="${esc(p.symbol)}" data-native="${native}" data-side="${esc(p.side)}" data-size="${esc(d.size || p.size)}" data-mark="${esc(d.mark || p.mark)}">Close</button>
               </td>
             </tr>`;
           })
@@ -1438,7 +1448,7 @@
         ordersBody.innerHTML = `<tr><td colspan="7">No open orders</td></tr>`;
       } else {
         ordersBody.innerHTML = groups
-          .map((g) => {
+          .map((g, groupIndex) => {
             const side = String(g.side || "").toLowerCase();
             const classification = String(g.classification || "entry_limit");
             const isProt = classification === "take_profit" || classification === "stop_loss";
@@ -1462,7 +1472,6 @@
               range = dash(d.trigger_price || g.trigger_price);
             }
             const esc = (s) => String(s ?? "").replace(/"/g, "&quot;");
-            const ids = Array.isArray(g.order_ids) ? g.order_ids.join(",") : "";
             const native = esc(g.native_symbol || g.exchange_instrument || "");
             const cancelLabel = isProt
               ? classification === "take_profit"
@@ -1482,7 +1491,7 @@
                   data-vol="${esc(d.total_remaining_size || g.total_remaining_size)}"
                   data-range="${esc(range)}" data-vwap="${esc(d.vwap || g.vwap)}"
                   data-classification="${esc(classification)}" data-display-type="${esc(typeLabel)}"
-                  data-order-ids="${esc(ids)}" data-reduce-only="${g.reduce_only ? "1" : "0"}"
+                  data-group-index="${groupIndex}" data-reduce-only="${g.reduce_only ? "1" : "0"}"
                   data-trigger="${esc(g.trigger_price || "")}" data-limit="${esc(g.limit_price || g.min_price || "")}"
                   >${cancelLabel}</button>
               </td>

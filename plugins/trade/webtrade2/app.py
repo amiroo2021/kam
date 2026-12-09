@@ -250,6 +250,7 @@ def create_app(
             account=str(body.get("account") or ""),
             symbol=str(body.get("symbol") or ""),
             side=str(body.get("side") or ""),
+            target={k: body[k] for k in ("ticket", "tickets") if k in body},
             price=str(body.get("price") or ""),
         )
         return _send(out)
@@ -262,6 +263,7 @@ def create_app(
             account=str(body.get("account") or ""),
             symbol=str(body.get("symbol") or ""),
             side=str(body.get("side") or ""),
+            target={k: body[k] for k in ("ticket", "tickets") if k in body},
             price=str(body.get("price") or ""),
         )
         return _send(out)
@@ -274,19 +276,24 @@ def create_app(
             account=str(body.get("account") or ""),
             symbol=str(body.get("symbol") or ""),
             side=str(body.get("side") or ""),
+            target={k: body[k] for k in ("ticket", "tickets") if k in body},
         )
         return _send(out)
 
     @app.post("/api/orders/cancel_group")
     async def api_cancel_group(request: Request, _: str = Depends(require_csrf)) -> JSONResponse:
         body = await _read_json(request)
+        from ..webtrade.preview_plans import valid_target_ids
+        if "order_ids" in body and not valid_target_ids(body["order_ids"]):
+            return JSONResponse({"success": False, "error": {"code": "INVALID_TARGET",
+                                "message": "Invalid order ID selection."}}, status_code=400)
         out = p2.cancel_order_group(
             exchange=str(body.get("exchange") or ""),
             account=str(body.get("account") or ""),
             symbol=str(body.get("symbol") or ""),
             side=str(body.get("side") or "buy"),
             order_type=str(body.get("order_type") or body.get("type") or "limit"),
-            order_ids=body.get("order_ids") if isinstance(body.get("order_ids"), list) else None,
+            order_ids=body.get("order_ids"),
         )
         return _send(out)
 

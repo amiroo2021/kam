@@ -1509,27 +1509,27 @@ class WebTrade2Phase2Service:
 
     # public wrappers -----------------------------------------------------
 
-    def set_tp(self, exchange: str, account: str, symbol: str, price: str, side: str = "") -> Dict[str, Any]:
+    def set_tp(self, exchange: str, account: str, symbol: str, price: str, side: str = "", *, target=None) -> Dict[str, Any]:
         verr = self._validate_inputs(exchange=exchange, account=account, symbol=symbol, side="buy",
                                      extra_required=(("price", price),))
         if verr:
             return verr
         return self._one_shot(operation="set_tp", exchange=exchange, account=account,
-                              symbol=symbol, side=side, extra={"price": str(price).strip()},
+                              symbol=symbol, side=side, extra={**(target or {}), "price": str(price).strip()},
                               preview_kind="set_tp")
 
-    def set_sl(self, exchange: str, account: str, symbol: str, price: str, side: str = "") -> Dict[str, Any]:
+    def set_sl(self, exchange: str, account: str, symbol: str, price: str, side: str = "", *, target=None) -> Dict[str, Any]:
         verr = self._validate_inputs(exchange=exchange, account=account, symbol=symbol, side="buy",
                                      extra_required=(("price", price),))
         if verr:
             return verr
         return self._one_shot(operation="set_sl", exchange=exchange, account=account,
-                              symbol=symbol, side=side, extra={"price": str(price).strip()},
+                              symbol=symbol, side=side, extra={**(target or {}), "price": str(price).strip()},
                               preview_kind="set_sl")
 
-    def close_position(self, exchange: str, account: str, symbol: str, side: str = "") -> Dict[str, Any]:
+    def close_position(self, exchange: str, account: str, symbol: str, side: str = "", *, target=None) -> Dict[str, Any]:
         return self._one_shot(operation="close_position", exchange=exchange, account=account,
-                              symbol=symbol, side=side, extra={}, preview_kind="close_position")
+                              symbol=symbol, side=side, extra=(target or {}), preview_kind="close_position")
 
     def cancel_order_group(
         self,

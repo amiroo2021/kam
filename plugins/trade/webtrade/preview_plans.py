@@ -12,6 +12,14 @@ from threading import Lock
 from typing import Any, Dict, Optional, Tuple
 
 
+def valid_target_id(value):
+    return type(value) in (str, int) and str(value).strip() != ""
+
+
+def valid_target_ids(value):
+    return isinstance(value, list) and bool(value) and all(valid_target_id(v) for v in value)
+
+
 class PreviewPlanStore:
     """HMAC-signed preview tokens + one-shot consume set.
 
@@ -64,6 +72,9 @@ class PreviewPlanStore:
         return self.issue(plan)
 
     def management(self, fields, desk, **context):
+        if (("ticket" in fields and not valid_target_id(fields["ticket"])) or
+                ("tickets" in fields and not valid_target_ids(fields["tickets"]))):
+            return {"success":False, "error":{"code":"INVALID_TARGET", "message":"Invalid position ticket selection."}}
         plan = dict(kind="management", exchange=fields["exchange"], account=fields["account"],
                     fields=fields, **context)
         token = self.issue_write(plan, desk)

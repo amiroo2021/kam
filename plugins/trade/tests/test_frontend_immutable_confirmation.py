@@ -109,8 +109,12 @@ def test_authenticated_management_timeout_then_readonly_replay_across_frontends(
             http = TestClient(app.create_app(**kw))
             assert http.post('/login', data={'password':'synthetic-only'}, follow_redirects=False).status_code == 303
             headers = {'X-CSRF-Token': http.cookies[surface + '_csrf']}
+            malformed = http.post('/api/orders/cancel_group', headers=headers,
+                    json=dict(exchange='demo',account='a1',symbol='BTC',side='buy',order_ids='001'))
+            assert malformed.status_code == 400 and malformed.json()['error']['code'] == 'INVALID_TARGET'
             p = http.post('/api/position/set_tp', headers=headers,
-                          json=dict(exchange='demo',account='a1',symbol='BTC',price='12',side='buy')).json()
+                          json=dict(exchange='demo',account='a1',symbol='BTC',price='12',side='buy',tickets=['001','002'])).json()
+            assert p['request']['tickets'] == ['001','002']
             assert ipc.status(p['operation_id'])['state'] == 'preview'
             token = {'preview_id':p['preview_id']}
             pending = http.post('/api/trade/execute', headers=headers, json=token)
@@ -147,6 +151,7 @@ def test_authenticated_management_timeout_then_readonly_replay_across_frontends(
                 expired_receipt = successor.post('/api/trade/execute', json=token,
                                             headers={'X-CSRF-Token':successor.cookies[surface + '_csrf']})
                 assert expired_receipt.json()['success'] and methods == ['status']
+            assert venue.calls[-1]["tickets"] == ["001", "002"]
             assert len(venue.calls) == n
     finally:
         release.set()

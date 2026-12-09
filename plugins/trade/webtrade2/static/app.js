@@ -991,7 +991,14 @@
     const root = $('#modalRoot');
     if (!root) return;
     $('#modalTitle').textContent = title;
-    $('#modalContext').innerHTML = contextRows.map(r => `<div class="ctx-row"><span class="ctx-lbl">${r.label}</span><span class="ctx-val">${r.value}</span></div>`).join('');
+    const context = $('#modalContext');
+    context.replaceChildren(...contextRows.map(({label, value}) => {
+      const row = document.createElement('div'); row.className = 'ctx-row';
+      for (const [cls, text] of [['ctx-lbl', label], ['ctx-val', value]]) {
+        const span = document.createElement('span'); span.className = cls; span.textContent = text; row.append(span);
+      }
+      return row;
+    }));
     $('#modalDetails').innerHTML = detailsHtml;
     const btn = $('#modalConfirm');
     btn.textContent = confirmLabel;
@@ -1055,6 +1062,7 @@
       { label: 'Account', value: fmt(req.account) },
       { label: 'Market Type', value: fmt(req.market_type || 'futures') },
       { label: 'Instrument', value: fmt(req.native_symbol || req.symbol) },
+      ...(req.ticket != null || req.tickets ? [{label: 'Ticket(s)', value: [req.ticket, ...(req.tickets || [])].filter(v => v != null).join(', ')}] : []),
       { label: 'Mode', value: preview.dry_run ? 'DRY RUN' : 'LIVE' },
     ];
   }
@@ -1381,7 +1389,7 @@
     const account = state.account, exchange = state.exchange;
     const preview = await api('/api/position/set_tp', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ exchange: state.exchange, account: state.account, symbol: position.symbol, side: positionSideForRequest(position), price: newPrice }),
+        body: JSON.stringify({ exchange: state.exchange, account: state.account, symbol: position.symbol, ticket: position.ticket ?? undefined, tickets: position.tickets ?? undefined, side: positionSideForRequest(position), price: newPrice }),
       });
     if (!preview.preview_id || account !== state.account || exchange !== state.exchange) return;
     showModal('SET TAKE PROFIT', contextRows(preview).concat([
@@ -1403,7 +1411,7 @@
     const account = state.account, exchange = state.exchange;
     const preview = await api('/api/position/set_sl', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ exchange: state.exchange, account: state.account, symbol: position.symbol, side: positionSideForRequest(position), price: newPrice }),
+        body: JSON.stringify({ exchange: state.exchange, account: state.account, symbol: position.symbol, ticket: position.ticket ?? undefined, tickets: position.tickets ?? undefined, side: positionSideForRequest(position), price: newPrice }),
       });
     if (!preview.preview_id || account !== state.account || exchange !== state.exchange) return;
     showModal('SET STOP LOSS', contextRows(preview).concat([
@@ -1425,7 +1433,7 @@
     const account = state.account, exchange = state.exchange;
     const preview = await api('/api/position/close', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ exchange: state.exchange, account: state.account, symbol: position.symbol, side: positionSideForRequest(position) }),
+        body: JSON.stringify({ exchange: state.exchange, account: state.account, symbol: position.symbol, ticket: position.ticket ?? undefined, tickets: position.tickets ?? undefined, side: positionSideForRequest(position) }),
       });
     if (!preview.preview_id || account !== state.account || exchange !== state.exchange) return;
     showModal('CLOSE POSITION', contextRows(preview).concat([
