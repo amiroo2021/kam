@@ -1451,23 +1451,28 @@
 
   async function confirmCancel(order) {
     if (state.marketType !== "futures") return;
-    const id = order.order_id || order.id;
-    if (!id || (typeof id === 'number' && !Number.isSafeInteger(id))) { alert('Exact order ID unavailable; cannot cancel this order.'); return; }
+    const ids = order.order_ids ?? [order.order_id ?? order.id];
+    const count = Number(order.order_count ?? order.count ?? 1);
+    if (!Array.isArray(ids) || !ids.length || ids.length !== count ||
+        ids.some(id => !(typeof id === 'string' && id.trim() === id && id.length > 0) &&
+                       !(Number.isSafeInteger(id) && id > 0)) || new Set(ids.map(String)).size !== ids.length) {
+      alert('Exact order IDs unavailable; refresh before cancelling.'); return;
+    }
     const account = state.account, exchange = state.exchange;
     const preview = await api('/api/orders/cancel_exact', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           exchange: state.exchange, account: state.account, symbol: order.symbol,
           side: order.side, order_type: order.order_type || order.classification || 'limit',
-          order_ids: [id],
+          order_ids: ids,
         }),
       });
     if (!preview.preview_id || account !== state.account || exchange !== state.exchange) return;
-    showModal('CANCEL ORDER', contextRows(preview).concat([
+    showModal(ids.length === 1 ? 'CANCEL ORDER' : 'CANCEL SELECTED ORDERS', contextRows(preview).concat([
       { label: 'Side', value: fmt(order.side) },
       { label: 'Price', value: fmt(order.price) },
       { label: 'Remaining Size', value: fmt(order.size || order.remaining) },
-      { label: 'Order ID', value: fmt(order.order_id || order.id || '') },
+      { label: 'Exact order IDs', value: ids.join(', ') },
     ]), '', async () => {
       if (account !== state.account || exchange !== state.exchange) return false;
       const r = await executeManagement(preview);

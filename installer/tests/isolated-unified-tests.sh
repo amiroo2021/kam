@@ -5,6 +5,9 @@ if [ "$#" -lt 3 ]; then printf '%s\n' 'usage: isolated-unified-tests.sh PYTHON_P
 py=$(realpath "$1"); packages=$(realpath "$2"); source=$(realpath "$3"); shift 3
 fixture=$(realpath "$(dirname "$0")/fixtures/unified-systemctl.sh")
 test -x "$py/bin/python3" && test -d "$packages/pytest" && test -e "$source/plugins/trade/canonical.py" && test -x "$fixture"
+# Make the Node executable (not its host home/config) available for browser-handler fixtures.
+node_bin=$(command -v node || true)
+if [ -n "$node_bin" ]; then set -- --dir /fixture-bin --ro-bind "$(realpath "$node_bin")" /fixture-bin/node -- /py/bin/python3 -B -m pytest -p no:cacheprovider "$@"; else set -- -- /py/bin/python3 -B -m pytest -p no:cacheprovider "$@"; fi
 exec unshare -n env -i PATH=/usr/bin:/bin /bin/sh -ec '
  /usr/sbin/ip link set lo up
  exec /usr/bin/bwrap "$@"
@@ -15,6 +18,6 @@ exec unshare -n env -i PATH=/usr/bin:/bin /bin/sh -ec '
  --ro-bind "$fixture" /usr/bin/systemctl --ro-bind "$fixture" /unified-rehearsal-fixture \
  --dev /dev --proc /proc --tmpfs /etc --tmpfs /run --tmpfs /tmp --tmpfs /t --tmpfs /var --dir /var/lib \
  --dir /home/test/hermes --dir /root --symlink /src /root/kam-wt-lighter --chdir /src \
- --setenv PATH /py/bin:/usr/bin:/bin --setenv HOME /home/test --setenv TMPDIR /t --setenv HERMES_HOME /home/test/hermes \
+ --setenv PATH /fixture-bin:/py/bin:/usr/bin:/bin --setenv HOME /home/test --setenv TMPDIR /t --setenv HERMES_HOME /home/test/hermes \
  --setenv PYTHONPATH /src:/packages --setenv PYTHONDONTWRITEBYTECODE 1 --setenv PYTEST_DISABLE_PLUGIN_AUTOLOAD 1 \
- -- /py/bin/python3 -B -m pytest -p no:cacheprovider "$@"
+ "$@"
