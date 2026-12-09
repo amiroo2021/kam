@@ -1,0 +1,26 @@
+[Unit]
+Description=KAM unified trading backend (starts read-only)
+After=local-fs.target
+ConditionPathExists=/etc/kam-trade-backend/build.json
+
+[Service]
+Type=simple
+WorkingDirectory=__TRADE_RELEASE_ROOT__
+Environment=PYTHONNOUSERSITE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONPATH=__TRADE_RELEASE_ROOT__
+ExecStart=__TRADE_PYTHON__ -m plugins.trade.backend_admin serve
+RuntimeDirectory=kam-trade-backend
+RuntimeDirectoryMode=0700
+StateDirectory=kam-trade-backend
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+# A worker in an uninterruptible venue call is not a completed operation.
+TimeoutStopSec=infinity
+KillMode=mixed
+Restart=no
+
+[Install]
+WantedBy=multi-user.target
