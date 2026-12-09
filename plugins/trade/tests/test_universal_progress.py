@@ -531,3 +531,75 @@ class TestDeskRouting:
         assert perp_mode == "sequential"
         # AZverse spot registers only "balance": SpotDesk must not activate progress.
         assert _read_capability(spot_wizard._WIZARD, "azverse") == (None, None)
+
+
+class TestTelegramEditFailuresNeverAffectExecution:
+    """Edit failures must not change how many times the ladder handler runs."""
+
+    def _wizard(self, calls):
+        state = mock.MagicMock()
+        state.ladder = {"order_count": 3, "symbol": "BTC", "in_flight": False}
+        state.symbol = "BTC"
+        state.exchange = "fake"
+        state.state = "confirm"
+
+        class Mod:
+            AGENT_LADDER_PROGRESS_MODE = "batch"
+            AGENT_LADDER_VERIFY_MODE = "ack"
+
+            @staticmethod
+            def capabilities():
+                return ["ladder"]
+
+        class Desk:
+            _agents = {"fake": Mod}
+
+        class Wizard:
+            _desk = Desk()
+
+            def _state_for(self, _key):
+                return state
+
+            def handle_callback(self, chat_key, suffix):
+                calls.append((chat_key, suffix, state.ladder.get("on_progress")))
+                return mock.Mock(text="done", buttons=[])
+
+        return Wizard(), state
+
+    def _run(self, edit_error):
+        import asyncio
+        from plugins.trade.progress_dispatcher import dispatch_ladder_progress
+
+        calls = []
+        wizard, state = self._wizard(calls)
+        q = mock.AsyncMock()
+        if edit_error is not None:
+            q.edit_message_text.side_effect = edit_error
+
+        async def go():
+            handled = await dispatch_ladder_progress(
+                mock.MagicMock(), q, ("chat",), "confirm", wizard,
+            )
+            await asyncio.sleep(0.05)
+            return handled
+
+        handled = asyncio.run(go())
+        return handled, calls, state
+
+    def test_timeout_does_not_resubmit(self):
+        handled, calls, state = self._run(TimeoutError("telegram timeout"))
+        assert handled is True
+        assert [c[:2] for c in calls] == [(("chat",), "confirm")]
+        assert state.ladder["in_flight"] is False
+
+    def test_rate_limit_does_not_resubmit(self):
+        handled, calls, state = self._run(RuntimeError("429 Too Many Requests"))
+        assert [c[:2] for c in calls] == [(("chat",), "confirm")]
+
+    def test_message_not_modified_does_not_resubmit(self):
+        handled, calls, state = self._run(RuntimeError("Bad Request: message is not modified"))
+        assert [c[:2] for c in calls] == [(("chat",), "confirm")]
+
+    def test_disconnect_does_not_resubmit(self):
+        handled, calls, state = self._run(ConnectionError("network disconnected"))
+        assert [c[:2] for c in calls] == [(("chat",), "confirm")]
