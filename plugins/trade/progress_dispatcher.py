@@ -197,6 +197,8 @@ async def dispatch_ladder_progress(
                 "trade wizard: background ladder failed (exchange=%s)", exchange
             )
         finally:
+            detach = getattr(wizard._desk, 'detach_callback', None)
+            if callable(detach): detach(on_progress)
             stopping[0] = True
             wake.set()
             if pump_task is not None:

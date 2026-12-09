@@ -124,65 +124,64 @@ class SocketTradeClient:
             pass
         return {"ok": True, "state": "unknown", "operation_id": operation_id}
 
-    def detach_progress(self, operation_id):
-        """Detach this client’s listeners for the receipt; never cancel the operation."""
+    def _detach(self, operation_id=None, callback=None):
         with self._subscription_lock:
-            listeners = self._subscriptions.pop(operation_id, set())
-        for stop in listeners: stop.set()
-        return len(listeners)
+            selected = []
+            for ident, listeners in list(self._subscriptions.items()):
+                if operation_id is not None and ident != operation_id: continue
+                for stop, record in list(listeners.items()):
+                    if callback is not None and record[0] is not callback: continue
+                    selected.append((stop, *record[1:])); del listeners[stop]
+                if not listeners: self._subscriptions.pop(ident, None)
+        for stop, detached, gate in selected:
+            with gate:
+                detached.set(); stop.set()
+        return len(selected)
+
+    def detach_progress(self, operation_id):
+        return self._detach(operation_id=operation_id)
+
+    def detach_callback(self, callback):
+        """Drop one display pump's listeners without detaching other subscribers."""
+        return self._detach(callback=callback)
 
     def _start_progress_poll(self, operation_id: str, callback, expected):
-        if not operation_id or not callable(callback):
-            return None
+        if not operation_id or not callable(callback): return None
         import threading
-        import time
-        stop = threading.Event()
-        seen = {"n": 0}
-
+        stop = threading.Event(); detached=threading.Event(); gate=threading.RLock()
+        seen={"n":0}
+        def emit(row):
+            with gate:
+                if not detached.is_set() and row.get('fingerprint') == expected:
+                    self._emit_new(callback,row.get('events') or [],seen,row.get('event_offset',0))
         with self._subscription_lock:
-            self._subscriptions.setdefault(operation_id, set()).add(stop)
-
-        def follow() -> None:
-            while not stop.is_set():
-                try:
-                    row = self.status(operation_id)
-                except Exception:
-                    stop.wait(0.25)
-                    continue
-                if row.get("fingerprint") == expected:
-                    self._emit_new(callback, row.get("events") or [], seen, row.get("event_offset",0))
-                if row.get("state") not in {None, "preview", "running", "pending", "ambiguous"}:
-                    return
-                stop.wait(0.02 if row.get("state")=="running" else 0.25)
-
+            self._subscriptions.setdefault(operation_id, {})[stop]=(callback,detached,gate)
         def poll():
             try:
-                follow()
+                while not stop.is_set():
+                    try: row=self.status(operation_id)
+                    except Exception:
+                        stop.wait(.25); continue
+                    emit(row)
+                    if row.get('state') not in {None,'preview','running','pending','ambiguous'}: return
+                    stop.wait(.02 if row.get('state')=='running' else .25)
             finally:
                 with self._subscription_lock:
                     listeners=self._subscriptions.get(operation_id)
                     if listeners is not None:
-                        listeners.discard(stop)
-                        if not listeners: self._subscriptions.pop(operation_id, None)
+                        listeners.pop(stop,None)
+                        if not listeners: self._subscriptions.pop(operation_id,None)
+        thread=threading.Thread(target=poll,daemon=True); thread.start()
+        return stop,thread,emit
 
-        thread = threading.Thread(target=poll, daemon=True)
-        thread.start()
-        return stop, thread, seen
-
-    def _stop_progress_poll(self, poller, callback, operation_id: str, expected) -> None:
-        if poller is None:
-            return
-        stop, thread, seen = poller
-        stop.set()
-        thread.join(timeout=0.5)
-        if thread.is_alive() or not callable(callback):
-            return
-        try:
-            row = self.status(operation_id)
-        except Exception:
-            return
-        if row.get("fingerprint") == expected:
-            self._emit_new(callback, row.get("events") or [], seen, row.get("event_offset",0))
+    def _stop_progress_poll(self, poller, callback, operation_id, expected):
+        if poller is None: return
+        stop,thread,emit=poller
+        stop.set();thread.join(timeout=.5)
+        if thread.is_alive(): return
+        try: row=self.status(operation_id)
+        except Exception: return
+        emit(row)  # the same guarded delivery path: explicit detach suppresses final flush
 
     @staticmethod
     def _emit_new(callback, events, seen, offset=0) -> None:
