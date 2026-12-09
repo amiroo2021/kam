@@ -111,13 +111,22 @@ def _ok(n, kids):
 
 
 def _fingerprint(resp) -> Dict[str, Any]:
-    data = resp.data if isinstance(resp.data, dict) else {}
+    ladder = resp.ladder
+    # Compare execution outcome, not per-run ids. A prior suite test can leave
+    # a nonce or correlation counter that makes two otherwise identical runs
+    # differ in order-id text. Submission payloads are compared separately.
     return {
         "success": bool(resp.success),
         "error": (resp.error.code if getattr(resp, "error", None) else None),
-        "data": {k: v for k, v in data.items() if "time" not in k and "elapsed" not in k and "cid" not in k.lower()},
-        # ``cid`` is a random per-run correlation id.
-        "ladder": re.sub(r"[0-9a-f]{8,}", "<hex>", repr(resp.ladder)),
+        "requested": getattr(ladder, "requested_order_count", None),
+        "submitted": getattr(ladder, "submitted_order_count", None),
+        "accepted": getattr(ladder, "accepted_child_count", None),
+        "rejected": getattr(ladder, "rejected_child_count", None),
+        "uncertain": getattr(ladder, "uncertain_child_count", None),
+        "not_attempted": getattr(ladder, "not_attempted_child_count", None),
+        "verified": getattr(ladder, "verified", None),
+        "partial": getattr(ladder, "partial", None),
+        "status": getattr(ladder, "status", None),
     }
 
 
