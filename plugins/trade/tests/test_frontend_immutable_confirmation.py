@@ -254,3 +254,39 @@ def test_perp_cancel_registers_the_group_native_ids_shown_in_preview():
     wizard._state_for(key).cancel['order_ids'].append('new')
     wizard.handle_callback(key, callback(screen))
     assert not any(r['operation'] == 'cancel_order_group' for r in desk.requests)
+
+
+def test_restarted_telegram_handlers_follow_only_their_own_displayed_receipt(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace as NS
+    from plugins.trade import wizard, tradespot_wizard
+    import sys
+    monkeypatch.setitem(sys.modules, 'plugins.platforms.telegram.adapter',
+        NS(InlineKeyboardButton=lambda *args, **kw: kw, InlineKeyboardMarkup=lambda rows: rows))
+    ident = 'a' * 32
+    class Observation(Desk):
+        def status(self, operation_id):
+            assert operation_id == ident
+            self.calls.append(operation_id)
+            return {'ok': True, 'operation_id': ident, 'state':'reconciled_accepted'}
+    class Query:
+        def __init__(self, data):
+            self.message = NS(chat=NS(id='chat'), text='PENDING: operation ' + ident,
+                from_user=NS(id=12, is_bot=True), reply_markup=NS(inline_keyboard=[[NS(callback_data=data)]]))
+            self.edits = []
+        def get_bot(self): return NS(id=12)
+        async def answer(self): pass
+        async def edit_message_text(self, **kw): self.edits.append(kw['text'])
+    for mod, prefix in [(wizard, 'trade'), (tradespot_wizard, 'tradespot')]:
+        desk = Observation()
+        wiz = wizard.TradeWizard(tradedesk=desk) if mod is wizard else tradespot_wizard.TradeSpotWizard(spotdesk=desk)
+        monkeypatch.setattr(mod, '_WIZARD', wiz)
+        handler = getattr(mod, f'handle_{prefix}_callback')
+        data = prefix + ':receipt:' + ident
+        query = Query(data)
+        asyncio.run(handler(None, query, data))
+        assert 'RECONCILED_ACCEPTED' in query.edits[-1]
+        query = Query(data)
+        query.message.from_user.id = 88
+        asyncio.run(handler(None, query, data))
+        assert desk.calls == [ident]

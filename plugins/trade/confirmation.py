@@ -109,3 +109,34 @@ def pending_receipt(response, operation_id):
     if state not in {"pending", "running", "ambiguous", "unknown"}:
         return None
     return _receipt(state, operation_id, response)
+
+
+async def follow_displayed_receipt(query, namespace, suffix, client):
+    """After a gateway restart, use the bot's original receipt message, never a write button.
+
+    Telegram callback data alone is untrusted. Only read the ID if Telegram also
+    supplied this bot's original, non-forwarded message with that exact button
+    and ID in its text. No wizard state or second write is reconstructed.
+    """
+    import asyncio
+    import re
+
+    ident = suffix.removeprefix("receipt:")
+    msg = getattr(query, "message", None)
+    author = getattr(msg, "from_user", None)
+    markup = getattr(msg, "reply_markup", None)
+    try:
+        bot_id = query.get_bot().id
+    except (AttributeError, RuntimeError):
+        return False
+    if (not re.fullmatch(r"(?:[a-f0-9]{16}|[a-f0-9]{32})", ident) or not bot_id or
+            not getattr(author, "is_bot", False) or getattr(author, "id", None) != bot_id or
+            getattr(msg, "forward_origin", None) or getattr(msg, "forward_date", None) or
+            ident not in (getattr(msg, "text", "") or "") or
+            not any(getattr(btn, "callback_data", None) == f"{namespace}:{suffix}"
+                    for row in (getattr(markup, "inline_keyboard", None) or ()) for btn in row)):
+        return False
+    receipt = await asyncio.to_thread(read_receipt, client, ident)
+    message = (receipt or {}).get("message", f"Status unavailable for {ident}. Do not resubmit.")
+    await query.edit_message_text(text=message, reply_markup=markup)
+    return True

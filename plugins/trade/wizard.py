@@ -6330,6 +6330,11 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
         except Exception:
             pass
 
+        if suffix.startswith("receipt:"):
+            from .confirmation import follow_displayed_receipt
+            if await follow_displayed_receipt(query, "trade", suffix, _WIZARD._desk):
+                return
+
         # Summative Report entry → stream progress immediately instead of
         # blocking on the full snapshot.  Every other suffix uses the
         # standard sync path.

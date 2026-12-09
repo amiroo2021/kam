@@ -2747,6 +2747,11 @@ async def handle_tradespot_callback(adapter: Any, query: Any, data: str) -> None
         except Exception:
             pass
 
+        if suffix.startswith("receipt:"):
+            from .confirmation import follow_displayed_receipt
+            if await follow_displayed_receipt(query, "tradespot", suffix, _WIZARD._desk):
+                return
+
         # ── universal ladder progress (Phase D) ──
         if suffix.startswith("ladder_confirm:"):
             state = _WIZARD._state_for(chat_key)
