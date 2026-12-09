@@ -134,7 +134,7 @@ _PATH_ACCOUNT = "/v1/account"
 _CLIENT_ORDER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # ── universal progress capability (Phase C) ──
-AGENT_LADDER_PROGRESS_MODE = "sequential"
+AGENT_LADDER_PROGRESS_MODE = "batch"
 AGENT_LADDER_VERIFY_MODE = "ack"
 
 

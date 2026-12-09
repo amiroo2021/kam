@@ -90,7 +90,7 @@ _POS_SHORT = 2
 _ST_OPEN = {1, 2, 3, 8, 9}  # Pending, Open, PartiallyFilled, Untriggered, Triggered
 
 # ── universal progress capability (Phase C) ──
-AGENT_LADDER_PROGRESS_MODE = "sequential"
+AGENT_LADDER_PROGRESS_MODE = "batch"
 AGENT_LADDER_VERIFY_MODE = "ack"
 
 
