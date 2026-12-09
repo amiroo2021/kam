@@ -13,7 +13,11 @@ The three frontends call the same desk methods:
 - `execute`
 - Spot also uses `plan_ladder`
 
-`InProcessTradeClient` delegates to those methods. `SocketTradeClient` is used only when `TRADE_BACKEND_SOCKET` and `TRADE_BACKEND_TOKEN` are both set. A missing socket does not fall back to a second live engine.
+`SocketTradeClient` is used only when `TRADE_BACKEND_SOCKET` and `TRADE_BACKEND_TOKEN` are both set. A missing token does not fall back to a second live engine. The default path returns the existing desk object, so current frontend identity is unchanged.
+
+Socket writes require `confirmed`. Existing confirm handlers set that flag. There is no second user prompt. The backend records the existing `on_progress` payloads. A reconnecting client reads them with `status`. A repeated operation id with a different payload is rejected. A corrupt journal line blocks ownership release.
+
+`TRADE_EXECUTION_OWNER_FILE` makes legacy desk writes fail closed while the backend is the owner. Reads still work. The backend supplies the owner token internally. Direct agent calls in tests are not a production write path.
 
 ## Ownership
 

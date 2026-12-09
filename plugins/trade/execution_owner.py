@@ -20,6 +20,12 @@ READ_OPERATIONS = frozenset({
     "portfolio",
     "account_snapshot",
     "ladder_capacity",
+    "ladder_reconcile",
+    "orders",
+    "order_history",
+    "preview_order",
+    "fills",
+    "order_status",
 })
 
 
