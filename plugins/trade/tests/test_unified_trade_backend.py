@@ -36,6 +36,23 @@ def test_fixture_unix_exception_does_not_allow_network_or_production_socket(tmp_
     assert not guard._is_loopback('/run/kam-trade-backend/trade.sock')
 
 
+def enabled_backend(desk, root, monkeypatch):
+    from plugins.trade import execution_owner
+    monkeypatch.setattr(execution_owner, 'STATE_DIR', root)
+    backend = TradeBackend(perp=desk, root=root, runtime_dir=root/"runtime", fence_check=lambda: True)
+    backend.start()
+    backend.acquire_execution()
+    backend.enable_live_writes()
+    return backend
+
+
+def displayed(client, request):
+    from plugins.trade.confirmation import apply_confirmation
+    preview = dict(request, desk=client.desk)
+    client.register_preview(preview)
+    return apply_confirmation(preview)
+
+
 class Desk:
     def __init__(self):
         self.calls = []
@@ -118,11 +135,15 @@ def test_missing_socket_does_not_fall_back_to_a_local_engine(tmp_path):
 def test_restart_marks_interrupted_work_ambiguous_and_does_not_resubmit(tmp_path, monkeypatch):
     _allow_local_socket(monkeypatch)
     journal = tmp_path / "operations.jsonl"
-    journal.write_text(json.dumps({
-        "operation_id": "op-stuck",
-        "state": "running",
-        "events": [],
-    }) + "\n", encoding="utf-8")
+    # Produce an authentic admission row and retain exactly the crash prefix.
+    first = TradeBackend(Desk(), tmp_path)
+    first.start()
+    req = {"operation": "balance", "exchange": "demo", "account": "a1", "operation_id": "op-stuck"}
+    try:
+        SocketTradeClient(first.socket_path, first.token_path).execute(req)
+    finally:
+        first.stop()
+    journal.write_bytes(journal.read_bytes().splitlines(keepends=True)[0])
     desk = Desk()
     backend = TradeBackend(perp=desk, root=tmp_path)
     backend.start()

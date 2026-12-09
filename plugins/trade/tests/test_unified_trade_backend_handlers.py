@@ -4,7 +4,7 @@ from plugins.trade.progress_contract import progress_payload, volume_label
 from plugins.trade.progress_formatter import ladder_progress_text
 from plugins.trade.trade_backend import TradeBackend, reconcile_operation, release_ownership, transfer_to_legacy
 from plugins.trade.trade_client import SocketTradeClient
-from plugins.trade.tests.test_unified_trade_backend import Desk, _allow_local_socket
+from plugins.trade.tests.test_unified_trade_backend import Desk, _allow_local_socket, displayed, enabled_backend
 
 
 def test_socket_progress_reaches_the_existing_formatter(tmp_path, monkeypatch):
@@ -29,11 +29,10 @@ def test_socket_progress_reaches_the_existing_formatter(tmp_path, monkeypatch):
 
     seen = []
     desk = ProgressDesk()
-    backend = TradeBackend(perp=desk, root=tmp_path)
-    backend.start()
+    backend = enabled_backend(desk, tmp_path, monkeypatch)
     try:
         client = SocketTradeClient(backend.socket_path, backend.token_path)
-        request = apply_confirmation({
+        request = displayed(client, {
             "operation": "ladder",
             "exchange": "aftermath",
             "account": "main",
@@ -72,17 +71,16 @@ def test_web_frontends_read_the_same_operation(tmp_path, monkeypatch):
 def test_modified_confirmation_is_rejected(tmp_path, monkeypatch):
     _allow_local_socket(monkeypatch)
     desk = Desk()
-    backend = TradeBackend(perp=desk, root=tmp_path)
-    backend.start()
+    backend = enabled_backend(desk, tmp_path, monkeypatch)
     try:
         client = SocketTradeClient(backend.socket_path, backend.token_path)
-        sealed = apply_confirmation({"operation": "new_order", "exchange": "demo", "account": "a1", "side": "buy", "price": "1", "operation_id": "op-mod"})
+        sealed = displayed(client, {"operation": "new_order", "exchange": "demo", "account": "a1", "side": "buy", "price": "1", "operation_id": "op-mod"})
         sealed["price"] = "2"
         try:
             client.execute(sealed)
             rejected = False
         except RuntimeError as exc:
-            rejected = "confirmation mismatch" in str(exc)
+            rejected = "payload conflict" in str(exc) or "confirmation mismatch" in str(exc)
         assert rejected is True
         assert desk.calls == []
     finally:
@@ -92,11 +90,10 @@ def test_modified_confirmation_is_rejected(tmp_path, monkeypatch):
 def test_replay_does_not_execute_again(tmp_path, monkeypatch):
     _allow_local_socket(monkeypatch)
     desk = Desk()
-    backend = TradeBackend(perp=desk, root=tmp_path)
-    backend.start()
+    backend = enabled_backend(desk, tmp_path, monkeypatch)
     try:
         client = SocketTradeClient(backend.socket_path, backend.token_path)
-        request = apply_confirmation({"operation": "new_order", "exchange": "demo", "account": "a1", "operation_id": "op-replay"})
+        request = displayed(client, {"operation": "new_order", "exchange": "demo", "account": "a1", "operation_id": "op-replay"})
         client.execute(request)
         client.execute(request)
         assert len(desk.calls) == 1
@@ -125,31 +122,31 @@ def test_stale_owner_does_not_enable_a_second_writer(tmp_path, monkeypatch):
     legacy._agents = {"demo": desk}
     legacy._loaded = True
     blocked = legacy.execute({"operation": "cancel_orders", "exchange": "demo", "account": "a1"})
-    assert blocked.error.code == "EXECUTION_OWNER_STALE"
+    assert blocked.error.code == "EXECUTION_OWNER_INVALID"  # obsolete, untrusted owner location
     assert desk.calls == []
 
 
-def test_reconcile_does_not_resubmit_and_then_allows_transfer(tmp_path):
-    journal = tmp_path / "operations.jsonl"
-    journal.write_text('{"operation_id":"op-a","state":"ambiguous"}\n', encoding="utf-8")
-    calls = []
-    unknown = reconcile_operation(tmp_path, "op-a", verifier=lambda row: calls.append(row) or None)
-    assert unknown["action"] == "needs_operator"
-    assert unknown["resubmitted"] is False
-    assert "Do not resubmit" in unknown["procedure"]
+def test_reconcile_does_not_resubmit_and_then_allows_transfer(tmp_path, monkeypatch):
+    import json
+    import pytest
+    _allow_local_socket(monkeypatch)
+    class Interrupted(Desk):
+        def execute(self, req):
+            self.calls.append(req)
+            raise RuntimeError('recording venue lost reply')
+    desk=Interrupted(); backend=enabled_backend(desk,tmp_path,monkeypatch)
     try:
-        release_ownership(tmp_path)
-        released = False
-    except RuntimeError:
-        released = True
-    assert released is True
-    resolved = reconcile_operation(tmp_path, "op-a", verifier=lambda row: "rejected")
-    assert resolved["state"] == "reconciled_rejected"
-    assert resolved["resubmitted"] is False
-    owner = tmp_path / "owner.json"
-    owner.write_text('{"owner":"backend","token":"t","pid":1}\n', encoding="utf-8")
-    transfer_to_legacy(tmp_path, owner)
-    assert not owner.exists()
+        client=SocketTradeClient(backend.socket_path, backend.token_path)
+        req=displayed(client,dict(operation='new_order',exchange='demo',account='a1',operation_id='op-a'))
+        client.execute(req); backend.drain()
+        assert backend.reconcile('op-a')['state']=='ambiguous'
+        with pytest.raises(RuntimeError): backend.transfer_to_legacy()
+        assert backend.reconcile('op-a','rejected','fixture venue receipt')['state']=='reconciled_rejected'
+        backend.transfer_to_legacy()
+        assert json.loads(backend.owner_file.read_text())['owner']=='legacy'
+        assert len(desk.calls)==1
+    finally:
+        backend.stop()
 
 
 def test_wizard_and_webtrade_handlers_use_the_socket(tmp_path, monkeypatch):
@@ -165,8 +162,7 @@ def test_wizard_and_webtrade_handlers_use_the_socket(tmp_path, monkeypatch):
             return [{"account": "a1"}]
 
     desk = HandlerDesk()
-    backend = TradeBackend(perp=desk, root=tmp_path)
-    backend.start()
+    backend = enabled_backend(desk, tmp_path, monkeypatch)
     try:
         client = SocketTradeClient(backend.socket_path, backend.token_path)
         wizard = TradeWizard(tradedesk=client)
@@ -175,13 +171,15 @@ def test_wizard_and_webtrade_handlers_use_the_socket(tmp_path, monkeypatch):
         state.account = "a1"
         state.symbol = "BTC"
         state.order = {"symbol": "BTC", "side": "buy", "order_type": "limit", "volume": "1", "price": "10"}
-        wizard._render_new_order_confirm(("chat",))
-        wizard._handle_new_order_confirm(("chat",), "confirm")
+        preview = wizard._render_new_order_confirm(("chat",))
+        wizard.handle_callback(("chat",), preview.buttons[0][0]['callback_data'])
         web = WebTradeService(desk=client)
-        web._execute_write("new_order", "demo", "a1", {"symbol": "BTC", "side": "buy", "operation_id": "op-web-write"})
+        preview = web._execute_write("set_tp", "demo", "a1", {"symbol": "BTC", "side": "long", "price":"120"})
+        assert len(desk.calls)==1  # preview, not execution
+        web.execute_preview(preview['preview_id'])
         assert len(desk.calls) == 2
         assert desk.calls[0]["operation"] == "new_order"
-        assert desk.calls[1]["operation"] == "new_order"
+        assert desk.calls[1]["operation"] == "set_tp"
     finally:
         backend.stop()
 

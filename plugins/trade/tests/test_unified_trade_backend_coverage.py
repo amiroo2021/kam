@@ -15,13 +15,13 @@ from plugins.trade.canonical import (
     CanonicalTickersBatch,
 )
 from plugins.trade.canonical_codec import response_from_dict
-from plugins.trade.execution_owner import write_owner
+
 from plugins.trade.summative_protection import Exclusion, ProtectionPlan, ProtectionTarget
 from plugins.trade.canonical_codec import protection_plan_from_dict, protection_plan_to_dict
 from plugins.trade.confirmation import apply_confirmation
 from plugins.trade.trade_backend import TradeBackend, release_ownership
 from plugins.trade.trade_client import SocketTradeClient, frontend_client
-from plugins.trade.tests.test_unified_trade_backend import Desk, _allow_local_socket
+from plugins.trade.tests.test_unified_trade_backend import Desk, _allow_local_socket, displayed, enabled_backend
 
 
 def _sample_response() -> CanonicalResponse:
@@ -78,12 +78,11 @@ def test_progress_events_reach_a_reconnecting_subscriber(tmp_path, monkeypatch):
             return super().execute(request)
 
     desk = ProgressDesk()
-    backend = TradeBackend(perp=desk, root=tmp_path)
-    backend.start()
+    backend = enabled_backend(desk, tmp_path, monkeypatch)
     try:
         writer = SocketTradeClient(backend.socket_path, backend.token_path)
         watcher = SocketTradeClient(backend.socket_path, backend.token_path)
-        writer.execute(apply_confirmation({"operation": "new_order", "exchange": "nado", "account": "main", "side": "buy", "operation_id": "op-live", "confirmed": True}))
+        writer.execute(displayed(writer, {"operation": "new_order", "exchange": "nado", "account": "main", "side": "buy", "operation_id": "op-live", "confirmed": True}))
         row = watcher.status("op-live")
         assert any(event.get("phase") == "submitted" and event.get("accepted") == 1 for event in row["events"])
         assert len(desk.calls) == 1
@@ -94,12 +93,11 @@ def test_progress_events_reach_a_reconnecting_subscriber(tmp_path, monkeypatch):
 def test_unconfirmed_write_is_rejected_and_not_executed(tmp_path, monkeypatch):
     _allow_local_socket(monkeypatch)
     desk = Desk()
-    backend = TradeBackend(perp=desk, root=tmp_path)
-    backend.start()
+    backend = enabled_backend(desk, tmp_path, monkeypatch)
     try:
         client = SocketTradeClient(backend.socket_path, backend.token_path)
-        with pytest.raises(RuntimeError, match="confirmation required"):
-            client.execute({"operation": "new_order", "exchange": "demo", "account": "a1", "operation_id": "op-no"})
+        with pytest.raises(RuntimeError, match="confirmation mismatch"):
+            client.execute({"operation": "new_order", "exchange": "demo", "account": "a1", "operation_id": "op-no", "desk": "perp"})
         assert desk.calls == []
     finally:
         backend.stop()
@@ -125,9 +123,7 @@ def test_legacy_write_is_blocked_while_backend_owns_execution(tmp_path, monkeypa
     owner = tmp_path / "owner.json"
     monkeypatch.setenv("TRADE_EXECUTION_OWNER_FILE", str(owner))
     desk = Desk()
-    backend = TradeBackend(perp=desk, root=tmp_path)
-    backend.start()
-    backend.acquire_execution()
+    backend = enabled_backend(desk, tmp_path, monkeypatch)
     try:
         from plugins.trade.tradedesk import TradeDesk
         legacy = TradeDesk()
@@ -139,7 +135,7 @@ def test_legacy_write_is_blocked_while_backend_owns_execution(tmp_path, monkeypa
         assert blocked.error.code == "EXECUTION_OWNED"
         assert allowed.success is True
         client = SocketTradeClient(backend.socket_path, backend.token_path)
-        remote = client.execute(apply_confirmation({"operation": "new_order", "exchange": "demo", "account": "a1", "operation_id": "op-own", "confirmed": True}))
+        remote = client.execute(displayed(client, {"operation": "new_order", "exchange": "demo", "account": "a1", "operation_id": "op-own", "confirmed": True}))
         assert remote.success is True
         assert len(desk.calls) == 2
     finally:
@@ -183,7 +179,7 @@ def test_frontend_write_seams_mark_confirmation():
             seen.update(request)
             return CanonicalResponse(success=True, operation=request["operation"], exchange="nado", account="main")
 
-    _write_once(Recorder(), {"operation": "set_tp", "exchange": "nado", "account": "main", "ticket": "T1"})
+    _write_once(Recorder(), {"desk": "perp", "operation_id": "plan-0", "operation": "set_tp", "exchange": "nado", "account": "main", "ticket": "T1"})
     assert seen["confirmed"] is True
     assert seen["ticket"] == "T1"
 
