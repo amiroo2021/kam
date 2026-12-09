@@ -57,6 +57,7 @@ def site(tmp_path, monkeypatch):
     assert Path(implementation.__file__).resolve().parents[3-1] == Path(__file__).resolve().parents[3]
     import plugins.trade.tests.conftest as guard
     root = tmp_path
+    owner.initialize_legacy(root)
     monkeypatch.setattr(owner, 'owner_path', lambda: root / 'owner.json')
     allowed = {str(root / 'trade.sock'), str(root / 'runtime' / 'trade.sock')}
     monkeypatch.setattr(guard, '_is_loopback', lambda address: address in allowed)
@@ -201,7 +202,6 @@ def test_ambiguous_normal_failure_restarted_and_reconciled(site):
 def test_handoff_cannot_bypass_legacy_worker_and_cannot_use_stale_settings(site, monkeypatch):
     root, perp, spot, agent = site
     monkeypatch.setenv('TRADE_EXECUTION_OWNER_FILE', str(root / 'wrong.json'))
-    owner.initialize_legacy(root)
     backend = TradeBackend(perp, root, spot, fence_check=lambda: True)
     backend.start()
     agent.release.clear()
@@ -273,7 +273,7 @@ def test_pre_dispatch_correlation_includes_allowlisted_child_references(site):
     backend.start()
     try:
         backend.acquire_execution(); backend.enable_live_writes()
-        request(backend, children=[{'client_order_id':'child-1','order_id':'o1','other':'ignore'}])
+        request(backend, children=[{'client_order_id':'child-1','order_id':'o1','notional':'10'}])
         payload = next(row for row in map(json.loads,backend.journal_path.read_text().splitlines()) if row['state']=='running')
         assert payload['correlation']['children'] == [{'client_order_id':'child-1','order_id':'o1'}]
         assert payload['started_at'] > 0

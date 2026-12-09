@@ -21,6 +21,7 @@ def _wizard(desk):
 def _start_enabled(desk, root, monkeypatch):
     from plugins.trade import execution_owner
     monkeypatch.setattr(execution_owner, 'owner_path', lambda: root / 'owner.json')
+    execution_owner.initialize_legacy(root)
     backend = TradeBackend(perp=desk, root=root, fence_check=lambda: True)
     import sys
     guard = next(m for n, m in sys.modules.items() if n.endswith('conftest') and hasattr(m, '_is_loopback'))
@@ -199,6 +200,7 @@ def test_old_desk_without_socket_cannot_write_after_acquire(tmp_path, monkeypatc
     monkeypatch.delenv("TRADE_BACKEND_SOCKET", raising=False)
     from plugins.trade import execution_owner as authority
     monkeypatch.setattr(authority,"STATE_DIR",tmp_path)
+    authority.initialize_legacy(tmp_path)
     backend = TradeBackend(perp=Desk(), root=tmp_path, runtime_dir=tmp_path/"runtime", fence_check=lambda: True)
     backend.start()
     backend.acquire_execution()

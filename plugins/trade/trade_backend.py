@@ -23,19 +23,12 @@ _UNRESOLVED = {'running', 'pending', 'ambiguous'}
 _STATES = _UNRESOLVED | {'preview', 'complete', 'partial', 'rejected', 'reconciled_accepted', 'reconciled_rejected'}
 _CORRELATION = ('desk', 'exchange', 'account', 'operation', 'symbol', 'ticket', 'tickets', 'order_id',
                 'order_ids', 'client_order_id', 'client_order_ids', 'execution_id', 'exchange_order_id',
-                'exchange_instrument', 'side', 'price', 'quantity', 'volume', 'size', 'cloid', 'clOrdId', 'clientOrderId')
+                'exchange_instrument', 'side', 'price', 'quantity', 'volume', 'size', 'cloid', 'clOrdId', 'clOrdID', 'clientOrderId',
+                'clientId', 'client_id', 'client_order_index', 'clientOrderIndex', 'newClientOrderId')
 _DEFINITE = {'INVALID_REQUEST', 'MISSING_ACCOUNT', 'MISSING_EXCHANGE', 'UNKNOWN_EXCHANGE',
              'UNKNOWN_SPOT_EXCHANGE', 'UNSUPPORTED_OPERATION', 'INVALID_ORDER', 'VENUE_REJECTED',
-             'ORDER_REJECTED', 'EXECUTION_OWNER_INVALID', 'EXECUTION_OWNED'}
+             'LADDER_PREVIEW_CHANGED', 'ORDER_REJECTED', 'EXECUTION_OWNER_INVALID', 'EXECUTION_OWNED'}
 _LIMIT = 4 * 1024 * 1024
-
-
-def _contains_secret_field(value):
-    if isinstance(value, list): return any(_contains_secret_field(x) for x in value)
-    if isinstance(value, dict):
-        keys={'password','passphrase','apikey','apisecret','privatekey','secretkey','accesstoken','refreshtoken','authorization','mnemonic','seedphrase','signingkey','secret','signature'}
-        return any(k.lower().replace('_','').replace('-','') in keys or _contains_secret_field(v) for k,v in value.items())
-    return False
 
 
 def _correlation(request):
@@ -44,6 +37,13 @@ def _correlation(request):
                 (isinstance(v,(str,int,float)) or
                  isinstance(v,list) and all(isinstance(x,(str,int,float)) for x in v))}
     result = subset(request)
+    if (request.get('desk') == 'spot' and str(request.get('exchange')).strip().lower() == 'mexc'
+            and request.get('operation') == 'new_order'):
+        # Match the single-order wire key, precedence, whitespace and venue length cap.
+        cid = str(request.get('client_order_id') or request.get('newClientOrderId') or '').strip()
+        result.pop('newClientOrderId', None)
+        if cid:
+            result['newClientOrderId'] = cid[:32]
     if isinstance(request.get('children'), list):
         result['children'] = [subset(child) for child in request['children'] if isinstance(child,dict)]
     return result
@@ -64,18 +64,41 @@ def _latest(journal):
                     raise ValueError
                 if state=='preview' and (not isinstance(row.get('request'),dict) or confirmation_fingerprint(row['request'])!=fp):
                     raise ValueError('preview payload missing or corrupted')
+                # Older rows predate the explicit bit. Only a known read is safe to
+                # recover as non-writing; a contradictory bit or changed operation is corruption.
+                operation = row['correlation'].get('operation')
+                write = operation not in authority.READ_OPERATIONS
+                if row.get('write', write) is not write or (state == 'preview' and not write):
+                    raise ValueError('invalid operation type')
+                row['write'] = write
+                if write and state in {'complete','partial','rejected'} and not isinstance(row.get('result'), dict):
+                    raise ValueError('missing terminal venue result')
                 previous = latest.get(op)
                 if previous is None:
                     if state not in {'preview','running'}:
                         raise ValueError
                 elif (previous['fingerprint'] != fp or previous['desk'] != row['desk'] or
+                      previous['correlation'].get('operation') != operation or
                       state not in {'preview': {'running'}, 'running': _UNRESOLVED | {'complete','partial','rejected'},
                                     'pending': {'reconciled_accepted','reconciled_rejected'},
                                     'ambiguous': {'reconciled_accepted','reconciled_rejected'}}.get(previous['state'], set())):
                     raise ValueError
             except (TypeError, KeyError, ValueError) as exc:
                 raise RuntimeError('unreadable journal: unfinished history') from exc
+            # Older releases could mark an unverified mixed result entirely rejected,
+            # partial or complete. Never accept that terminal label as transfer evidence.
+            if write and state in {'partial', 'complete', 'rejected'} and isinstance(row.get('result'), dict):
+                effective = _result_state(row['result'], True, row['desk'])
+                if effective in {'pending', 'ambiguous', 'partial'}:
+                    row['state'] = effective
             latest[op] = row
+    for row in latest.values():
+        if not row['write'] and row['state'] == 'ambiguous':  # older interrupted-read recovery
+            row.update(state='rejected', error='Interrupted')
+        elif (row['state'] == 'pending' and isinstance(row.get('result'), dict)
+              and _settled_mexc_partial(row['result'], row['desk'])
+              and _result_state(row['result'], row['write'], row['desk']) == 'partial'):
+            row['state'] = 'partial'
     return latest
 
 
@@ -85,11 +108,23 @@ def _verification_states(payload):
         for value in payload:
             yield from _verification_states(value)
     elif isinstance(payload, dict):
+        accepted = payload.get('accepted_child_count', payload.get('accepted_count'))
+        rejected = payload.get('rejected_child_count', payload.get('rejected_count'))
+        if type(accepted) is int and type(rejected) is int and min(accepted, rejected) > 0:
+            planned = payload.get('requested_order_count', payload.get('planned_child_count'))
+            if planned is None or planned == accepted + rejected:
+                yield 'accounted_partial'
+            else:
+                yield 'ambiguous'
         for key, value in payload.items():
             if key in {'ambiguous','unknown','uncertain','uncertain_child_count','unknown_order_count','unknown_count','unknown_child_count','ambiguous_count','uncertain_count'} and value:
                 yield 'ambiguous'
-            elif key in {'verification_pending','pending_verification'} and value:
+            elif key in {'verification_pending','pending_verification','pending_count','pending_child_count','pending_order_count'} and value:
                 yield 'pending'
+            elif key in {'accepted_child_count','accepted_count','child_order_ids','exchange_order_id'} and value:
+                yield 'accepted_evidence'
+            elif key == 'verified' and value is True and payload.get('partial') is True:
+                yield 'verified'
             elif key=='partial' and value is True:
                 yield 'partial'
             elif key == 'verified' and value is False:
@@ -106,14 +141,50 @@ def _verification_states(payload):
             yield from _verification_states(value)
 
 
-def _result_state(payload, write):
+def _settled_mexc_partial(payload, desk):
+    # MEXC's verified bit means *all accepted*, not *all dispositions known*.
+    if desk != 'spot' or (payload.get('exchange'), payload.get('operation'), payload.get('success')) != ('mexc','ladder',True):
+        return False
+    data, ladder = payload.get('data'), payload.get('ladder')
+    if not isinstance(data, dict) or not isinstance(ladder, dict):
+        return False
+    if (data.get('submission_state') != 'PARTIAL_REJECTED' or data.get('ambiguous') is not False
+            or ladder.get('status') != 'partial' or ladder.get('partial') is not True):
+        return False
+    counts = [data.get(k) for k in ('planned_child_count','accepted','rejected','unknown','not_attempted')]
+    if any(type(n) is not int for n in counts):
+        return False
+    planned, accepted, rejected, unknown, not_attempted = counts
+    children = data.get('child_results')
+    if (min(accepted, rejected) < 1 or unknown != 0 or not_attempted != 0 or planned != accepted + rejected
+            or not isinstance(children, list) or len(children) != planned
+            or ladder.get('requested_order_count') != planned or ladder.get('accepted_child_count') != accepted
+            or ladder.get('submitted_order_count') != accepted or ladder.get('omitted_order_count') != rejected):
+        return False
+    dispositions = {}
+    for child in children:
+        if not isinstance(child, dict):
+            return False
+        cid, status = child.get('client_order_id'), child.get('status')
+        if not isinstance(cid, str) or not cid or cid in dispositions or status not in ('ACCEPTED','REJECTED'):
+            return False
+        dispositions[cid] = status
+    return sum(value == 'ACCEPTED' for value in dispositions.values()) == accepted
+
+
+def _result_state(payload, write, desk):
     flags = set(_verification_states(payload)) if write else set()
     if 'ambiguous' in flags:
         return 'ambiguous'
     if 'pending' in flags:
         return 'pending'
-    if 'partial' in flags:
-        return 'pending' if 'unverified' in flags else 'partial'
+    failed_with_ids = payload.get('success') is False and 'accepted_evidence' in flags
+    if 'partial' in flags or failed_with_ids:
+        if 'unverified' in flags:
+            return 'partial' if _settled_mexc_partial(payload, desk) else 'pending'
+        if 'verified' in flags or 'accounted_partial' in flags:
+            return 'partial'
+        return 'ambiguous'  # partial is not by itself a disposition for every child
     if payload.get('success') is True:
         return 'pending' if 'unverified' in flags else 'complete'
     code = (payload.get('error') or {}).get('code')
@@ -148,12 +219,20 @@ class TradeBackend:
             if self._locks is not None:
                 raise RuntimeError('backend already started')
             authority.private_dir(self.root, create=True)
-            cleanup.enter_context(authority.file_lock(self.root / 'owner.lock'))
+            # Production must be explicitly initialized offline. A caller-supplied
+            # empty scratch directory may host a read-only desk, never write authority.
+            missing = not self.journal_path.exists()
+            if missing and (self.root == authority.STATE_DIR or any(self.root.iterdir()) or
+                            (self.runtime_dir.exists() and any(self.runtime_dir.iterdir()))):
+                raise RuntimeError('missing authoritative journal; pristine bootstrap required')
+            cleanup.enter_context(authority.file_lock(self.root / 'owner.lock', fresh=missing))
+            if missing and any(entry.name != 'owner.lock' for entry in self.root.iterdir()):
+                raise RuntimeError('missing authoritative journal')
             authority.private_dir(self.runtime_dir, create=True)
             cleanup.enter_context(authority.file_lock(self.runtime_dir / 'socket.lock'))
             owner = authority.load_owner(self.owner_file)
             if not self.journal_path.exists():
-                if owner:
+                if owner or not missing:
                     raise RuntimeError('missing authoritative journal')
                 os.close(authority.open_private(self.journal_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL))
                 authority.sync_dir(self.root)
@@ -162,7 +241,7 @@ class TradeBackend:
             # Persist recovery so status, reconciliation and transfer see the same latest state.
             for row in list(self._ops.values()):
                 if row['state'] == 'running':
-                    self._append(dict(row, state='ambiguous'))
+                    self._append(dict(row, state='ambiguous' if row['write'] else 'rejected', error='Interrupted'))
             if self.socket_path.is_symlink() or (self.socket_path.exists() and not stat.S_ISSOCK(self.socket_path.lstat().st_mode)):
                 raise RuntimeError('unsafe socket path')
             self.socket_path.unlink(missing_ok=True)
@@ -217,7 +296,9 @@ class TradeBackend:
                 if self._fence_check is None or self._fence_check() is not True:
                     raise RuntimeError('pre-gate writer fence not verified')
                 incumbent = authority.load_owner(self.owner_file)
-                if bool(incumbent and incumbent['owner'] == 'backend') != reclaim:
+                if incumbent is None:
+                    raise RuntimeError('missing execution owner; explicit offline bootstrap or recovery required')
+                if (incumbent['owner'] == 'backend') != reclaim:
                     raise RuntimeError('incumbent backend requires deliberate reclaim' if not reclaim
                                        else 'no incumbent backend to reclaim')
                 self._assert_clean()
@@ -393,10 +474,11 @@ class TradeBackend:
             if not write or self._journal_fault:
                 return {'ok':False,'error':'invalid preview'}
             preview = {k:v for k,v in req.items() if k not in {'on_progress','confirmed','confirmation_fingerprint'}}
-            if _contains_secret_field(preview):
+            from .preview_fields import persistable_preview
+            if not persistable_preview(preview):
                 return {'ok':False,'error':'credentials not accepted in trading previews'}
             correlation = _correlation(req)
-            self._append(dict(operation_id=op, state='preview', request=preview, fingerprint=fp, desk=req['desk'], correlation=correlation, events=[]))
+            self._append(dict(operation_id=op, write=write, state='preview', request=preview, fingerprint=fp, desk=req['desk'], correlation=correlation, events=[]))
             return {'ok':True,'state':'preview','operation_id':op}
 
     def _execute(self, msg):
@@ -428,7 +510,7 @@ class TradeBackend:
                 target = self.perp if desk=='perp' else self.spot
                 if target is None:
                     return {'ok':False,'error':'desk unavailable'}
-                row = dict(operation_id=op, fingerprint=fp, desk=desk, state='running',
+                row = dict(operation_id=op, fingerprint=fp, desk=desk, write=write, state='running',
                            correlation=_correlation(req), started_at=time.time(),
                            events=[{'kind':'started','operation':req['operation']}])
                 self._append(row)
@@ -438,7 +520,7 @@ class TradeBackend:
                 req['on_progress'] = lambda info: self._append_progress(op,info)
                 try:
                     result = response_to_wire(target.execute(req))
-                    state = _result_state(result,write)
+                    state = _result_state(result, write, desk)
                     fields = {'result':result}
                 except Exception as exc:
                     state = 'ambiguous' if write else 'rejected'

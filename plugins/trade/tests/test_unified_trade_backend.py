@@ -39,6 +39,7 @@ def test_fixture_unix_exception_does_not_allow_network_or_production_socket(tmp_
 def enabled_backend(desk, root, monkeypatch):
     from plugins.trade import execution_owner
     monkeypatch.setattr(execution_owner, 'STATE_DIR', root)
+    execution_owner.initialize_legacy(root)
     backend = TradeBackend(perp=desk, root=root, runtime_dir=root/"runtime", fence_check=lambda: True)
     backend.start()
     backend.acquire_execution()
@@ -132,7 +133,7 @@ def test_missing_socket_does_not_fall_back_to_a_local_engine(tmp_path):
     assert raised is True
 
 
-def test_restart_marks_interrupted_work_ambiguous_and_does_not_resubmit(tmp_path, monkeypatch):
+def test_restart_marks_interrupted_read_rejected_and_does_not_resubmit(tmp_path, monkeypatch):
     _allow_local_socket(monkeypatch)
     journal = tmp_path / "operations.jsonl"
     # Produce an authentic admission row and retain exactly the crash prefix.
@@ -150,7 +151,7 @@ def test_restart_marks_interrupted_work_ambiguous_and_does_not_resubmit(tmp_path
     try:
         client = SocketTradeClient(backend.socket_path, backend.token_path)
         reply = client.status("op-stuck")
-        assert reply["state"] == "ambiguous"
+        assert reply["state"] == "rejected"
         again = client.execute({
             "operation": "balance", "exchange": "demo", "account": "a1", "operation_id": "op-stuck",
         })

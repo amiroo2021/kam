@@ -37,6 +37,8 @@ class Desk:
 @pytest.fixture
 def wire(tmp_path, monkeypatch):
     import sys
+    from plugins.trade.execution_owner import initialize_legacy
+    initialize_legacy(tmp_path)
     backend = TradeBackend(Desk("PERP"), tmp_path, Desk("SPOT"))
     assert Path(sys.modules[TradeBackend.__module__].__file__).resolve().parents[1] == Path(__file__).resolve().parents[2]
     guard = next(m for n, m in sys.modules.items() if n.endswith("conftest") and hasattr(m, "_is_loopback"))

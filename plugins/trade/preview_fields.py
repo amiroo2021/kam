@@ -13,7 +13,7 @@ clientOrderId newClientOrderId cloid clOrdId clOrdID client_id clientId client_o
 position_side position_size tp sl tp_level sl_level tp_price sl_price take_profit stop_loss leverage
 market_type time_in_force tif instrument native_symbol exchange_instrument route_symbol requested_symbol
 batch_size batch_interval_seconds adaptive_pacing max_concurrency max_wait_seconds submission_mode
-reconcile_on_unverified force_refresh slip_pct isolated target_scope selection_mode'''.split())
+reconcile_on_unverified force_refresh slip_pct isolated target_scope selection_mode classification'''.split())
 _INSTRUMENT = frozenset('''symbol requested_symbol native_symbol display_name display_symbol display_base
 display_quote base quote baseAsset quoteAsset base_asset quote_asset asset_id coin pair market market_id
 market_type status price_increment size_increment quantity_increment minimum_size minimum_notional size_step

@@ -69,9 +69,12 @@ def atomic_private(path, text):
 
 
 @contextmanager
-def file_lock(path, *, exclusive=True, nonblocking=True):
+def file_lock(path, *, exclusive=True, nonblocking=True, fresh=False):
     private_dir(path.parent)
-    fd = open_private(path, os.O_CREAT | os.O_RDWR)
+    try:
+        fd = open_private(path, os.O_CREAT | os.O_RDWR | (os.O_EXCL if fresh else 0))
+    except FileExistsError as exc:
+        raise RuntimeError('not pristine; use controlled transfer') from exc
     try:
         flags = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
         try:
@@ -97,7 +100,8 @@ def load_owner(path=None):
     with os.fdopen(fd) as file:
         record = json.load(file)
     if (not isinstance(record, dict) or record.get('owner') not in {'legacy', 'backend'}
-            or not re.fullmatch(r'[0-9a-f]{32}', str(record.get('generation', '')))):
+            or not isinstance(record.get('generation'), str)
+            or not re.fullmatch(r'[0-9a-f]{32}', record['generation'])):
         raise RuntimeError('invalid execution owner')
     if record['owner'] == 'backend':
         if (not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', str(record.get('boot_id', '')))
@@ -153,8 +157,11 @@ def initialize_legacy(state_dir=STATE_DIR):
     """Explicit offline bootstrap only. Never recover a lost record this way."""
     path = Path(state_dir) / 'owner.json'
     private_dir(path.parent, create=True)
-    with file_lock(path.with_name('owner.lock')), transition(path):
-        if load_owner(path) is not None or path.with_name('operations.jsonl').exists():
+    runtime = RUNTIME_DIR if path.parent == STATE_DIR else path.parent / 'runtime'
+    if any(path.parent.iterdir()) or (runtime.exists() and any(runtime.iterdir())):
+        raise RuntimeError('not pristine; use controlled transfer')
+    with file_lock(path.with_name('owner.lock'), fresh=True), transition(path):
+        if any(entry.name not in {'owner.lock','transition.lock'} for entry in path.parent.iterdir()):
             raise RuntimeError('not pristine; use controlled transfer')
         os.close(open_private(path.with_name('operations.jsonl'), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
         sync_dir(path.parent)

@@ -89,6 +89,7 @@ def test_authenticated_management_timeout_then_readonly_replay_across_frontends(
     monkeypatch.setattr(execution_owner, 'owner_path', lambda: tmp_path / 'owner.json')
     venue, desk = Agent(), TradeDesk()
     desk._loaded, desk._agents = True, {'demo': venue}
+    execution_owner.initialize_legacy(tmp_path)
     backend = TradeBackend(desk, tmp_path, fence_check=lambda: True)
     guard = next(m for n, m in sys.modules.items() if n.endswith('conftest') and hasattr(m, '_is_loopback'))
     monkeypatch.setattr(guard, '_is_loopback', lambda addr: addr == str(backend.socket_path))
