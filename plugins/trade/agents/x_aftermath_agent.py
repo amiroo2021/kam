@@ -468,7 +468,11 @@ def _account_positions(credentials: Dict[str, str]) -> Dict[str, Any]:
     accounts = payload.get("accounts")
     if not isinstance(accounts, list) or not accounts:
         raise RuntimeError("Aftermath positions response did not include the configured account")
-    return next((row for row in accounts if _strip_bigint(row.get("accountId")) == credentials["account_id"]), accounts[0])
+    matches = [row for row in accounts if isinstance(row, dict)
+               and _strip_bigint(row.get("accountId")) == credentials["account_id"]]
+    if len(matches) != 1:
+        raise RuntimeError("Aftermath positions response did not uniquely identify the configured account")
+    return matches[0]
 
 
 def _markets(credentials: Dict[str, str], market_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:

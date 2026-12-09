@@ -7,6 +7,8 @@ ConditionPathExists=/etc/kam-trade-backend/build.json
 Type=simple
 WorkingDirectory=__TRADE_RELEASE_ROOT__
 Environment=PYTHONNOUSERSITE=1
+# Match the default profile used by legacy credential discovery, without exporting its secrets.
+Environment=HERMES_HOME=%h/.hermes
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONPATH=__TRADE_RELEASE_ROOT__
 ExecStart=__TRADE_PYTHON__ -m plugins.trade.backend_admin serve

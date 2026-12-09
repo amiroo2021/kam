@@ -435,14 +435,45 @@ def _money(value: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _perp_account_id(creds: Mapping[str, str]) -> int:
+def _main_perp(creds):
+    # Credentials are resolved afresh per operation. Pin read and write targeting
+    # to one wallet catalog for this request, never to a process-wide default.
+    if "_main_perp" in creds:
+        return creds["_main_perp"]
     rows = _get(f"/wallet/{creds['owner']}/accounts") or []
+    matches = [row for row in rows if str(row.get("type") or "").upper() == "MAINPERP"]
+    native = str(matches[0].get("accountId")) if len(matches) == 1 else ""
+    if not native.isascii() or not native.isdecimal():
+        raise RuntimeError("Reya did not identify one MAINPERP account for this wallet.")
+    result = int(native), len(rows) == 1
+    creds["_main_perp"] = result
+    return result
+
+
+def _perp_account_id(creds):
+    return _main_perp(creds)[0]
+
+
+def _wallet_book_rows(creds, endpoint):
+    rows = _as_rows(_get(f"/wallet/{creds['owner']}/{endpoint}"))
+    if not rows:
+        return rows
+    selected, sole = _main_perp(creds)
+    result = []
     for row in rows:
-        if str(row.get("type") or "").upper() == "MAINPERP":
-            return int(row["accountId"])
-    if rows:
-        return int(rows[0]["accountId"])
-    raise RuntimeError("Reya returned no margin accounts for this wallet.")
+        native = row.get("accountId", row.get("account_id"))
+        if native is None and not sole:
+            raise RuntimeError("Cannot attribute Reya wallet row to a margin account.")
+        if native is None or str(native) == str(selected):
+            result.append(row)
+    return result
+
+
+def _selected_account_row(rows, account_id):
+    matches = [row for row in rows if str(row.get("accountId")) == str(account_id)]
+    if len(matches) != 1:
+        raise RuntimeError("Reya response did not uniquely identify the selected MAINPERP account.")
+    return matches[0]
 
 
 def _next_nonce(signer: str) -> int:
@@ -748,12 +779,8 @@ def _balance(account: str) -> CanonicalResponse:
         rows = _as_rows(_get(f"/wallet/{creds['owner']}/accountBalances"))
         summaries = _as_rows(_get(f"/wallet/{creds['owner']}/accountSummaries"))
         perp_id = _perp_account_id(creds)
-        chosen = next((r for r in rows if int(r.get("accountId") or 0) == perp_id), None)
-        if chosen is None and rows:
-            chosen = rows[0]
-        summary_row = next((r for r in summaries if int(r.get("accountId") or 0) == perp_id), None)
-        if summary_row is None and summaries:
-            summary_row = summaries[0]
+        chosen = _selected_account_row(rows, perp_id)
+        summary_row = _selected_account_row(summaries, perp_id) if summaries else None
         # realBalance = collateral (no haircut, no uPnL).
         # equity = display value. freeCollateral = marginBalance − IM:
         # available trading margin, NOT a withdrawal limit (official margin-system.md).
@@ -836,7 +863,7 @@ def _order_symbol(row: Mapping[str, Any]) -> str:
 
 
 def _open_order_rows(creds: Mapping[str, str]) -> List[Dict[str, Any]]:
-    return _as_rows(_get(f"/wallet/{creds['owner']}/openOrders"))
+    return _wallet_book_rows(creds, "openOrders")
 
 
 def _pending_order_dicts(rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
@@ -939,7 +966,7 @@ def _positions_orders(account: str, operation: str = "positions_orders") -> Cano
         return err
     assert creds is not None
     try:
-        raw_positions = _as_rows(_get(f"/wallet/{creds['owner']}/positions"))
+        raw_positions = _wallet_book_rows(creds, "positions")
         raw_orders = _open_order_rows(creds)
         positions: List[CanonicalPosition] = []
         for row in raw_positions:
@@ -1603,7 +1630,7 @@ def _close_position(account: str, request: Mapping[str, Any]) -> CanonicalRespon
         )
     try:
         native = str(market["symbol"])
-        positions = _as_rows(_get(f"/wallet/{creds['owner']}/positions"))
+        positions = _wallet_book_rows(creds, "positions")
         pos = next((p for p in positions if str(p.get("symbol") or "") == native), None)
         qty = Decimal(str((pos or {}).get("qty") or (pos or {}).get("size") or "0"))
         if qty == 0:
@@ -1662,7 +1689,7 @@ def _set_trigger(account: str, request: Mapping[str, Any], *, kind: str) -> Cano
         # Removal: cancel existing TP/SL of this kind on the market.
         try:
             native = str(market["symbol"])
-            orders = _get(f"/wallet/{creds['owner']}/openOrders") or []
+            orders = _open_order_rows(creds)
             account_id = _perp_account_id(creds)
             removed = 0
             for row in orders:
@@ -1692,7 +1719,7 @@ def _set_trigger(account: str, request: Mapping[str, Any], *, kind: str) -> Cano
             )
     try:
         native = str(market["symbol"])
-        positions = _as_rows(_get(f"/wallet/{creds['owner']}/positions"))
+        positions = _wallet_book_rows(creds, "positions")
         pos = next((p for p in positions if str(p.get("symbol") or "") == native), None)
         qty = Decimal(str((pos or {}).get("qty") or (pos or {}).get("size") or "0"))
         if qty == 0:
@@ -1711,7 +1738,7 @@ def _set_trigger(account: str, request: Mapping[str, Any], *, kind: str) -> Cano
             limit_px = _quantize(trigger_px * Decimal("0.995"), tick, ROUND_HALF_UP)
         account_id = _perp_account_id(creds)
         # Replace existing same-kind trigger first.
-        orders = _get(f"/wallet/{creds['owner']}/openOrders") or []
+        orders = _open_order_rows(creds)
         for row in orders:
             if str(row.get("symbol") or "") != native:
                 continue
