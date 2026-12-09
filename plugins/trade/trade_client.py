@@ -1,0 +1,126 @@
+"""Frontend-facing trade client.
+
+The default implementation calls the in-process desk. A socket client is
+added beside it. Neither path is installed in production by this module.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Optional
+
+
+class InProcessTradeClient:
+    """Delegate to the existing desks. Does not add a second engine."""
+
+    def __init__(self, perp: Any, spot: Any = None) -> None:
+        self.perp = perp
+        self.spot = spot
+
+    def list_exchanges(self, desk: str = "perp"):
+        return self._desk(desk).list_exchanges()
+
+    def list_accounts(self, exchange: str, desk: str = "perp"):
+        return self._desk(desk).list_accounts(exchange)
+
+    def capabilities(self, exchange: str, desk: str = "perp"):
+        return self._desk(desk).capabilities(exchange)
+
+    def ladder_max_orders_per_instrument(self, exchange: str, desk: str = "perp"):
+        return self._desk(desk).ladder_max_orders_per_instrument(exchange)
+
+    def plan_ladder(self, request: dict, desk: str = "spot"):
+        return self._desk(desk).plan_ladder(request)
+
+    def execute(self, request: dict, desk: str = "perp"):
+        return self._desk(desk).execute(request)
+
+    def _desk(self, desk: str):
+        if desk == "spot":
+            if self.spot is None:
+                raise RuntimeError("spot desk is not configured")
+            return self.spot
+        return self.perp
+
+
+class SocketTradeClient:
+    """Talk to the one backend. A dropped call queries the operation id."""
+
+    def __init__(self, socket_path, token_path, timeout_s: float = 2) -> None:
+        self.socket_path = str(socket_path)
+        self.token_path = Path(token_path)
+        self.timeout_s = timeout_s
+
+    @property
+    def token(self) -> str:
+        return self.token_path.read_text(encoding="utf-8").strip()
+
+    def execute(self, request: dict, desk: str = "perp"):
+        operation_id = str(request.get("operation_id") or "")
+        body = {
+            "token": self.token,
+            "method": "execute",
+            "desk": desk,
+            "operation_id": operation_id,
+            "request": {k: v for k, v in request.items() if k != "operation_id"},
+        }
+        try:
+            reply = self._roundtrip(body)
+        except (TimeoutError, ConnectionError, OSError):
+            if not operation_id:
+                raise
+            reply = self.status(operation_id)
+        if not reply.get("ok") and reply.get("error"):
+            raise RuntimeError(reply["error"])
+        result = reply.get("result")
+        if result is None:
+            from plugins.trade.canonical import CanonicalResponse
+            return CanonicalResponse(
+                success=False,
+                operation=str(request.get("operation") or ""),
+                exchange=str(request.get("exchange") or ""),
+                account=str(request.get("account") or ""),
+                data={"state": reply.get("state"), "operation_id": operation_id},
+            )
+        from plugins.trade.trade_backend import _response_from_dict
+        return _response_from_dict(result)
+
+    def status(self, operation_id: str) -> dict:
+        return self._roundtrip({"token": self.token, "method": "status", "operation_id": operation_id})
+
+    def health(self) -> dict:
+        reply = self._roundtrip({"token": self.token, "method": "health"})
+        if not reply.get("ok"):
+            raise RuntimeError(reply.get("error") or "health failed")
+        return reply
+
+    def _roundtrip(self, body: dict) -> dict:
+        import json
+        import socket
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(self.timeout_s)
+        conn.connect(self.socket_path)
+        conn.sendall((json.dumps(body) + "\n").encode())
+        raw = b""
+        while b"\n" not in raw:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            raw += chunk
+        conn.close()
+        if not raw:
+            raise ConnectionError("empty reply")
+        return json.loads(raw.split(b"\n", 1)[0].decode())
+
+
+def frontend_client(name: str, perp, spot=None):
+    """One client per frontend. Default is the shared in-process desk."""
+    import os
+    socket_path = os.environ.get("TRADE_BACKEND_SOCKET", "").strip()
+    if not socket_path:
+        return InProcessTradeClient(perp=perp, spot=spot)
+    token_path = os.environ.get("TRADE_BACKEND_TOKEN", "")
+    if not token_path:
+        raise RuntimeError(f"{name} backend socket is set but no token path is configured")
+    return SocketTradeClient(socket_path, token_path)
+
+
