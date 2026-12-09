@@ -55,6 +55,12 @@ class SpotDiscoveryTests(unittest.TestCase):
         }
         self.tmp = tempfile.TemporaryDirectory(prefix="spot_agents_")
         self.agents = Path(self.tmp.name)
+        from unittest.mock import patch
+        from plugins.trade import execution_owner
+        ownership=tempfile.TemporaryDirectory(prefix='spot_fence_'); self.addCleanup(ownership.cleanup)
+        state = Path(ownership.name)
+        execution_owner.initialize_legacy(state)
+        binding=patch.object(execution_owner, 'STATE_DIR', state); binding.start(); self.addCleanup(binding.stop)
 
     def tearDown(self) -> None:
         prefix = "plugins.trade.agents.x_"

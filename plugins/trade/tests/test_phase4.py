@@ -55,6 +55,7 @@ def tearDownModule() -> None:
 
 from plugins.trade.canonical import CanonicalOrderGroup, CanonicalPosition, CanonicalPositionActionResult, make_success  # noqa: E402
 from plugins.trade.tradedesk import TradeDesk  # noqa: E402
+from plugins.trade.tests.telegram_confirmation import displayed_confirm, business_fields
 from plugins.trade.wizard import TradeWizard  # noqa: E402
 
 
@@ -247,16 +248,20 @@ class TestCancelOrdersWizard(unittest.TestCase):
         self.assertIn("Cancel this HYPE Sell group?", selected.text)
         self.assertEqual(desk.requests[-1]["operation"], "positions_orders")
 
-        confirmed = wizard.handle_callback(key, "confirm")
+        from plugins.trade.confirmation import apply_confirmation
+        identity = selected.buttons[0][0]["callback_data"].rsplit(":", 1)[-1]
+        self.assertRegex(identity, r"^[a-f0-9]{32}$")
+        confirmed = wizard.handle_callback(key, selected.buttons[0][0]["callback_data"])
         self.assertIn("Cancel Orders", confirmed.text)
-        self.assertEqual(desk.requests[-1], {
+        self.assertEqual(desk.requests[-1], apply_confirmation({
+            "operation_id":identity, "desk":"perp",
             "operation": "cancel_order_group",
             "exchange": "hyperliquid",
             "account": "TRADE",
             "symbol": "HYPE",
             "side": "sell",
             "dry_run": False,
-        })
+        }))
 
     def test_cancel_menu_never_exposes_raw_order_ids(self):
         response = make_success(
@@ -549,12 +554,12 @@ class TestPositionsManagementWizard(unittest.TestCase):
         self.assertIn("⚠️ Confirm Take Profit", confirm.text)
         self.assertIn("Current TP: —", confirm.text)
         self.assertIn("New TP: 65", confirm.text)
-        result = wizard.handle_callback(key, "confirm")
+        result = wizard.handle_callback(key, confirm.buttons[0][0]["callback_data"])
         self.assertIn("✅ Take Profit Updated", result.text)
         self.assertIn("Verified: Passed", result.text)
         self.assertIn("TP: 65", result.text)
         self.assertEqual(len(desk.requests), 2)
-        self.assertEqual(desk.requests[-1], {
+        self.assertEqual(business_fields(desk.requests[-1]), {
             "operation": "set_tp",
             "exchange": "hyperliquid",
             "account": "TRADE",
@@ -586,8 +591,8 @@ class TestPositionsManagementWizard(unittest.TestCase):
         wizard.handle_callback(key, "position:HYPE:short")
 
         wizard.handle_callback(key, "set_tp")
-        wizard.handle_text(key, "65")
-        result = wizard.handle_callback(key, "confirm")
+        confirm = wizard.handle_text(key, "65")
+        result = wizard.handle_callback(key, confirm.buttons[0][0]["callback_data"])
         self.assertNotIn("✅ Take Profit Updated", result.text)
         self.assertIn("⚠️ Take Profit Updated — Verification Pending", result.text)
         self.assertIn("Verified: Pending", result.text)
@@ -615,11 +620,11 @@ class TestPositionsManagementWizard(unittest.TestCase):
         self.assertIn("⚠️ Confirm Remove Take Profit", confirm.text)
         self.assertIn("Current TP: 65", confirm.text)
         self.assertIn("Confirm Remove", [btn["text"] for row in confirm.buttons for btn in row])
-        result = wizard.handle_callback(key, "confirm")
+        result = wizard.handle_callback(key, displayed_confirm(confirm))
         self.assertIn("✅ Take Profit Removed", result.text)
         self.assertIn("Verified: Passed", result.text)
         self.assertEqual(len(desk.requests), 2)
-        self.assertEqual(desk.requests[-1], {
+        self.assertEqual(business_fields(desk.requests[-1]), {
             "operation": "set_tp",
             "exchange": "hyperliquid",
             "account": "TRADE",
@@ -652,11 +657,11 @@ class TestPositionsManagementWizard(unittest.TestCase):
         self.assertIn("⚠️ Confirm Stop Loss", confirm.text)
         self.assertIn("Current SL: —", confirm.text)
         self.assertIn("New SL: 62000", confirm.text)
-        result = wizard.handle_callback(key, "confirm")
+        result = wizard.handle_callback(key, displayed_confirm(confirm))
         self.assertIn("✅ Stop Loss Updated", result.text)
         self.assertIn("Verified: Passed", result.text)
         self.assertEqual(len(desk.requests), 2)
-        self.assertEqual(desk.requests[-1], {
+        self.assertEqual(business_fields(desk.requests[-1]), {
             "operation": "set_sl",
             "exchange": "hyperliquid",
             "account": "TRADE",
@@ -686,11 +691,11 @@ class TestPositionsManagementWizard(unittest.TestCase):
         self.assertIn("⚠️ Confirm Remove Stop Loss", confirm.text)
         self.assertIn("Current SL: 62,000", confirm.text)
         self.assertIn("Confirm Remove", [btn["text"] for row in confirm.buttons for btn in row])
-        result = wizard.handle_callback(key, "confirm")
+        result = wizard.handle_callback(key, displayed_confirm(confirm))
         self.assertIn("✅ Stop Loss Removed", result.text)
         self.assertIn("Verified: Passed", result.text)
         self.assertEqual(len(desk.requests), 2)
-        self.assertEqual(desk.requests[-1], {
+        self.assertEqual(business_fields(desk.requests[-1]), {
             "operation": "set_sl",
             "exchange": "hyperliquid",
             "account": "TRADE",
@@ -718,11 +723,11 @@ class TestPositionsManagementWizard(unittest.TestCase):
         self.assertIn("⚠️ Confirm Close Position", confirm.text)
         self.assertIn("Displayed Size: 319.84", confirm.text)
         self.assertIn("Confirm Close", [btn["text"] for row in confirm.buttons for btn in row])
-        result = wizard.handle_callback(key, "confirm")
+        result = wizard.handle_callback(key, displayed_confirm(confirm))
         self.assertIn("✅ Position Closed", result.text)
         self.assertIn("Verified: Passed", result.text)
         self.assertEqual(len(desk.requests), 2)
-        self.assertEqual(desk.requests[-1], {
+        self.assertEqual(business_fields(desk.requests[-1]), {
             "operation": "close_position",
             "exchange": "hyperliquid",
             "account": "TRADE",
@@ -2721,7 +2726,9 @@ class TestTradeDeskAndCanonicalSanity(unittest.TestCase):
                 '    return make_success(operation=request["operation"], exchange="example", account=request["account"], open_order_count=0, order_groups=[])\n'
             )
             desk = TradeDesk()
-            with mock.patch("plugins.trade.tradedesk._agents_dir", return_value=agents_dir):
+            from plugins.trade import execution_owner
+            state=Path(tmp)/'ownership'; execution_owner.initialize_legacy(state)
+            with mock.patch.object(execution_owner,'STATE_DIR',state), mock.patch("plugins.trade.tradedesk._agents_dir", return_value=agents_dir):
                 response = desk.execute({"operation": "cancel_order_group", "exchange": "example", "account": "alpha", "symbol": "HYPE", "side": "sell"})
             self.assertTrue(response.success)
             self.assertEqual(response.operation, "cancel_order_group")

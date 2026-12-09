@@ -17,6 +17,7 @@ from plugins.trade.canonical import (  # noqa: E402
     CanonicalOrderGroup,
     make_success,
 )
+from plugins.trade.tests.telegram_confirmation import displayed_confirm, business_fields
 from plugins.trade.wizard import TradeWizard  # noqa: E402
 
 
@@ -86,8 +87,8 @@ def _confirm(desk: SequenceDesk):
     wizard.handle_callback(key, "exchange:hyperliquid")
     wizard.handle_callback(key, "account:TRADE")
     wizard.handle_callback(key, "action:cancel_orders")
-    wizard.handle_callback(key, "cancel_group:HYPE:sell")
-    screen = wizard.handle_callback(key, "confirm")
+    preview = wizard.handle_callback(key, "cancel_group:HYPE:sell")
+    screen = wizard.handle_callback(key, preview.buttons[0][0]["callback_data"])
     cancel_req = next(r for r in desk.requests if r.get("operation") == "cancel_order_group")
     return screen, cancel_req
 

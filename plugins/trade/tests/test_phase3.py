@@ -55,6 +55,7 @@ def tearDownModule() -> None:
 
 from plugins.trade.canonical import CanonicalInstrument, CanonicalLadderResult, CanonicalOrderResult, make_success  # noqa: E402
 from plugins.trade.tradedesk import TradeDesk  # noqa: E402
+from plugins.trade.tests.telegram_confirmation import displayed_confirm, business_fields
 from plugins.trade.wizard import TradeWizard, handle_trade_text  # noqa: E402
 
 
@@ -172,11 +173,15 @@ class TestPhase3NewOrderWizard(unittest.TestCase):
         self.assertIn("Price: 61,000", price_screen.text)
         self.assertEqual(desk.requests, [])
 
-        result = wizard.handle_callback(key, "confirm")
+        from plugins.trade.confirmation import apply_confirmation
+        identity = price_screen.buttons[0][0]["callback_data"].rsplit(":", 1)[-1]
+        self.assertRegex(identity, r"^[a-f0-9]{32}$")
+        result = wizard.handle_callback(key, price_screen.buttons[0][0]["callback_data"])
         self.assertEqual(len(desk.requests), 1)
         self.assertEqual(
             desk.requests[0],
-            {
+            apply_confirmation({
+                "operation_id": identity, "desk": "perp",
                 "operation": "new_order",
                 "exchange": "hyperliquid",
                 "account": "FLEX",
@@ -188,7 +193,7 @@ class TestPhase3NewOrderWizard(unittest.TestCase):
                 # The wizard submits live (dry_run=False) so an exchange-side
                 # DRY_RUN default can never silently swallow a confirmed order.
                 "dry_run": False,
-            },
+            }),
         )
         self.assertIn("✅ Order Submitted", result.text)
         self.assertIn("Verified on exchange: Yes", result.text)
@@ -256,10 +261,10 @@ class TestPhase3NewOrderWizard(unittest.TestCase):
         self.assertIn("End Price: 60,000", screen.text)
         self.assertEqual(desk.requests, [])
 
-        result = wizard.handle_callback(key, "confirm")
+        result = wizard.handle_callback(key, displayed_confirm(price_screen))
         self.assertEqual(len(desk.requests), 1)
         self.assertEqual(
-            desk.requests[0],
+            business_fields(desk.requests[0]),
             {
                 "operation": "ladder",
                 "exchange": "hyperliquid",
@@ -307,7 +312,7 @@ class TestPhase3NewOrderWizard(unittest.TestCase):
         wizard.handle_text(key, "100")
         confirm = wizard.handle_text(key, "110")
         self.assertIn("⚠️ Confirm Ladder", confirm.text)
-        final = wizard.handle_callback(key, "confirm")
+        final = wizard.handle_callback(key, displayed_confirm(screen))
         self.assertIn("Verified: Yes", final.text)
         self.assertEqual(desk.requests[0]["symbol"], "GOLD")
 

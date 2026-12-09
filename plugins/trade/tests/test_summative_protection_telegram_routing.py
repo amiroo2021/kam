@@ -301,7 +301,7 @@ class AggregateTelegramRoutingTest(unittest.TestCase):
         self.assertIn("Confirm to apply to", preview)
         callbacks = [b.get("callback_data", "") for row in self.clicks[-1]["buttons"]
                      for b in row]
-        self.assertIn("sr:prot:confirm", callbacks)
+        self.assertTrue(any(c.startswith("sr:prot:confirm:") and len(c)>len("sr:prot:confirm:") for c in callbacks))
         # Reaching the preview must not write to any venue.
         self.assertEqual(self.desk.writes, [])
 
