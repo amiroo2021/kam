@@ -2782,6 +2782,18 @@ async def handle_tradespot_callback(adapter: Any, query: Any, data: str) -> None
             await query.answer()
         except Exception:
             pass
+
+        # ── universal ladder progress (Phase D) ──
+        if suffix.startswith("ladder_confirm:"):
+            state = _WIZARD._state_for(chat_key)
+            exchange = str(getattr(state, "exchange", "") or "")
+            try:
+                from plugins.trade.progress_dispatcher import dispatch_ladder_progress  # noqa: PLC0415
+                if await dispatch_ladder_progress(adapter, query, chat_key, suffix, _WIZARD):
+                    return
+            except Exception:
+                pass
+
         screen = await asyncio.to_thread(_WIZARD.handle_callback, chat_key, suffix)
         from plugins.platforms.telegram.adapter import (  # type: ignore[import-not-found]
             InlineKeyboardButton,
