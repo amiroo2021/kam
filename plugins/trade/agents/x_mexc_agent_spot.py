@@ -77,7 +77,7 @@ _MARKET_CACHE: Dict[str, Any] = {"ts": 0.0, "symbols": [], "by_symbol": {}}
 _MARKET_CACHE_TTL = 300.0
 
 # ── universal progress capability (Phase C) ──
-AGENT_LADDER_PROGRESS_MODE = "sequential"
+AGENT_LADDER_PROGRESS_MODE = "batch"
 AGENT_LADDER_VERIFY_MODE = "ack"
 
 
@@ -1585,6 +1585,26 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
         # still want to attempt the live submission. We only warn.
 
     batches = _ladder_plan_batches(prepared_children)
+    t0 = time.monotonic()
+
+    def _mexc_emit(batch_index: int, status: str, *, milestone: bool = False) -> None:
+        _emit_progress_entry(
+            request,
+            status=status, placed=accepted_count, total=requested_order_count,
+            symbol=symbol, submission_mode="batch",
+            current_batch=batch_index + 1, total_batches=len(batches),
+            accepted=accepted_count, rejected=rejected_count, unknown=unknown_count,
+            accepted_volume=_format_decimal(accepted_qty),
+            unsubmitted=max(0, requested_order_count - accepted_count - rejected_count - unknown_count),
+            elapsed_seconds=max(0.0, time.monotonic() - t0), milestone=milestone,
+        )
+
+    _emit_progress_entry(
+        request,
+        status="submitting", placed=0, total=requested_order_count,
+        symbol=symbol, submission_mode="batch",
+        unsubmitted=requested_order_count, elapsed_seconds=0.0,
+    )
     batch_records: List[Dict[str, Any]] = []
     accepted_qty = Decimal("0")
     accepted_notional = Decimal("0")
@@ -1660,6 +1680,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             ]
             unknown_count += len(batch)
             stopped_early = True
+            _mexc_emit(batch_index, "unknown")
             batch_records.append(record)
             break
         elif outcome.kind == "HTTP_REJECTED":
@@ -1683,6 +1704,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             rejected_count += len(batch)
             stopped_early = True
             exchange_reason = outcome.mexc_message or str(outcome.mexc_code)
+            _mexc_emit(batch_index, "rejected")
             batch_records.append(record)
             break
         elif outcome.kind == "AMBIGUOUS_SERVER_ERROR":
@@ -1713,6 +1735,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             unknown_count += len(batch)
             stopped_early = True
             exchange_reason = record["exchange_reason"]
+            _mexc_emit(batch_index, "unknown")
             batch_records.append(record)
             break
         else:
@@ -1732,6 +1755,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             ]
             unknown_count += len(batch)
             stopped_early = True
+            _mexc_emit(batch_index, "unknown")
             batch_records.append(record)
             break
 
@@ -1793,6 +1817,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             batch_records.append(record)
             accepted_qty += accepted_qty_batch
             accepted_notional += accepted_notional_batch
+            _mexc_emit(batch_index, "acknowledged")
             # If MEXC returned any rejected child reasons, surface the latest one.
             if not exchange_reason:
                 for child_result in results:
@@ -1801,6 +1826,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                         break
 
     # Children in batches not attempted (after stopped_early) → NOT_ATTEMPTED.
+    _mexc_emit(len(batches) - 1, "complete", milestone=True)
     attempted_total = sum(len(r["children_attempted"]) for r in batch_records)
     not_attempted_count = requested_order_count - attempted_total
 

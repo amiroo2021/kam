@@ -58,7 +58,7 @@ class SpotInstrumentError(ValueError):
         self.code = code
 
 # ── universal progress capability (Phase C) ──
-AGENT_LADDER_PROGRESS_MODE = "sequential"
+AGENT_LADDER_PROGRESS_MODE = "batch"
 AGENT_LADDER_VERIFY_MODE = "ack"
 
 

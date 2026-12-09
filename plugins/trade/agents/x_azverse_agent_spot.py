@@ -29,7 +29,7 @@ _USER_AGENT = "Hermes-KAM-AZverseSpotAgent/1.0"
 _STABLE_ASSETS = frozenset({"USDT", "USDC", "USD", "FDUSD", "BUSD", "TUSD", "DAI"})
 
 # ── universal progress capability (Phase C) ──
-AGENT_LADDER_PROGRESS_MODE = "sequential"
+AGENT_LADDER_PROGRESS_MODE = "none"
 AGENT_LADDER_VERIFY_MODE = "ack"
 
 

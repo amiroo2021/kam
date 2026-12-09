@@ -4003,7 +4003,14 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         accepted_count = 0
         accepted_volume = Decimal("0")
         child_order_ids: List[str | int] = []
-        for child in children:
+        t0 = time.monotonic()
+        _emit_progress_entry(
+            request,
+            status="submitting", placed=0, total=len(children),
+            symbol=requested_symbol, submission_mode="sequential",
+            unsubmitted=len(children), elapsed_seconds=0.0,
+        )
+        for child_idx, child in enumerate(children):
             child_response, payload, child_volume, _child_price = _submit_rise_limit_order(
                 wallet=wallet,
                 signer_private=signer_private,
@@ -4028,7 +4035,25 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 accepted_volume += child_volume
                 if child_response.order and child_response.order.exchange_order_id is not None:
                     child_order_ids.append(str(child_response.order.exchange_order_id))
+                _emit_progress_entry(
+                    request,
+                    status="acknowledged", placed=accepted_count, total=len(children),
+                    symbol=requested_symbol, submission_mode="sequential",
+                    current_child=child_idx + 1, accepted=accepted_count,
+                    accepted_volume=_decimal_text(accepted_volume),
+                    unsubmitted=len(children) - child_idx - 1,
+                    elapsed_seconds=max(0.0, time.monotonic() - t0),
+                )
                 continue
+            _emit_progress_entry(
+                request,
+                status="complete", placed=accepted_count, total=len(children),
+                symbol=requested_symbol, submission_mode="sequential",
+                current_child=child_idx + 1, accepted=accepted_count, rejected=1,
+                accepted_volume=_decimal_text(accepted_volume),
+                unsubmitted=len(children) - child_idx - 1,
+                elapsed_seconds=max(0.0, time.monotonic() - t0), milestone=True,
+            )
             reported_child_order_ids: List[str | int] = list(child_order_ids)
             ladder = CanonicalLadderResult(
                 symbol=requested_symbol,
@@ -4063,6 +4088,14 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             market_id=str(market.get("market_id") or ""),
             side_int=RISE_SIDE_TO_INT[requested_side],
             expected_payloads=accepted_payloads,
+        )
+        _emit_progress_entry(
+            request,
+            status="complete", placed=accepted_count, total=len(children),
+            symbol=requested_symbol, submission_mode="sequential",
+            accepted=accepted_count, accepted_volume=_decimal_text(accepted_volume),
+            unsubmitted=0, elapsed_seconds=max(0.0, time.monotonic() - t0),
+            milestone=True,
         )
         reported_child_order_ids: List[str | int] = list(verified_order_ids or child_order_ids)
         ladder = CanonicalLadderResult(

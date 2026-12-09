@@ -268,5 +268,15 @@ def _read_capability(
     mode = getattr(mod, "AGENT_LADDER_PROGRESS_MODE", None)
     if not mode or mode == "none":
         return None, None
+    # Only agents that actually register the ``ladder`` capability can emit
+    # ladder progress; a stale mode flag on a non-ladder agent must not
+    # activate the pump.
+    cap_fn = getattr(mod, "capabilities", None)
+    try:
+        caps = [str(c) for c in (cap_fn() if callable(cap_fn) else [])]
+    except Exception:  # noqa: BLE001
+        return None, None
+    if "ladder" not in caps:
+        return None, None
     verify = getattr(mod, "AGENT_LADDER_VERIFY_MODE", "ack")
     return str(mode), str(verify)

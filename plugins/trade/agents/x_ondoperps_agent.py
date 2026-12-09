@@ -2573,6 +2573,8 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     failed_orders: List[Dict[str, Any]] = []
     t0 = time.monotonic()
     _emit_progress_entry(request, status="submitting", placed=0, total=order_count, symbol=requested_symbol, submission_mode="batch", unsubmitted=order_count, elapsed_seconds=0.0)
+    rejected_total = 0
+    ladder_batch_total = max(1, -(-len(child_orders) // _LADDER_MAX_BATCH))
     for start in range(0, len(child_orders), _LADDER_MAX_BATCH):
         chunk = child_orders[start:start + _LADDER_MAX_BATCH]
         try:
@@ -2583,10 +2585,27 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             # the real batch failure).
             reason = f"HTTP {exc.status}"
             batches.append({"submitted": len(chunk), "accepted": 0, "ok": False, "reason": reason})
+            rejected_total += len(chunk)
+            _emit_progress_entry(
+                request, status="rejected", placed=accepted, total=order_count,
+                symbol=requested_symbol, submission_mode="batch",
+                current_batch=start // _LADDER_MAX_BATCH + 1, total_batches=ladder_batch_total,
+                accepted=accepted, rejected=rejected_total,
+                unsubmitted=max(0, order_count - accepted - rejected_total),
+                elapsed_seconds=max(0.0, time.monotonic() - t0),
+            )
             failed_orders.append({"batch_index": start // _LADDER_MAX_BATCH, "size": len(chunk), "error": reason})
             break
         except Exception as exc:  # noqa: BLE001
             batches.append({"submitted": len(chunk), "accepted": 0, "ok": False, "reason": "BATCH_FAILED"})
+            _emit_progress_entry(
+                request, status="unknown", placed=accepted, total=order_count,
+                symbol=requested_symbol, submission_mode="batch",
+                current_batch=start // _LADDER_MAX_BATCH + 1, total_batches=ladder_batch_total,
+                accepted=accepted, rejected=rejected_total, unknown=len(chunk),
+                unsubmitted=max(0, order_count - accepted - rejected_total - len(chunk)),
+                elapsed_seconds=max(0.0, time.monotonic() - t0),
+            )
             failed_orders.append({"batch_index": start // _LADDER_MAX_BATCH, "size": len(chunk), "error": sanitize_error_message(str(exc))})
             break
         added = response.get("addedOrders") if isinstance(response, dict) else None
@@ -2604,6 +2623,7 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             for entry in failed:
                 if not isinstance(entry, dict):
                     continue
+                rejected_total += 1
                 failed_orders.append({
                     "batch_index": start // _LADDER_MAX_BATCH,
                     "order": entry.get("order"),
@@ -2611,6 +2631,14 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                     "errorCode": entry.get("errorCode"),
                 })
         batches.append({"submitted": len(chunk), "accepted": len(added) if isinstance(added, list) else 0, "ok": True})
+        _emit_progress_entry(
+            request, status="acknowledged", placed=accepted, total=order_count,
+            symbol=requested_symbol, submission_mode="batch",
+            current_batch=start // _LADDER_MAX_BATCH + 1, total_batches=ladder_batch_total,
+            accepted=accepted, rejected=rejected_total,
+            unsubmitted=max(0, order_count - accepted - rejected_total),
+            elapsed_seconds=max(0.0, time.monotonic() - t0),
+        )
 
     verified = False
     if raw_child_order_ids:

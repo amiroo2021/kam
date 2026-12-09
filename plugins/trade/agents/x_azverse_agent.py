@@ -1760,6 +1760,7 @@ def _place_sequential(credentials: Mapping[str, str], items: List[Dict[str, Any]
     reports: List[Dict[str, Any]] = []
     next_post = 0.0
     total = len(items)
+    accepted_n = 0
     for idx, item in enumerate(items):
         wait = next_post - time.monotonic()
         if wait > 0:
@@ -1770,16 +1771,18 @@ def _place_sequential(credentials: Mapping[str, str], items: List[Dict[str, Any]
             payload = _signed_request(credentials, "POST", ORDER_CREATE_PATH, body=item)
             oid = _order_id_from_payload(payload)
             accepted = bool(oid)
+            if accepted:
+                accepted_n += 1
             if request is not None:
                 try:
                     _emit_progress_entry(request,
                         status="acknowledged",
-                        placed=idx + 1,
+                        placed=accepted_n,
                         total=total,
                         symbol=native,
                         submission_mode="sequential",
                         current_child=idx + 1,
-                        accepted=1 if accepted else 0,
+                        accepted=accepted_n,
                         unsubmitted=total - (idx + 1),
                         elapsed_seconds=max(0.0, time.monotonic() - t0),
                     )

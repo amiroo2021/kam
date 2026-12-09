@@ -1842,11 +1842,26 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             )
             return idx, child
 
+        def _nado_emit(done_results: List[Tuple[int, Dict[str, Any]]], mode: str) -> None:
+            ok_children = [c for _i, c in done_results if c.get("ok") and c.get("digest")]
+            _emit_progress_entry(
+                request,
+                status="acknowledged", placed=len(ok_children), total=count,
+                symbol=_display_symbol(meta), submission_mode=mode,
+                current_child=len(done_results), accepted=len(ok_children),
+                rejected=len(done_results) - len(ok_children),
+                accepted_volume=_format_decimal(sum(
+                    (Decimal(str(c.get("size") or "0")) for c in ok_children), Decimal("0"))),
+                unsubmitted=count - len(done_results),
+                elapsed_seconds=max(0.0, time.monotonic() - t0),
+            )
+
         workers = 1 if count <= 2 else min(LADDER_MAX_WORKERS, count)
         if workers == 1:
             results: List[Tuple[int, Dict[str, Any]]] = []
             for idx, (price, size) in enumerate(zip(prices, sizes)):
                 results.append(_one(idx, price, size))
+                _nado_emit(results, "sequential")
                 if idx + 1 < count:
                     time.sleep(LADDER_CHILD_PAUSE_SECONDS)
         else:
@@ -1858,6 +1873,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                 ]
                 for fut in as_completed(futs):
                     results.append(fut.result())
+                    _nado_emit(results, "parallel")
 
         for idx, child in sorted(results, key=lambda x: x[0]):
             price = prices[idx]

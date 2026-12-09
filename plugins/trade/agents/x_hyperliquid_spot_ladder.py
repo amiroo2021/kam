@@ -443,6 +443,17 @@ def _submit_batch(client: Any, batch: List[Mapping[str, Any]], market: Mapping[s
     }
 
 
+def _emit_progress_entry(request: Mapping[str, Any], **payload: Any) -> None:
+    """Safe progress emit. Never raises; never alters submission."""
+    cb = request.get("on_progress")
+    if not callable(cb):
+        return
+    try:
+        cb(payload)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _ladder(account: str, request: Mapping[str, Any]) -> Any:
     """Submit a Hyperliquid Spot ladder."""
     wallet, _secret = _lookup_credentials(account)
@@ -624,6 +635,13 @@ def _ladder(account: str, request: Mapping[str, Any]) -> Any:
         return _error("ladder", account, "ACCOUNT_NOT_CONFIGURED", "Account signing client is unavailable.")
 
     batches = _ladder_plan_batches(prepared_children)
+    t0 = time.monotonic()
+    _emit_progress_entry(
+        request,
+        status="submitting", placed=0, total=requested_order_count,
+        symbol=symbol, submission_mode="batch",
+        unsubmitted=requested_order_count, elapsed_seconds=0.0,
+    )
     batch_records: List[Dict[str, Any]] = []
     accepted_qty = Decimal("0")
     accepted_notional = Decimal("0")
@@ -684,6 +702,16 @@ def _ladder(account: str, request: Mapping[str, Any]) -> Any:
             unknown_count += len(batch)
             stopped_early = True
             exchange_reason = outcome["message"] or outcome["kind"]
+            _emit_progress_entry(
+                request,
+                status="unknown", placed=accepted_count, total=requested_order_count,
+                symbol=symbol, submission_mode="batch", current_batch=batch_index + 1,
+                total_batches=len(batches), accepted=accepted_count,
+                rejected=rejected_count, unknown=unknown_count,
+                accepted_volume=_text(accepted_qty),
+                unsubmitted=requested_order_count - accepted_count - rejected_count - unknown_count,
+                elapsed_seconds=max(0.0, time.monotonic() - t0),
+            )
             batch_records.append(record)
             break
 
@@ -746,12 +774,31 @@ def _ladder(account: str, request: Mapping[str, Any]) -> Any:
         accepted_qty += accepted_qty_batch
         accepted_notional += accepted_notional_batch
 
+        _emit_progress_entry(
+            request,
+            status="acknowledged", placed=accepted_count, total=requested_order_count,
+            symbol=symbol, submission_mode="batch", current_batch=batch_index + 1,
+            total_batches=len(batches), accepted=accepted_count,
+            rejected=rejected_count, unknown=unknown_count,
+            accepted_volume=_text(accepted_qty + accepted_qty_batch),
+            unsubmitted=requested_order_count - accepted_count - rejected_count - unknown_count,
+            elapsed_seconds=max(0.0, time.monotonic() - t0),
+        )
         if rejected_count or unknown_count:
             # A rejected/uncertain child stops the ladder: continuing would
             # place orders the user did not intend to place.
             stopped_early = True
             break
 
+    _emit_progress_entry(
+        request,
+        status="complete", placed=accepted_count, total=requested_order_count,
+        symbol=symbol, submission_mode="batch", accepted=accepted_count,
+        rejected=rejected_count, unknown=unknown_count,
+        accepted_volume=_text(accepted_qty),
+        unsubmitted=max(0, requested_order_count - accepted_count - rejected_count - unknown_count),
+        elapsed_seconds=max(0.0, time.monotonic() - t0), milestone=True,
+    )
     attempted_total = sum(len(r["children_attempted"]) for r in batch_records)
     not_attempted_count = requested_order_count - attempted_total
 

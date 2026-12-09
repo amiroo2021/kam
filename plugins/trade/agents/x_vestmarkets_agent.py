@@ -3124,6 +3124,26 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     # failed_children list so a single failed production ladder    # gives enough data to reason about INVALID_NONCE / INVALID_LIMIT_PRICE
     # without a rerun.
     child_diagnostics: List[Dict[str, Any]] = []
+    t0 = time.monotonic()
+
+    def _vest_emit(child_index: int, status: str, *, milestone: bool = False) -> None:
+        _emit_progress_entry(
+            request,
+            status=status, placed=len(succeeded), total=len(children),
+            symbol=resolved_symbol, submission_mode="sequential",
+            current_child=child_index + 1, accepted=len(succeeded),
+            rejected=len(failed_children),
+            unsubmitted=len(children) - child_index - 1,
+            elapsed_seconds=max(0.0, time.monotonic() - t0),
+            milestone=milestone,
+        )
+
+    _emit_progress_entry(
+        request,
+        status="submitting", placed=0, total=len(children),
+        symbol=resolved_symbol, submission_mode="sequential",
+        unsubmitted=len(children), elapsed_seconds=0.0,
+    )
     for child_index, child in enumerate(children):
         # PRODUCTION FIX (Oct 02 2026): regenerate ``time`` and
         # allocate ``nonce`` per child so the signature uses a fresh
@@ -3208,6 +3228,7 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             diag["time_age_at_http_ms"] = diag["local_ms_before_http"] - time_ms_generated
             diag["nonce_age_at_http_ms"] = diag["local_ms_before_http"] - next_nonce
             child_diagnostics.append(diag)
+            _vest_emit(child_index, "rejected")
             continue
         except Exception as exc:  # noqa: BLE001
             failed.append(
@@ -3234,6 +3255,7 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             diag["time_age_at_http_ms"] = diag["local_ms_before_http"] - time_ms_generated
             diag["nonce_age_at_http_ms"] = diag["local_ms_before_http"] - next_nonce
             child_diagnostics.append(diag)
+            _vest_emit(child_index, "unknown")
             continue
         local_ms_after_http = int(time.time() * 1000)
         order_id = _extract_order_id(response_payload)
@@ -3265,6 +3287,7 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             diag["time_age_at_http_ms"] = diag["local_ms_before_http"] - time_ms_generated
             diag["nonce_age_at_http_ms"] = diag["local_ms_before_http"] - next_nonce
             child_diagnostics.append(diag)
+            _vest_emit(child_index, "rejected")
             continue
         verified_ok, _ = _verify_order_status(
             credentials, order_id, expected_statuses=RESTING_ORDER_STATUSES
@@ -3286,6 +3309,7 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         diag["time_age_at_http_ms"] = diag["local_ms_before_http"] - time_ms_generated
         diag["nonce_age_at_http_ms"] = diag["local_ms_before_http"] - next_nonce
         child_diagnostics.append(diag)
+        _vest_emit(child_index, "acknowledged")
     # Build a sanitized group-level exchange_reason when any child failed.
     # The wizard / phase2 surfaces this when the top-level exchange_reason
     # is None. We never embed the signed body / signature / API key here —
@@ -3307,6 +3331,13 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             f"{len(failed_children)} of {len(children)} children rejected; "
             f"first failure at index={first.get('index')}"
         )
+    _emit_progress_entry(
+        request,
+        status="complete", placed=len(succeeded), total=len(children),
+        symbol=resolved_symbol, submission_mode="sequential",
+        accepted=len(succeeded), rejected=len(failed_children), unsubmitted=0,
+        elapsed_seconds=max(0.0, time.monotonic() - t0), milestone=True,
+    )
     return make_success(
         operation="ladder",
         exchange=name,
