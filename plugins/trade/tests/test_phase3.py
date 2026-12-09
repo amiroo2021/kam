@@ -261,7 +261,7 @@ class TestPhase3NewOrderWizard(unittest.TestCase):
         self.assertIn("End Price: 60,000", screen.text)
         self.assertEqual(desk.requests, [])
 
-        result = wizard.handle_callback(key, displayed_confirm(price_screen))
+        result = wizard.handle_callback(key, displayed_confirm(screen))
         self.assertEqual(len(desk.requests), 1)
         self.assertEqual(
             business_fields(desk.requests[0]),
@@ -312,7 +312,7 @@ class TestPhase3NewOrderWizard(unittest.TestCase):
         wizard.handle_text(key, "100")
         confirm = wizard.handle_text(key, "110")
         self.assertIn("⚠️ Confirm Ladder", confirm.text)
-        final = wizard.handle_callback(key, displayed_confirm(screen))
+        final = wizard.handle_callback(key, displayed_confirm(confirm))
         self.assertIn("Verified: Yes", final.text)
         self.assertEqual(desk.requests[0]["symbol"], "GOLD")
 

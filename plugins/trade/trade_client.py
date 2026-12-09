@@ -49,6 +49,9 @@ class SocketTradeClient:
         self.socket_path = str(socket_path)
         self.token_path = Path(token_path)
         self.timeout_s = timeout_s
+        import threading
+        self._subscription_lock = threading.Lock()
+        self._subscriptions = {}
 
     @property
     def token(self) -> str:
@@ -85,6 +88,7 @@ class SocketTradeClient:
         from .confirmation import confirmation_fingerprint
         expected = confirmation_fingerprint(dict(body["request"], desk=self.desk, operation_id=operation_id))
         poller = self._start_progress_poll(operation_id, callback, expected)
+        reply = {}
         try:
             try:
                 reply = self._roundtrip(body)
@@ -92,16 +96,16 @@ class SocketTradeClient:
                 # The submit may have reached the backend. Only read its receipt.
                 reply = self._recover_status(operation_id, expected)
             if callable(callback):
-                deadline = time.monotonic() + 300
-                while reply.get("state") == "running" and time.monotonic() < deadline:
+                while reply.get("state") == "running" and not poller[0].is_set():
                     time.sleep(0.1)
                     reply = self._recover_status(operation_id, expected)
         finally:
-            self._stop_progress_poll(poller, callback, operation_id, expected)
+            if not reply.get("ok") or reply.get("state") not in {"running","pending","ambiguous","unknown"}:
+                self._stop_progress_poll(poller, callback, operation_id, expected)
         if not reply.get("ok"):
             raise RuntimeError(reply.get("error") or "backend rejected request")
         state = reply.get("state")
-        if state not in {"ambiguous", "running", "unknown", "pending"} and reply.get("result") is not None:
+        if state not in {"ambiguous", "running", "unknown", "pending", "partial"} and reply.get("result") is not None:
             return response_from_wire(reply["result"])
         result = (response_from_wire(reply["result"]) if reply.get("result") is not None else
                   CanonicalResponse(False, str(request.get("operation") or ""),
@@ -120,6 +124,13 @@ class SocketTradeClient:
             pass
         return {"ok": True, "state": "unknown", "operation_id": operation_id}
 
+    def detach_progress(self, operation_id):
+        """Detach this client’s listeners for the receipt; never cancel the operation."""
+        with self._subscription_lock:
+            listeners = self._subscriptions.pop(operation_id, set())
+        for stop in listeners: stop.set()
+        return len(listeners)
+
     def _start_progress_poll(self, operation_id: str, callback, expected):
         if not operation_id or not callable(callback):
             return None
@@ -128,18 +139,31 @@ class SocketTradeClient:
         stop = threading.Event()
         seen = {"n": 0}
 
-        def poll() -> None:
+        with self._subscription_lock:
+            self._subscriptions.setdefault(operation_id, set()).add(stop)
+
+        def follow() -> None:
             while not stop.is_set():
                 try:
                     row = self.status(operation_id)
                 except Exception:
-                    time.sleep(0.02)
+                    stop.wait(0.25)
                     continue
                 if row.get("fingerprint") == expected:
-                    self._emit_new(callback, row.get("events") or [], seen)
-                if row.get("state") not in {None, "preview", "running", "pending"}:
+                    self._emit_new(callback, row.get("events") or [], seen, row.get("event_offset",0))
+                if row.get("state") not in {None, "preview", "running", "pending", "ambiguous"}:
                     return
-                time.sleep(0.02)
+                stop.wait(0.02 if row.get("state")=="running" else 0.25)
+
+        def poll():
+            try:
+                follow()
+            finally:
+                with self._subscription_lock:
+                    listeners=self._subscriptions.get(operation_id)
+                    if listeners is not None:
+                        listeners.discard(stop)
+                        if not listeners: self._subscriptions.pop(operation_id, None)
 
         thread = threading.Thread(target=poll, daemon=True)
         thread.start()
@@ -158,17 +182,17 @@ class SocketTradeClient:
         except Exception:
             return
         if row.get("fingerprint") == expected:
-            self._emit_new(callback, row.get("events") or [], seen)
+            self._emit_new(callback, row.get("events") or [], seen, row.get("event_offset",0))
 
     @staticmethod
-    def _emit_new(callback, events, seen) -> None:
-        for event in events[seen["n"]:]:
+    def _emit_new(callback, events, seen, offset=0) -> None:
+        for event in events[max(0, seen["n"]-offset):]:
             if event.get("kind") in {"progress", "milestone"} or event.get("milestone") or event.get("phase"):
                 try:
                     callback(event)
                 except Exception:
                     pass  # Presentation failures cannot change the committed result.
-        seen["n"] = len(events)
+        seen["n"] = max(seen["n"], offset + len(events))
 
     def status(self, operation_id: str) -> dict:
         row = self._roundtrip({"token": self.token, "method": "status", "operation_id": operation_id, "desk": self.desk})

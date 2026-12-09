@@ -170,6 +170,11 @@ def test_initial_edit_does_not_delay_submission():
         class _desk:
             _agents = {"azverse": Agent()}
 
+            @classmethod
+            def progress_capability(cls, exchange):
+                agent = cls._agents[exchange]
+                return agent.AGENT_LADDER_PROGRESS_MODE, agent.AGENT_LADDER_VERIFY_MODE
+
             @staticmethod
             def _ensure_loaded():
                 return None

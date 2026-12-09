@@ -20,7 +20,7 @@ from .confirmation import confirmation_fingerprint
 from .trade_rpc import dispatch_call, response_to_wire
 
 _UNRESOLVED = {'running', 'pending', 'ambiguous'}
-_STATES = _UNRESOLVED | {'preview', 'complete', 'rejected', 'reconciled_accepted', 'reconciled_rejected'}
+_STATES = _UNRESOLVED | {'preview', 'complete', 'partial', 'rejected', 'reconciled_accepted', 'reconciled_rejected'}
 _CORRELATION = ('desk', 'exchange', 'account', 'operation', 'symbol', 'ticket', 'tickets', 'order_id',
                 'order_ids', 'client_order_id', 'client_order_ids', 'execution_id', 'exchange_order_id',
                 'exchange_instrument', 'side', 'price', 'quantity', 'volume', 'size', 'cloid', 'clOrdId', 'clientOrderId')
@@ -28,6 +28,14 @@ _DEFINITE = {'INVALID_REQUEST', 'MISSING_ACCOUNT', 'MISSING_EXCHANGE', 'UNKNOWN_
              'UNKNOWN_SPOT_EXCHANGE', 'UNSUPPORTED_OPERATION', 'INVALID_ORDER', 'VENUE_REJECTED',
              'ORDER_REJECTED', 'EXECUTION_OWNER_INVALID', 'EXECUTION_OWNED'}
 _LIMIT = 4 * 1024 * 1024
+
+
+def _contains_secret_field(value):
+    if isinstance(value, list): return any(_contains_secret_field(x) for x in value)
+    if isinstance(value, dict):
+        keys={'password','passphrase','apikey','apisecret','privatekey','secretkey','accesstoken','refreshtoken','authorization','mnemonic','seedphrase','signingkey','secret','signature'}
+        return any(k.lower().replace('_','').replace('-','') in keys or _contains_secret_field(v) for k,v in value.items())
+    return False
 
 
 def _correlation(request):
@@ -54,12 +62,14 @@ def _latest(journal):
                         or row['desk'] not in {'perp','spot'} or not isinstance(row['correlation'],dict)
                         or not isinstance(row['events'],list)):
                     raise ValueError
+                if state=='preview' and (not isinstance(row.get('request'),dict) or confirmation_fingerprint(row['request'])!=fp):
+                    raise ValueError('preview payload missing or corrupted')
                 previous = latest.get(op)
                 if previous is None:
                     if state not in {'preview','running'}:
                         raise ValueError
                 elif (previous['fingerprint'] != fp or previous['desk'] != row['desk'] or
-                      state not in {'preview': {'running'}, 'running': _UNRESOLVED | {'complete','rejected'},
+                      state not in {'preview': {'running'}, 'running': _UNRESOLVED | {'complete','partial','rejected'},
                                     'pending': {'reconciled_accepted','reconciled_rejected'},
                                     'ambiguous': {'reconciled_accepted','reconciled_rejected'}}.get(previous['state'], set())):
                     raise ValueError
@@ -76,10 +86,12 @@ def _verification_states(payload):
             yield from _verification_states(value)
     elif isinstance(payload, dict):
         for key, value in payload.items():
-            if key in {'ambiguous','unknown','uncertain','uncertain_child_count','unknown_order_count'} and value:
+            if key in {'ambiguous','unknown','uncertain','uncertain_child_count','unknown_order_count','unknown_count','unknown_child_count','ambiguous_count','uncertain_count'} and value:
                 yield 'ambiguous'
             elif key in {'verification_pending','pending_verification'} and value:
                 yield 'pending'
+            elif key=='partial' and value is True:
+                yield 'partial'
             elif key == 'verified' and value is False:
                 yield 'unverified'
             elif key in {'status','state','outcome','verification_status','verification_result',
@@ -87,6 +99,8 @@ def _verification_states(payload):
                 label = value.lower()
                 if value not in _DEFINITE and any(x in label for x in ('unknown','uncertain','ambiguous','timeout')):
                     yield 'ambiguous'
+                elif label in {'partial','partially_completed','partial_success'}:
+                    yield 'partial'
                 elif 'pending' in label or 'unverified' in label or label in {'active','running','submitting','processing'}:
                     yield 'pending'
             yield from _verification_states(value)
@@ -98,6 +112,8 @@ def _result_state(payload, write):
         return 'ambiguous'
     if 'pending' in flags:
         return 'pending'
+    if 'partial' in flags:
+        return 'pending' if 'unverified' in flags else 'partial'
     if payload.get('success') is True:
         return 'pending' if 'unverified' in flags else 'complete'
     code = (payload.get('error') or {}).get('code')
@@ -346,7 +362,7 @@ class TradeBackend:
         with self._condition:
             if op not in self._ops:
                 return {'ok':False,'error':'unknown operation','operation_id':op}
-            return {'ok':True, **self._ops[op]}
+            return {'ok':True, **{k:v for k,v in self._ops[op].items() if k!='request'}}
 
     def _call(self, message):
         return dispatch_call(self, message)
@@ -376,8 +392,11 @@ class TradeBackend:
                 return {'ok':True,'state':existing['state'],'operation_id':op}
             if not write or self._journal_fault:
                 return {'ok':False,'error':'invalid preview'}
+            preview = {k:v for k,v in req.items() if k not in {'on_progress','confirmed','confirmation_fingerprint'}}
+            if _contains_secret_field(preview):
+                return {'ok':False,'error':'credentials not accepted in trading previews'}
             correlation = _correlation(req)
-            self._append(dict(operation_id=op, state='preview', fingerprint=fp, desk=req['desk'], correlation=correlation, events=[]))
+            self._append(dict(operation_id=op, state='preview', request=preview, fingerprint=fp, desk=req['desk'], correlation=correlation, events=[]))
             return {'ok':True,'state':'preview','operation_id':op}
 
     def _execute(self, msg):
@@ -398,7 +417,7 @@ class TradeBackend:
                 if write:
                     if self._mode != 'live':
                         return {'ok':False,'error':'read-only: writes not enabled','operation_id':op}
-                    if not existing:
+                    if not existing or existing.get('request') != {k:v for k,v in req.items() if k not in {'on_progress','confirmed','confirmation_fingerprint'}}:
                         return {'ok':False,'error':'registered preview required','operation_id':op}
                     try:
                         worker.enter_context(authority.transition(self.owner_file, exclusive=False))
@@ -441,7 +460,11 @@ class TradeBackend:
         with self._condition:
             if op in self._active and self._ops[op]['state'] == 'running':
                 row = self._ops[op]
-                self._append(dict(row, events=row['events']+[event]))
+                # Live frames are advisory. Admission and terminal state alone require fsync.
+                # Atomically replace a bounded snapshot so concurrent socket encoders never observe mutation.
+                frames = row['events'] + [event]
+                skipped = max(0, len(frames)-256)
+                self._ops[op] = dict(row, events=frames[skipped:], event_offset=row.get('event_offset',0)+skipped)
 
 
 def release_ownership(root):

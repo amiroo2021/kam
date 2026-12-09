@@ -106,7 +106,7 @@ def read_receipt(client, operation_id):
 def pending_receipt(response, operation_id):
     data = getattr(response, "data", None) or {}
     state = str(data.get("state") or "").lower()
-    if state not in {"pending", "running", "ambiguous", "unknown"}:
+    if state not in {"pending", "running", "ambiguous", "unknown", "partial"}:
         return None
     return _receipt(state, operation_id, response)
 

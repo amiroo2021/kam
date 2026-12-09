@@ -34,7 +34,7 @@
       const detail = counts?.partial ? ' (partial)' : '';
       const volume = event?.confirmed_volume ?? event?.accepted_volume;
       const verification = event?.confirm_label && volume != null ? ` — ${event.confirm_label}: ${volume}` : '';
-      const final = ['complete', 'rejected', 'reconciled_accepted', 'reconciled_rejected'].includes(state);
+      const final = ['complete', 'partial', 'rejected', 'reconciled_accepted', 'reconciled_rejected'].includes(state);
       render(id, `${state}${detail}${reported}${progress}${verification}${final ? '' : ' — do not resubmit'}`);
       if (final) { pending.delete(id); save(); return; }
     } catch (_) { render(id, 'Status unavailable — do not resubmit'); }
