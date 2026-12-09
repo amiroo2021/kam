@@ -17,6 +17,8 @@ ctl() { (cd "$RELEASE" && "$PY" -m plugins.trade.backend_admin "$@"); }
 
 ## Stages (disposable system only)
 
+Before introducing patched in-process desks, legacy authority may be initialized **once**, only on pristine durable state with all old units independently stopped and masked, using `ctl init-legacy`. Never use it to recover lost state. On backend process death, start a read-only successor. Ordinary `ctl acquire` refuses an incumbent owner. `ctl reclaim` is a separate operator action: require the old process generation to be dead, all old units fenced and the correct journal; resolve outstanding writes before live enablement or transfer.
+
 1. **Read-only.** `systemctl start kam-trade-backend.service`; `ctl status`. Startup is not acquisition or enablement. No production read-only test is authorized.
 2. **Fence and acquire.** Independently inventory any signer for the same accounts outside the three known services. If one exists or inventory is uncertain, stop: automated checks cover the named systemd units only. The old Telegram gateway is a root user unit, both old web services are system units. Stop and mask them and leave them masked throughout backend ownership. The verifier checks mask, inactive/dead state, zero MainPID and an empty residual cgroup. If a locally installed unit cannot be masked in place, refuse migration rather than bypass the fence.
 

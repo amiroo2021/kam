@@ -72,6 +72,7 @@ def control(backend, message, verify):
     action=message.get('command')
     if action=='status': return backend.admin_status()
     if action=='acquire': backend.acquire_execution()
+    elif action=='reclaim': backend.reclaim_stale_owner()
     elif action=='origins': return verify()
     elif action=='enable-live': verify(); backend.enable_live_writes()
     elif action=='drain': backend.drain()
@@ -144,12 +145,15 @@ def admin_call(message,runtime=identity.RUNTIME):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__); sub=parser.add_subparsers(dest='command',required=True)
-    for name in ('serve','acquire','enable-live','drain','status','origins','transfer'): sub.add_parser(name)
+    for name in ('serve','init-legacy','acquire','reclaim','enable-live','drain','status','origins','transfer'): sub.add_parser(name)
     manifest=sub.add_parser('manifest'); manifest.add_argument('--repo',type=Path,required=True); manifest.add_argument('--revision',required=True);manifest.add_argument('--release-root',type=Path,required=True);manifest.add_argument('--out',type=Path,required=True)
     rec=sub.add_parser('reconcile'); rec.add_argument('operation_id'); rec.add_argument('--outcome',choices=['accepted','rejected']);rec.add_argument('--evidence',help='non-secret case or venue receipt reference; never supply credentials')
     args=parser.parse_args(); os.umask(0o077)
     try:
         if args.command=='manifest': identity.private_json(args.out,identity.make_manifest(args.repo,args.revision,args.release_root))
+        elif args.command=='init-legacy':
+            from .execution_owner import initialize_legacy
+            verify_stopped(); initialize_legacy()
         elif args.command=='serve': serve()
         else:
             if args.command=='reconcile' and bool(args.outcome)!=bool(args.evidence): parser.error('outcome and evidence must be supplied together')

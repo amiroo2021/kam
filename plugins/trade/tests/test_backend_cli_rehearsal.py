@@ -68,6 +68,12 @@ def test_process_cli_readonly_origins_transfer_rehearsal(tmp_path):
             Path('/run/fixture-'+name).write_text(str(child.pid));ready(bound,child);ready(identity.RUNTIME/f'{surface}.{child.pid}.origins.json',child)
         reports=call('origins');assert set(reports)==set(identity.SURFACES)
         assert call('enable-live')['mode']=='live'
+        # Loss of this generation never grants authority to its replacement.
+        backend.terminate(); assert backend.wait(timeout=8)==0
+        successor=launch(cli+['serve']);ready(identity.RUNTIME/'admin.sock',successor)
+        assert call('status')['mode']=='read-only'
+        call('acquire',success=False); assert call('reclaim')['mode']=='acquired'
+        call('enable-live',success=False)  # previous frontend attestations belong to the old epoch
         assert call('drain')['mode']=='draining'
         assert call('transfer')['mode']=='transferred'
         assert call('status')['live_writes'] is False
