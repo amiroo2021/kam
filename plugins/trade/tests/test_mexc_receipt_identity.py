@@ -10,6 +10,7 @@ from .test_authority_lifecycle import TradeBackend, site
 
 
 @pytest.mark.parametrize('readback,state', [
+    ('swapped-ack','pending'), ('extra-ack','pending'),
     ([('b','102'),('a','101')], 'complete'),  # venue row order is immaterial
     ([('b','102')], 'complete'),              # openOrders can omit filled children
     ([('a','102'),('b','101')], 'pending'),   # same set, wrong assignments
@@ -26,8 +27,11 @@ def test_socket_classifies_real_mexc_readback_by_client(site, monkeypatch, readb
     def wire(_creds, method, path, params=None, **kw):
         if method=='POST' and path=='/api/v3/batchOrders':
             batch=json.loads(params['batchOrders']);posts.append(batch)
-            return [dict(orderId=str(101+i),clientOrderId=c['newClientOrderId'],symbol='SOLUSDC',price=c['price'],origQty=c['quantity'],status='NEW') for i,c in enumerate(batch)]
+            ack=[dict(orderId=str(101+i),clientOrderId=c['newClientOrderId'],symbol='SOLUSDC',price=c['price'],origQty=c['quantity'],status='NEW') for i,c in enumerate(batch)]
+            if readback=='swapped-ack': ack[0]['clientOrderId'],ack[1]['clientOrderId']=ack[1]['clientOrderId'],ack[0]['clientOrderId']
+            return ack+[ack[0]] if readback=='extra-ack' else ack
         assert (method,path)==('GET','/api/v3/openOrders')
+        if isinstance(readback,str): return []
         clients={key:child['newClientOrderId'] for key,child in zip(('a','b'),posts[0])}
         return [dict(clientOrderId=clients[c],orderId=o) for c,o in readback]
     monkeypatch.setattr(mexc,'_signed_request',wire)

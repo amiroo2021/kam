@@ -1765,6 +1765,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
             record["accepted_vwap"] = None
             accepted_qty_batch = Decimal("0")
             accepted_notional_batch = Decimal("0")
+            record["reply_child_count"] = len(results)
             for child_in, child_result in zip(batch, results):
                 status = _ladder_child_status(child_result)
                 child_record: Dict[str, Any] = {
@@ -1774,6 +1775,8 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                     "price": str(child_in.get("price") or ""),
                 }
                 if isinstance(child_result, Mapping):
+                    if "clientOrderId" in child_result:
+                        child_record["reply_client_order_id"] = child_result["clientOrderId"]
                     if child_result.get("orderId") is not None:
                         child_record["exchange_order_id"] = str(child_result.get("orderId"))
                     if child_result.get("code") is not None:

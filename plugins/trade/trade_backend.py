@@ -196,6 +196,8 @@ def _mexc_ladder_state(payload):
             status = child.get('status')
             if child.get('submission_classification', status) != status:
                 return 'pending'
+            if child.get('reply_client_order_id',cid[:32]) != cid[:32]:
+                return 'pending'
             seen_clients.add(cid)
             attempted.append(cid)
             if status == 'ACCEPTED':
@@ -205,6 +207,8 @@ def _mexc_ladder_state(payload):
                 accepted.append(oid)
             elif status != 'REJECTED' or oid is not None:
                 return 'pending'
+        if batch.get('reply_child_count',len(attempted)) != len(attempted):
+            return 'pending'
         flat.extend(batch['child_results'])
         accepted_ids.extend(accepted)
         # The agent's PARTIAL batch label is cumulative over preceding batches.
