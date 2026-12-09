@@ -716,7 +716,7 @@ def execute(request: Dict[str, Any]) -> CanonicalResponse:
         if operation == "plan_ladder":
             return _ladder_module.plan_ladder(request)
         if operation == "ladder":
-            return _ladder_module._ladder(account, request)
+            return _ladder_module._ladder(account, request, exact_children=True)
         if operation == "ladder_reconcile":
             return _ladder_module._execute_reconcile_batch(account, request)
         return _ladder_module._execute_list_unresolved(account)

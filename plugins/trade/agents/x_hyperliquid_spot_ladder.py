@@ -182,7 +182,7 @@ def _cloid_from_client_order_id(client_order_id: str) -> Optional[Any]:
 # --------------------------------------------------------------------------
 def plan_ladder(request: Mapping[str, Any]) -> Any:
     """Validate and plan a Hyperliquid Spot ladder without placing orders."""
-    from ..spot_ladder import compute_ladder_with_min_notional, plan_as_dict
+    from ..spot_ladder import LadderChild, compute_ladder_with_min_notional, plan_as_dict
 
     account = str(request.get("account") or "")
     try:
@@ -193,6 +193,7 @@ def plan_ladder(request: Mapping[str, Any]) -> Any:
         budget_raw = request.get("total_quote_budget")
         total_volume = Decimal(str(total_volume_raw)) if total_volume_raw is not None else None
         budget = Decimal(str(budget_raw)) if budget_raw is not None else None
+        minimum = _dec(instrument.get("min_notional") or instrument.get("minimum_notional"))
         plan = compute_ladder_with_min_notional(
             side=str(request.get("side") or ""),
             distribution=str(request.get("distribution") or ""),
@@ -201,10 +202,22 @@ def plan_ladder(request: Mapping[str, Any]) -> Any:
             order_count=int(request.get("order_count") or 0),
             instrument=instrument,
             # Hyperliquid documents MinTradeSpotNtl as 10 quote-token units.
-            min_notional=Decimal(str(instrument.get("min_notional") or instrument.get("minimum_notional") or 0)),
+            min_notional=minimum,
             total_volume=total_volume,
             total_quote_budget=budget,
         )
+        # Venue formatting is part of the plan the user sees and binds, not
+        # a correction to an already-approved price. Keep the planner's sizes.
+        step = _dec(instrument.get("size_increment") or instrument.get("size_step"))
+        plan.children = [LadderChild(_normalize_spot_price(c.price, step), c.size) for c in plan.children]
+        if len({c.price for c in plan.children}) != len(plan.children):
+            raise ValueError("Normalized ladder prices coincide. Widen the range or reduce the count.")
+        if any(c.notional < minimum for c in plan.children):
+            raise ValueError("Normalized child notional is below the venue minimum.")
+        plan.total_notional = sum(c.notional for c in plan.children)
+        if budget is not None and plan.total_notional > budget:
+            raise ValueError("Normalized ladder exceeds the quote budget.")
+        plan.vwap = plan.total_notional / plan.total_size
     except (InvalidOperation, TypeError, ValueError) as exc:
         return make_failure(
             operation="plan_ladder",
@@ -372,6 +385,23 @@ def _vwap(children: Sequence[Mapping[str, Any]], qty_key: str, price_key: str) -
 # --------------------------------------------------------------------------
 # Submission
 # --------------------------------------------------------------------------
+def _sdk_order(child: Mapping[str, Any], market: Mapping[str, Any]) -> Dict[str, Any]:
+    step = _dec(market.get("size_increment") or market.get("size_step"))
+    price = _normalize_spot_price(_dec(child.get("price")), step)
+    order = {
+        "coin": str(market["coin"]),
+        "is_buy": str(child.get("side") or "").upper() == "BUY",
+        "sz": float(_dec(child.get("quantity"))),
+        "limit_px": float(price),
+        "order_type": {"limit": {"tif": "Gtc"}},
+        "reduce_only": False,
+    }
+    cloid = _cloid_from_client_order_id(str(child.get("client_order_id") or ""))
+    if cloid is not None:
+        order["cloid"] = cloid
+    return order
+
+
 def _submit_batch(client: Any, batch: List[Mapping[str, Any]], market: Mapping[str, Any]) -> Dict[str, Any]:
     """Submit one batch of LIMIT spot orders. Returns a classified outcome.
 
@@ -382,37 +412,7 @@ def _submit_batch(client: Any, batch: List[Mapping[str, Any]], market: Mapping[s
                         the request MAY have been processed, so the caller
                         must treat it as UNKNOWN and stop.
     """
-    orders: List[Dict[str, Any]] = []
-    size_increment = _dec(market.get("size_increment") or market.get("size_step"))
-    for child in batch:
-        coin = str(market["coin"])
-        side_u = str(child.get("side") or "").upper()
-        quantity = _dec(child.get("quantity"))
-        # Hyperliquid enforces TWO rules for a spot LIMIT price: at most
-        # ``8 - szDecimals`` decimal places AND at most 5 significant
-        # figures. A price with too many significant figures is REJECTED
-        # by the venue ("Price must be divisible by tick size"), and the
-        # venue rejects the WHOLE ``bulk_orders`` action -- every other
-        # child in the batch comes back with no per-child status.
-        #
-        # The single-order path normalizes through
-        # ``_normalize_spot_price``; the ladder path used to send the raw
-        # planner price, so a 30-child ladder died on its first child.
-        # Normalize here so the ladder and the single order obey ONE
-        # rule.
-        price = _normalize_spot_price(_dec(child.get("price")), size_increment)
-        cloid = _cloid_from_client_order_id(str(child.get("client_order_id") or ""))
-        order: Dict[str, Any] = {
-            "coin": coin,
-            "is_buy": side_u == "BUY",
-            "sz": float(quantity),
-            "limit_px": float(price),
-            "order_type": {"limit": {"tif": "Gtc"}},
-            "reduce_only": False,
-        }
-        if cloid is not None:
-            order["cloid"] = cloid
-        orders.append(order)
+    orders = [c["_sdk_order"] if "_sdk_order" in c else _sdk_order(c, market) for c in batch]
 
     try:
         response = client.bulk_orders(orders)
@@ -454,7 +454,7 @@ def _emit_progress_entry(request: Mapping[str, Any], **payload: Any) -> None:
         pass
 
 
-def _ladder(account: str, request: Mapping[str, Any]) -> Any:
+def _ladder(account: str, request: Mapping[str, Any], *, exact_children: bool = False) -> Any:
     """Submit a Hyperliquid Spot ladder."""
     wallet, _secret = _lookup_credentials(account)
     if not wallet:
@@ -485,8 +485,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> Any:
     # LIMIT price that carries more than 5 significant figures, and the
     # venue rejects the whole ``bulk_orders`` ACTION when one child is
     # off-grid -- so every sibling comes back with no per-child status.
-    # The planner emits full-precision prices; normalizing here means
-    # preflight validates exactly the prices that will reach the wire.
+    # A bound plan must already be normalized; do not silently repair it.
     size_increment = _dec(market.get("size_increment") or market.get("size_step"))
     price_tick = _dec(market.get("price_tick") or market.get("price_increment"))
     normalized_children: List[Dict[str, Any]] = []
@@ -508,6 +507,10 @@ def _ladder(account: str, request: Mapping[str, Any]) -> Any:
             return _error(
                 "ladder", account, "PRICE_PRECISION_INVALID",
                 f"Child {idx}: {sanitize_error_message(str(exc))}")
+        # All canonical submissions carry FINAL children, even if the
+        # transport stripped the envelope or no execution_id was supplied.
+        if exact_children and _dec(normalized_child["price"]) != raw_price:
+            return _error("ladder", account, "LADDER_PREVIEW_CHANGED", f"Child {idx}: venue price differs from preview.")
         normalized_children.append(normalized_child)
 
     # Validate EVERY child BEFORE any network write.
@@ -516,7 +519,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> Any:
             child,
             expected_symbol=expected_symbol,
             expected_side=expected_side,
-            instrument=instrument,
+            instrument=market if exact_children else instrument,
         )
         if err == "MARKET_NOT_ALLOWED":
             return _error("ladder", account, "LIMIT_ONLY", f"Child {idx}: MARKET orders are not supported by /tradespot ladder. Use LIMIT only.")
@@ -539,7 +542,7 @@ def _ladder(account: str, request: Mapping[str, Any]) -> Any:
             _dec(child.get("quantity")) * _dec(child.get("price"))
             if side == "BUY"
             else _dec(child.get("quantity"))
-            for child in children_in
+            for child in normalized_children
         ),
         Decimal("0"),
     )
@@ -563,20 +566,26 @@ def _ladder(account: str, request: Mapping[str, Any]) -> Any:
     else:
         execution_id = _ladder_new_execution_id()
 
+    from hyperliquid.utils.signing import float_to_wire
+
     prepared_children: List[Dict[str, Any]] = []
     for idx, child in enumerate(normalized_children):
         prepared = dict(child)
         prepared["client_order_id"] = _ladder_new_client_order_id(execution_id, idx)
-        # Normalize the price ONCE, here, so the durable record stores
-        # exactly the price that reaches the wire. Reconciliation compares
-        # the record against the venue by cloid, so a record that kept the
-        # pre-normalization price would never match a venue order.
-        prepared["price"] = _text(
-            _normalize_spot_price(
-                _dec(child.get("price")),
-                _dec(market.get("size_increment") or market.get("size_step")),
-            )
-        )
+        # Prepare every batch's actual SDK inputs before the first write.
+        try:
+            order = _sdk_order(prepared, market)
+            px = Decimal(float_to_wire(order["limit_px"]))
+            qty = Decimal(float_to_wire(order["sz"]))
+        except (ValueError, InvalidOperation, OverflowError):
+            return _error("ladder", account, "LADDER_PREVIEW_CHANGED", f"Child {idx}: SDK precision differs from preview.")
+        route = child.get("instrument") or {}
+        if (px != _dec(child.get("price")) or qty != _dec(child.get("quantity"))
+                or order["is_buy"] != (expected_side == "BUY")
+                or (route.get("coin") and order["coin"] != route["coin"])
+                or (route.get("asset_id") is not None and str(market["asset_id"]) != str(route["asset_id"]))):
+            return _error("ladder", account, "LADDER_PREVIEW_CHANGED", f"Child {idx}: SDK order differs from preview.")
+        prepared["_sdk_order"] = order
         prepared_children.append(prepared)
 
     durable_record: Dict[str, Any] = {

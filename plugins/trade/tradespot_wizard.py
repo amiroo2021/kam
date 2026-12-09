@@ -977,7 +977,7 @@ class TradeSpotWizard:
             f"Distribution: {distribution_label}\n"
             f"Orders: {plan.get('max_valid_children', total_children)}\n"
             f"Total Quantity: {plan.get('total_size','0')} {base}\n"
-            f"Price Range: {state.ladder_end_price or ''} → {state.ladder_start_price or ''} {quote}\n"
+            f"Price Range: {children[-1]['price']} → {children[0]['price']} {quote}\n"
             f"VWAP: {plan.get('vwap','0')} {quote}\n"
             + (f"Quote Budget: {state.ladder_total_qty or '0'} {quote}\n" if side == "BUY" else "")
             + f"\nRequired: {required_display.normalize():f} {required_asset}\n"
