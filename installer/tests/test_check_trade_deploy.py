@@ -145,3 +145,38 @@ def test_runtime_root_comes_from_process_environ_not_a_hardcoded_path():
         "PYTHONPATH": "/actual/webtrade:/other",
     })
     assert web == "/actual/webtrade"
+
+
+def test_gateway_without_pin_does_not_use_configured_root():
+    root = chk.gateway_import_root(
+        configured="/phase1",
+        execstart="python -m hermes_cli.main gateway run",
+        install_root="/usr/local/lib/hermes-agent",
+    )
+    assert root == "/usr/local/lib/hermes-agent"
+    pinned = chk.gateway_import_root(
+        configured="/phase1",
+        execstart="python /opt/pin_trade_src.py gateway run",
+        install_root="/usr/local/lib/hermes-agent",
+    )
+    assert pinned == "/phase1"
+
+    report = chk.split_commits(latest="abc123", expected=None)
+    assert report["latest_github"] == "abc123"
+    assert report["expected_deployed"] == "unknown"
+    recorded = chk.split_commits(latest="abc123", expected={"hermes-gateway.service": "def456"})
+    assert recorded["expected_deployed"]["hermes-gateway.service"] == "def456"
+    assert recorded["latest_github"] == "abc123"
+
+
+def test_file_on_disk_is_not_a_loaded_module(tmp_path):
+    root = tmp_path / "phase1"
+    _write(root, "plugins/trade/wizard.py", "x = 1\n")
+    report = chk.module_evidence(
+        configured_root=str(root),
+        reconstructed={"plugins.trade.wizard": str(root / "plugins/trade/wizard.py")},
+        observed=None,
+    )
+    assert report["observed"] == "unknown"
+    assert report["loaded"] == []
+    assert report["reconstructed"]["plugins.trade.wizard"].endswith("wizard.py")

@@ -4,6 +4,10 @@ Read-only comparison of the git commit, the runtime trees the services actually 
 
 The checker never copies files, edits configuration, restarts services, or places orders. It does not read `.env` files, journals, caches, or credentials.
 
+`--commit` compares blobs. It is not the deployed commit. If `/root/.config/hermes/trade-deploy-expected.json` is missing, the expected deployed commit is `unknown`. A file on disk is not treated as a loaded module.
+
+The gateway pin is `installer/pin_trade_src.py`. It redirects only `plugins.trade` when that unit starts it. Other Hermes imports stay on the install tree.
+
 ## Run
 
 From the repository root:

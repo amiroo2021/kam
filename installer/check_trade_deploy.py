@@ -25,8 +25,47 @@ DEFAULT_SERVICES = (
 )
 
 
+def split_commits(latest: str, expected: Optional[Mapping[str, str]]) -> Dict[str, Any]:
+    """Keep the latest GitHub commit separate from a recorded deploy commit."""
+    return {
+        "latest_github": latest,
+        "expected_deployed": dict(expected) if expected else "unknown",
+    }
+
+
+def module_evidence(
+    *,
+    configured_root: str,
+    reconstructed: Mapping[str, str],
+    observed: Optional[Mapping[str, str]],
+) -> Dict[str, Any]:
+    """A file on disk is not evidence that a process loaded it."""
+    return {
+        "configured_root": configured_root,
+        "reconstructed": dict(reconstructed),
+        "observed": dict(observed) if observed else "unknown",
+        "loaded": sorted(observed) if observed else [],
+    }
+
+
+def reconstruct_trade_origin(root: str, fullname: str) -> Optional[str]:
+    rel = Path(*fullname.split(".")).with_suffix(".py")
+    path = Path(root) / rel
+    if path.is_file():
+        return str(path)
+    init = Path(root) / Path(*fullname.split(".")) / "__init__.py"
+    return str(init) if init.is_file() else None
+
+
+def gateway_import_root(*, configured: str, execstart: str, install_root: str) -> str:
+    """The gateway loads the install tree unless the trade pin is on ExecStart."""
+    if "pin_trade_src" in (execstart or ""):
+        return configured
+    return install_root
+
+
 def runtime_root_from_environ(environ: Mapping[str, str]) -> Optional[str]:
-    """Pick the tree the process actually imports, not a guessed install path."""
+    """Pick the configured source root. This is not proof of the loaded module."""
     src = str(environ.get("HERMES_PYTHON_SRC_ROOT") or "").strip()
     if src:
         return src.rstrip("/")
@@ -229,7 +268,7 @@ def discover_services(names: Iterable[tuple] = DEFAULT_SERVICES) -> List[Dict[st
         cmd = ["systemctl"]
         if user:
             cmd.append("--user")
-        cmd += ["show", name, "-p", "MainPID", "-p", "ActiveState", "-p", "Environment"]
+        cmd += ["show", name, "-p", "MainPID", "-p", "ActiveState", "-p", "Environment", "-p", "ExecStart"]
         labeled = subprocess.run(cmd, capture_output=True, text=True, timeout=20, env=env)
         if labeled.returncode != 0:
             found.append({
@@ -260,6 +299,7 @@ def discover_services(names: Iterable[tuple] = DEFAULT_SERVICES) -> List[Dict[st
             "runtime_root": root,
             "unit_runtime_root": unit_root or root,
             "started_epoch": started,
+            "execstart": props.get("ExecStart") or "",
         })
     return found
 
@@ -295,26 +335,73 @@ def load_overrides(path: Path) -> List[Dict[str, str]]:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only /trade deploy consistency check")
     parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
-    parser.add_argument("--commit", default="origin/main")
+    parser.add_argument("--commit", default="origin/main", help="blob comparison commit; not the deployed commit")
     parser.add_argument("--repo", default="")
     parser.add_argument("--overrides", default="")
+    parser.add_argument("--expected-file", default="/root/.config/hermes/trade-deploy-expected.json")
     args = parser.parse_args(argv)
     repo = Path(args.repo) if args.repo else Path(__file__).resolve().parents[1]
-    commit = subprocess.check_output(
+    latest = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "origin/main"], text=True, timeout=30,
+    ).strip()
+    comparison = subprocess.check_output(
         ["git", "-C", str(repo), "rev-parse", args.commit], text=True, timeout=30,
     ).strip()
+    expected = None
+    expected_path = Path(args.expected_file)
+    if expected_path.is_file():
+        expected = json.loads(expected_path.read_text(encoding="utf-8"))
     overrides_path = Path(args.overrides) if args.overrides else repo / "installer" / "trade_deploy_overrides.json"
+    services = discover_services()
     report = compare_trees(
-        services=discover_services(),
-        blobs=load_blobs(repo, commit),
+        services=services,
+        blobs=load_blobs(repo, comparison),
         overrides=load_overrides(overrides_path),
     )
-    report["commit"] = commit
+    report.update(split_commits(latest, expected))
+    report["comparison_commit"] = comparison
+    report["commit"] = comparison
+    report["services"] = []
+    for service in services:
+        configured = str(service.get("runtime_root") or "")
+        execstart = str(service.get("execstart") or "")
+        root = configured
+        if service.get("name") == "hermes-gateway.service":
+            install_root = "/usr/local/lib/hermes-agent"
+            marker = "/venv/bin/python"
+            if marker in execstart:
+                install_root = execstart.split(marker, 1)[0].rsplit("=", 1)[-1]
+            root = gateway_import_root(
+                configured=configured,
+                execstart=execstart,
+                install_root=install_root,
+            )
+        names = (
+            "plugins.trade.wizard",
+            "plugins.trade.agents.nado_rate_limit",
+            "plugins.trade.progress_dispatcher",
+        )
+        reconstructed = {
+            name: reconstruct_trade_origin(root, name)
+            for name in names
+            if root
+        }
+        evidence = module_evidence(
+            configured_root=configured,
+            reconstructed={k: v for k, v in reconstructed.items() if v},
+            observed=None,
+        )
+        evidence["import_root"] = root
+        evidence["mixed_tree"] = bool(configured and root and configured != root)
+        report["services"].append({"name": service.get("name"), "pid": service.get("pid"), **evidence})
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
         print(render_text(report))
-        print(f"commit: {commit}")
+        print(f"latest_github: {report['latest_github']}")
+        print(f"expected_deployed: {report['expected_deployed']}")
+        print(f"comparison_commit: {comparison}")
+        print("loaded modules: unknown (file hashes are not process evidence)")
     return 0 if report["ok"] else 1
 
 
