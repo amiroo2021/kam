@@ -254,7 +254,7 @@ class TestCancelOrdersWizard(unittest.TestCase):
         confirmed = wizard.handle_callback(key, selected.buttons[0][0]["callback_data"])
         self.assertIn("Cancel Orders", confirmed.text)
         self.assertEqual(desk.requests[-1], apply_confirmation({
-            "operation_id":identity, "desk":"perp",
+            "operation_id":identity, "desk":"perp", "classification":"entry_limit",
             "operation": "cancel_order_group",
             "exchange": "hyperliquid",
             "account": "TRADE",
