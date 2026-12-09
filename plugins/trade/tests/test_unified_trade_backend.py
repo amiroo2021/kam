@@ -14,7 +14,26 @@ from plugins.trade.trade_backend import TradeBackend, release_ownership
 
 def _allow_local_socket(monkeypatch):
     import plugins.trade.tests.conftest as guard
-    monkeypatch.setattr(guard, "_is_loopback", lambda address: True)
+    import tempfile
+    original = guard._is_loopback
+    tmp = Path(tempfile.gettempdir()).resolve()
+
+    def local_or_test_unix(address):
+        if isinstance(address, str) and address.endswith('/trade.sock'):
+            path = Path(address).resolve()
+            if path.is_relative_to(tmp) and any(p.startswith('pytest-') for p in path.relative_to(tmp).parts):
+                return True
+        return original(address)
+
+    monkeypatch.setattr(guard, '_is_loopback', local_or_test_unix)
+
+
+def test_fixture_unix_exception_does_not_allow_network_or_production_socket(tmp_path, monkeypatch):
+    from plugins.trade.tests import conftest as guard
+    _allow_local_socket(monkeypatch)
+    assert guard._is_loopback(str(tmp_path / 'trade.sock'))
+    assert not guard._is_loopback(('192.0.2.17', 443))
+    assert not guard._is_loopback('/run/kam-trade-backend/trade.sock')
 
 
 class Desk:
