@@ -121,12 +121,21 @@ def _ok(n, payload):
     return {"id": f"0x{n:064x}", "status": "NEW"}
 
 
+def _strip_times(value):
+    if isinstance(value, dict):
+        return {k: _strip_times(v) for k, v in value.items()
+                if "time" not in k and "elapsed" not in k and not k.endswith("_ms") and not k.startswith("local_ms")}
+    if isinstance(value, list):
+        return [_strip_times(v) for v in value]
+    return value
+
+
 def _fingerprint(resp) -> Dict[str, Any]:
     data = resp.data if isinstance(resp.data, dict) else {}
     return {
         "success": bool(resp.success),
         "error": (resp.error.code if getattr(resp, "error", None) else None),
-        "data": {k: v for k, v in data.items() if "time" not in k and "elapsed" not in k},
+        "data": _strip_times(data),
     }
 
 
@@ -180,28 +189,18 @@ def test_raising_progress_callback_cannot_interrupt_execution():
     assert len(posts) == 4
 
 
-def test_pinned_preexisting_child_diagnostics_typeerror_identical_with_and_without_progress(monkeypatch):
-    """Pins the pre-existing Vest defect with the REAL result class.
-
-    Orders are submitted, then CanonicalLadderResult(child_diagnostics=...)
-    raises TypeError. Progress on/off must produce the same posts and the
-    same exception. This documents the defect; it does not fix it.
+def test_result_construction_succeeds_and_keeps_diagnostics_in_data(monkeypatch):
+    """The production TypeError is fixed: construction must return, and
+    child diagnostics stay in the supported data field. Progress on/off
+    must still match.
     """
     monkeypatch.setattr(vest, "CanonicalLadderResult", _RealCanonicalLadderResult)
-
-    def run(progress):
-        posts: List[str] = []
-        try:
-            _run_raw(2, progress, posts)
-            outcome = ("returned",)
-        except TypeError as exc:
-            outcome = ("TypeError", "child_diagnostics" in str(exc))
-        return posts, outcome
-
-    off = run(None)
-    on = run(lambda p: None)
-    assert on == off
-    assert off[1] == ("TypeError", True), off
+    off = _run(2, _ok)
+    on = _run(2, _ok, progress=lambda p: None)
+    assert off[0] == on[0]
+    assert off[2].success and on[2].success
+    assert "child_diagnostics" in (off[2].data or {})
+    assert _fingerprint(off[2]) == _fingerprint(on[2])
 
 
 def _run_raw(count, progress, posts):
