@@ -155,10 +155,14 @@ def test_readonly_start_does_not_take_write_authority(tmp_path, monkeypatch):
     _allow_local_socket(monkeypatch)
     owner = tmp_path / "owner.json"
     monkeypatch.setenv("TRADE_EXECUTION_OWNER_FILE", str(owner))
-    backend = TradeBackend(perp=Desk(), root=tmp_path)
+    from plugins.trade import execution_owner as authority
+    monkeypatch.setattr(authority, "STATE_DIR", tmp_path)
+    authority.initialize_legacy(tmp_path)
+    previous = owner.read_bytes()
+    backend = TradeBackend(perp=Desk(), root=tmp_path,runtime_dir=tmp_path/"runtime")
     backend.start()
     try:
-        assert not owner.exists()
+        assert owner.read_bytes() == previous
         from plugins.trade.tradedesk import TradeDesk
         legacy = TradeDesk()
         agent = Desk()
@@ -172,19 +176,20 @@ def test_readonly_start_does_not_take_write_authority(tmp_path, monkeypatch):
 
 
 def test_acquire_refuses_while_a_legacy_write_is_running(tmp_path, monkeypatch):
-    owner = tmp_path / "owner.json"
-    monkeypatch.setenv("TRADE_EXECUTION_OWNER_FILE", str(owner))
-    from plugins.trade.execution_owner import hold_legacy_execution, owner_path
-    from plugins.trade.trade_backend import TradeBackend
-    backend = TradeBackend(perp=Desk(), root=tmp_path)
-    with hold_legacy_execution(owner_path()):
-        try:
-            backend.acquire_execution()
-            refused = False
-        except RuntimeError as exc:
-            refused = "legacy execution in progress" in str(exc)
-        assert refused is True
-        assert not owner.exists()
+    import pytest
+    from plugins.trade import execution_owner as authority
+    monkeypatch.setattr(authority,'STATE_DIR',tmp_path)
+    authority.initialize_legacy(tmp_path)
+    backend=TradeBackend(Desk(),tmp_path,runtime_dir=tmp_path/"runtime",fence_check=lambda: True); backend.start()
+    try:
+        prior=backend.owner_file.read_bytes()
+        with authority.desk_gate({'operation':'new_order'}) as refused:
+            assert refused is None
+            with pytest.raises(RuntimeError,match='legacy execution in progress'):
+                backend.acquire_execution()
+            assert backend.owner_file.read_bytes()==prior
+    finally:
+        backend.stop()
 
 
 def test_old_desk_without_socket_cannot_write_after_acquire(tmp_path, monkeypatch):
@@ -192,7 +197,9 @@ def test_old_desk_without_socket_cannot_write_after_acquire(tmp_path, monkeypatc
     owner = tmp_path / "owner.json"
     monkeypatch.setenv("TRADE_EXECUTION_OWNER_FILE", str(owner))
     monkeypatch.delenv("TRADE_BACKEND_SOCKET", raising=False)
-    backend = TradeBackend(perp=Desk(), root=tmp_path)
+    from plugins.trade import execution_owner as authority
+    monkeypatch.setattr(authority,"STATE_DIR",tmp_path)
+    backend = TradeBackend(perp=Desk(), root=tmp_path, runtime_dir=tmp_path/"runtime", fence_check=lambda: True)
     backend.start()
     backend.acquire_execution()
     try:
