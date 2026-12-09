@@ -175,6 +175,7 @@ def test_wizard_and_webtrade_handlers_use_the_socket(tmp_path, monkeypatch):
         state.account = "a1"
         state.symbol = "BTC"
         state.order = {"symbol": "BTC", "side": "buy", "order_type": "limit", "volume": "1", "price": "10"}
+        wizard._render_new_order_confirm(("chat",))
         wizard._handle_new_order_confirm(("chat",), "confirm")
         web = WebTradeService(desk=client)
         web._execute_write("new_order", "demo", "a1", {"symbol": "BTC", "side": "buy", "operation_id": "op-web-write"})

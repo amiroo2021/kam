@@ -1185,6 +1185,7 @@ class WebTradeService:
                 "order_type": "limit",
                 "volume": plan.get("final_size"),
                 "price": plan.get("final_price"),
+                "operation_id": plan.get("operation_id"),
             }
             from plugins.trade.confirmation import apply_confirmation
             req = apply_confirmation(req)
@@ -1237,6 +1238,7 @@ class WebTradeService:
                 "end_price": exec_body.get("end_price") or plan.get("end_price"),
                 # Audit only — agents may ignore; execution still uses same inputs.
                 "preview_children": plan.get("children"),
+                "operation_id": plan.get("operation_id"),
             }
             from plugins.trade.confirmation import apply_confirmation
             req = apply_confirmation(req)

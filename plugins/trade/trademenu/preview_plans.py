@@ -30,6 +30,8 @@ class PreviewPlanStore:
         body["iat"] = int(time.time())
         body["exp"] = int(time.time()) + self.ttl_seconds
         body["nonce"] = secrets.token_urlsafe(12)
+        if not body.get("operation_id"):
+            body["operation_id"] = secrets.token_hex(16)
         raw = base64.urlsafe_b64encode(json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")).decode(
             "ascii"
         )

@@ -991,6 +991,7 @@ class WebTrade2Phase2Service:
                 "volume": plan.get("final_size"),
                 "price": plan.get("final_price"),
                 "confirmed": True,
+                "operation_id": plan.get("operation_id"),
             }
             from ..confirmation import apply_confirmation
             req = apply_confirmation(req)
@@ -1158,6 +1159,7 @@ class WebTrade2Phase2Service:
                 "end_price": exec_body.get("end_price"),
                 "preview_children": plan.get("children"),
                 "confirmed": True,
+                "operation_id": plan.get("operation_id"),
             }
             from ..confirmation import apply_confirmation
             req = apply_confirmation(req)

@@ -466,6 +466,38 @@ class WizardState:
     menu_cache: Dict[str, Any] = field(default_factory=dict)
 
 
+def _new_order_fields(state) -> dict:
+    otype = str(state.order.get("order_type") or "limit").strip().lower() or "limit"
+    fields = {
+        "operation": "new_order",
+        "exchange": state.exchange or "",
+        "account": state.account or "",
+        "symbol": state.order.get("symbol") or state.symbol or "",
+        "side": state.order.get("side") or "",
+        "order_type": otype,
+        "volume": state.order.get("volume") or "",
+    }
+    if otype != "market":
+        fields["price"] = state.order.get("price") or ""
+    return fields
+
+
+def _ladder_fields(state) -> dict:
+    ladder = state.ladder
+    return {
+        "operation": "ladder",
+        "exchange": state.exchange or "",
+        "account": state.account or "",
+        "symbol": ladder.get("symbol") or state.symbol or "",
+        "side": ladder.get("side") or "",
+        "distribution": ladder.get("distribution") or "",
+        "order_count": ladder.get("order_count") or "",
+        "total_volume": ladder.get("total_volume") or "",
+        "start_price": ladder.get("start_price") or "",
+        "end_price": ladder.get("end_price") or "",
+    }
+
+
 class TradeWizard:
     """Telegram wizard state machine.
 
@@ -2358,6 +2390,8 @@ class TradeWizard:
             lines.append("Price: Market")
         else:
             lines.append(f"Price: {price}")
+        from plugins.trade.confirmation import bind_preview
+        bind_preview(state.order, _new_order_fields(state))
         state.state = "new_order_confirm"
         return Screen(
             text="\n".join(lines).rstrip(),
@@ -2370,6 +2404,8 @@ class TradeWizard:
 
     def _render_new_order_result(self, chat_key: Tuple[Any, ...], response: CanonicalResponse) -> Screen:
         state = self._state_for(chat_key)
+        state.order.pop("operation_id", None)
+        state.order.pop("preview_fingerprint", None)
         state.state = "new_order_result"
         symbol = str(state.order.get("symbol") or state.symbol or "").strip()
         side = str(state.order.get("side") or "").strip().lower()
@@ -2524,19 +2560,13 @@ class TradeWizard:
             return Screen(text="Trade closed.", buttons=[], state="closed")
         if suffix != "confirm":
             return self._render_new_order_confirm(chat_key)
-        otype = str(state.order.get("order_type") or "limit").strip().lower() or "limit"
-        request = {
-            "operation": "new_order",
-            "exchange": state.exchange or "",
-            "account": state.account or "",
-            "symbol": state.order.get("symbol") or state.symbol or "",
-            "side": state.order.get("side") or "",
-            "order_type": otype,
-            "volume": state.order.get("volume") or "",
-            "dry_run": False,
-        }
-        if otype != "market":
-            request["price"] = state.order.get("price") or ""
+        fields = _new_order_fields(state)
+        from plugins.trade.confirmation import confirmation_fingerprint
+        if state.order.get("preview_fingerprint") != confirmation_fingerprint(fields):
+            return self._render_new_order_confirm(chat_key)
+        request = dict(fields)
+        request["dry_run"] = False
+        request["operation_id"] = state.order.get("operation_id")
         self._invalidate_list_screens(chat_key)
         request["confirmed"] = True
         from plugins.trade.confirmation import apply_confirmation
@@ -2819,6 +2849,8 @@ class TradeWizard:
                     "Largest size near End",
                 ]
             )
+        from plugins.trade.confirmation import bind_preview
+        bind_preview(state.ladder, _ladder_fields(state))
         state.state = "ladder_confirm"
         return Screen(
             text="\n".join(lines).rstrip(),
@@ -2954,6 +2986,7 @@ class TradeWizard:
             "end_price": state.ladder.get("end_price") or "",
             "execution_id": execution_id,
             "dry_run": False,
+            "operation_id": state.ladder.get("operation_id"),
         }
         if suffix == "resume":
             request["resume"] = True

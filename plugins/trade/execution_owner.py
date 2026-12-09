@@ -1,6 +1,7 @@
 """Fail closed when a backend process owns live writes."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -53,6 +54,43 @@ def write_owner(path: Path, token: str) -> None:
         encoding="utf-8",
     )
     os.chmod(path, 0o600)
+
+
+def acquire_execution(path: Path, token: str) -> None:
+    """Take live-write authority. Refuses while a legacy write holds the lock."""
+    lock = path.with_name(path.name + ".legacy.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        os.close(fd)
+        raise RuntimeError("legacy execution in progress") from exc
+    try:
+        write_owner(path, token)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def hold_legacy_execution(owner: Optional[Path]):
+    """Serialize a legacy write with ownership acquisition."""
+    class _Hold:
+        def __enter__(self):
+            self.fd = None
+            if owner is None:
+                return self
+            lock = owner.with_name(owner.name + ".legacy.lock")
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            self.fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+            return self
+
+        def __exit__(self, *args):
+            if self.fd is not None:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+                os.close(self.fd)
+    return _Hold()
 
 
 def clear_owner(path: Path) -> None:

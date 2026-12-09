@@ -48,11 +48,6 @@ class TradeBackend:
             self.socket_path.unlink()
         self.token_path.write_text(self._token, encoding="utf-8")
         os.chmod(self.token_path, 0o600)
-        from plugins.trade.execution_owner import owner_path, write_owner
-        path = owner_path()
-        if path is not None:
-            write_owner(path, self._token)
-            self._owner_path = path
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(str(self.socket_path))
         os.chmod(self.socket_path, 0o600)
@@ -61,6 +56,15 @@ class TradeBackend:
         self._server = server
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
+
+    def acquire_execution(self) -> None:
+        """Take live-write authority. A read-only start does not call this."""
+        from plugins.trade.execution_owner import acquire_execution, owner_path
+        path = owner_path()
+        if path is None:
+            raise RuntimeError("TRADE_EXECUTION_OWNER_FILE is not set")
+        acquire_execution(path, self._token)
+        self._owner_path = path
 
     def stop(self) -> None:
         self._stop.set()

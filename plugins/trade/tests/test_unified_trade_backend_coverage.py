@@ -127,6 +127,7 @@ def test_legacy_write_is_blocked_while_backend_owns_execution(tmp_path, monkeypa
     desk = Desk()
     backend = TradeBackend(perp=desk, root=tmp_path)
     backend.start()
+    backend.acquire_execution()
     try:
         from plugins.trade.tradedesk import TradeDesk
         legacy = TradeDesk()

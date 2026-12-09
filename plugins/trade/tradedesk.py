@@ -365,40 +365,37 @@ class TradeDesk:
             )
 
         self._ensure_loaded()
-        from plugins.trade.execution_owner import strip_owner_token, write_blocked
-        blocked = write_blocked(request)
-        if blocked:
-            return make_failure(
-                operation=operation,
-                exchange=exchange,
-                account=account,
-                code=blocked,
-                message="Live write refused because execution is owned elsewhere.",
-            )
-        request = strip_owner_token(request)
-        agent = self._agents.get(exchange)
-        if agent is None:
-            return make_failure(
-                operation=operation,
-                exchange=exchange,
-                account=account,
-                code="UNKNOWN_EXCHANGE",
-                message=f"Exchange '{exchange}' is not available.",
-            )
-
-        # Delegate to the agent. Any exception is caught and wrapped in
-        # a canonical error — TradeDesk never lets an exchange-native
-        # exception escape.
-        try:
-            response = agent.execute(request)
-        except Exception as exc:  # noqa: BLE001
-            return make_failure(
-                operation=operation,
-                exchange=exchange,
-                account=account,
-                code="AGENT_EXCEPTION",
-                message=sanitize_error_message(str(exc)),
-            )
+        from plugins.trade.execution_owner import hold_legacy_execution, owner_path, strip_owner_token, write_blocked
+        with hold_legacy_execution(owner_path()):
+            blocked = write_blocked(request)
+            if blocked:
+                return make_failure(
+                    operation=operation,
+                    exchange=exchange,
+                    account=account,
+                    code=blocked,
+                    message="Live write refused because execution is owned elsewhere.",
+                )
+            request = strip_owner_token(request)
+            agent = self._agents.get(exchange)
+            if agent is None:
+                return make_failure(
+                    operation=operation,
+                    exchange=exchange,
+                    account=account,
+                    code="UNKNOWN_EXCHANGE",
+                    message=f"Exchange '{exchange}' is not available.",
+                )
+            try:
+                response = agent.execute(request)
+            except Exception as exc:  # noqa: BLE001
+                return make_failure(
+                    operation=operation,
+                    exchange=exchange,
+                    account=account,
+                    code="AGENT_EXCEPTION",
+                    message=sanitize_error_message(str(exc)),
+                )
 
         if not isinstance(response, CanonicalResponse):
             return make_failure(

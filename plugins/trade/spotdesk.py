@@ -252,30 +252,31 @@ class SpotDesk:
         if not account:
             return make_failure(operation, exchange, "", "MISSING_ACCOUNT", "Missing 'account' in request.")
         self._ensure_loaded()
-        from plugins.trade.execution_owner import strip_owner_token, write_blocked
-        blocked = write_blocked(request)
-        if blocked:
-            return make_failure(operation, exchange, account, blocked, "Live write refused because execution is owned elsewhere.")
-        request = strip_owner_token(request)
-        agent = self._agents.get(exchange)
-        if agent is None:
-            return make_failure(
-                operation,
-                exchange,
-                account,
-                "UNKNOWN_SPOT_EXCHANGE",
-                f"Spot exchange '{exchange}' is not available.",
-            )
-        try:
-            response = agent.execute(request)
-        except Exception as exc:  # noqa: BLE001
-            return make_failure(
-                operation,
-                exchange,
-                account,
-                "SPOT_AGENT_EXCEPTION",
-                sanitize_error_message(str(exc)),
-            )
+        from plugins.trade.execution_owner import hold_legacy_execution, owner_path, strip_owner_token, write_blocked
+        with hold_legacy_execution(owner_path()):
+            blocked = write_blocked(request)
+            if blocked:
+                return make_failure(operation, exchange, account, blocked, "Live write refused because execution is owned elsewhere.")
+            request = strip_owner_token(request)
+            agent = self._agents.get(exchange)
+            if agent is None:
+                return make_failure(
+                    operation,
+                    exchange,
+                    account,
+                    "UNKNOWN_SPOT_EXCHANGE",
+                    f"Spot exchange '{exchange}' is not available.",
+                )
+            try:
+                response = agent.execute(request)
+            except Exception as exc:  # noqa: BLE001
+                return make_failure(
+                    operation,
+                    exchange,
+                    account,
+                    "SPOT_AGENT_EXCEPTION",
+                    sanitize_error_message(str(exc)),
+                )
         if not isinstance(response, CanonicalResponse):
             _log_identity_boundary(
                 request,
