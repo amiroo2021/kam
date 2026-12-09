@@ -99,11 +99,52 @@ def load_owner(path=None):
     if (not isinstance(record, dict) or record.get('owner') not in {'legacy', 'backend'}
             or not re.fullmatch(r'[0-9a-f]{32}', str(record.get('generation', '')))):
         raise RuntimeError('invalid execution owner')
+    if record['owner'] == 'backend':
+        if (not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', str(record.get('boot_id', '')))
+                or any(type(record.get(k)) is not int or record[k] < 1 for k in ('pid', 'start_ticks', 'pid_namespace'))):
+            raise RuntimeError('invalid execution owner process identity')
     return record
+
+
+def _boot_id():
+    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
+def _start_ticks(pid):
+    # comm may contain whitespace and ')' characters. Field 22 follows the last ')'.
+    return int(Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19])
+
+
+def process_identity():
+    pid = os.getpid()
+    return dict(pid=pid, start_ticks=_start_ticks(pid), boot_id=_boot_id(),
+                pid_namespace=Path('/proc/self/ns/pid').stat().st_ino)
+
+
+def verify_incumbent_dead(record):
+    if record['boot_id'] != _boot_id():
+        return  # previous boot, cannot be running
+    if record['pid_namespace'] != Path('/proc/self/ns/pid').stat().st_ino:
+        raise RuntimeError('cannot inspect incumbent PID namespace')
+    pid = record['pid']
+    try:
+        ticks = _start_ticks(pid)
+    except FileNotFoundError:
+        # A hidden /proc/<pid> is not independent evidence of death.
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        raise RuntimeError('cannot verify incumbent process identity')
+    if ticks == record['start_ticks']:
+        raise RuntimeError('incumbent process still alive')
+    # A different start time in the same namespace proves numeric PID reuse.
 
 
 def set_owner(path, owner):
     record = {'owner': owner, 'generation': secrets.token_hex(16)}
+    if owner == 'backend':
+        record.update(process_identity())
     atomic_private(path, json.dumps(record) + '\n')
     return record
 
@@ -147,7 +188,8 @@ def desk_gate(request):
             if record is None:
                 error = 'EXECUTION_OWNER_INVALID'
             elif worker:
-                error = None if record == {'owner': 'backend', 'generation': worker[1]} else 'EXECUTION_OWNED'
+                expected = dict(process_identity(), owner='backend', generation=worker[1])
+                error = None if record == expected else 'EXECUTION_OWNED'
             else:
                 error = None if record['owner'] == 'legacy' else 'EXECUTION_OWNED'
         except (ValueError, OSError, RuntimeError):

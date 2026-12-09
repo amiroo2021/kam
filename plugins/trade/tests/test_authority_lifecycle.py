@@ -21,6 +21,7 @@ class RecordingAgent:
         self.release = threading.Event()
         self.release.set()
         self.failure = None
+        self.result_data = None
 
     def execute(self, req):
         self.calls.append(req.copy())
@@ -29,7 +30,26 @@ class RecordingAgent:
         ids = {k: req[k] for k in ('operation', 'account', 'exchange')}
         if self.failure:
             return make_failure(**ids, code=self.failure, message='synthetic')
-        return make_success(**ids)
+        return make_success(**ids, data=self.result_data)
+
+
+@pytest.mark.parametrize('data,expected', [
+    ({'verification_result':'pending'},'pending'),
+    ({'execution_status':'active'},'pending'),
+    ({'verification_result':'unknown'},'ambiguous'),
+])
+def test_venue_verification_prevents_transfer_even_if_canonical_success(site, data, expected):
+    root, perp, spot, agent = site
+    backend = TradeBackend(perp,root,spot,fence_check=lambda:True)
+    backend.start()
+    try:
+        backend.acquire_execution(); backend.enable_live_writes(); agent.result_data = data
+        assert request(backend)['state'] == expected
+        backend.drain()
+        with pytest.raises(RuntimeError,match='unfinished'): backend.transfer_to_legacy()
+        assert backend.reconcile('preview-one','accepted','venue ledger: verified fill #1')['resubmitted'] is False
+        backend.transfer_to_legacy()
+    finally: backend.stop()
 
 
 @pytest.fixture
@@ -161,11 +181,13 @@ def test_ambiguous_normal_failure_restarted_and_reconciled(site):
     successor = TradeBackend(perp,root,spot,fence_check=lambda:True)
     successor.start()
     try:
-        with pytest.raises(RuntimeError, match='unfinished'): successor.acquire_execution()
+        with pytest.raises(RuntimeError, match='incumbent'): successor.acquire_execution()
+        with pytest.raises(RuntimeError, match='unfinished|ambiguous'): successor.reclaim_stale_owner()
         with pytest.raises(ValueError): successor.reconcile('preview-one','accepted','')
         assert successor.reconcile('preview-one','accepted','venue receipt demo:42')['state'] == 'reconciled_accepted'
-        successor.acquire_execution()
-        successor.enable_live_writes()
+        # Same-process fixture: prior PID and /proc start still match, so even
+        # after a clean stop there is insufficient proof to reclaim here.
+        with pytest.raises(RuntimeError, match='still alive'): successor.reclaim_stale_owner()
         assert request(successor)['state'] == 'reconciled_accepted'
         assert len(agent.calls) == 1
     finally: successor.stop()
@@ -192,6 +214,30 @@ def test_handoff_cannot_bypass_legacy_worker_and_cannot_use_stale_settings(site,
         agent.release.set(); backend.stop()
 
 
+def test_deliberate_stale_reclaim_requires_dead_process_generation(site):
+    import subprocess, sys
+    root, perp, spot, _ = site
+    # A predecessor with its own real PID acquires and exits without rollback.
+    subprocess.run([sys.executable, '-c',
+        'from plugins.trade.trade_backend import TradeBackend; import sys;'
+        'b=TradeBackend(None,sys.argv[1],fence_check=lambda:True);'
+        'b.start(); b.acquire_execution(); b.stop()', str(root)], check=True)
+    original = (root/'owner.json').read_bytes()
+    successor = TradeBackend(perp,root,spot,fence_check=lambda:True)
+    successor.start()
+    try:
+        with pytest.raises(RuntimeError, match='incumbent'):
+            successor.acquire_execution()
+        assert (root/'owner.json').read_bytes() == original
+        successor.reclaim_stale_owner()
+        assert (root/'owner.json').read_bytes() != original
+        assert successor.admin_status()['mode'] == 'acquired'
+        assert not request(successor)['ok']
+        successor.enable_live_writes()
+        assert request(successor)['result']['success']
+    finally: successor.stop()
+
+
 def test_missing_persistent_journal_after_transfer_is_not_fresh_state(site):
     root, perp, spot, _ = site
     backend = TradeBackend(perp, root, spot, fence_check=lambda: True)
@@ -214,6 +260,19 @@ def test_valid_json_missing_journal_fields_still_blocks_acquire(site):
     backend = TradeBackend(perp, root, spot, fence_check=lambda: True)
     with pytest.raises(RuntimeError, match='unreadable journal'):
         backend.start()
+
+
+def test_pre_dispatch_correlation_includes_allowlisted_child_references(site):
+    root, perp, spot, _ = site
+    backend = TradeBackend(perp, root, spot, fence_check=lambda: True)
+    backend.start()
+    try:
+        backend.acquire_execution(); backend.enable_live_writes()
+        request(backend, children=[{'client_order_id':'child-1','order_id':'o1','other':'ignore'}])
+        payload = next(row for row in map(json.loads,backend.journal_path.read_text().splitlines()) if row['state']=='running')
+        assert payload['correlation']['children'] == [{'client_order_id':'child-1','order_id':'o1'}]
+        assert payload['started_at'] > 0
+    finally: backend.stop()
 
 
 def test_definite_rejection_is_not_complete(site):

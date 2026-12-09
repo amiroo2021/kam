@@ -12,19 +12,33 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 
 from . import execution_owner as authority
 from .canonical_codec import response_from_dict as _response_from_dict
 from .confirmation import confirmation_fingerprint
 from .trade_rpc import dispatch_call, response_to_wire
 
-_STATES = {'preview', 'running', 'complete', 'rejected', 'ambiguous', 'reconciled_accepted', 'reconciled_rejected'}
+_UNRESOLVED = {'running', 'pending', 'ambiguous'}
+_STATES = _UNRESOLVED | {'preview', 'complete', 'rejected', 'reconciled_accepted', 'reconciled_rejected'}
 _CORRELATION = ('desk', 'exchange', 'account', 'operation', 'symbol', 'ticket', 'tickets', 'order_id',
-                'order_ids', 'client_order_id', 'client_order_ids', 'execution_id', 'exchange_order_id')
+                'order_ids', 'client_order_id', 'client_order_ids', 'execution_id', 'exchange_order_id',
+                'exchange_instrument', 'side', 'price', 'quantity', 'volume', 'size', 'cloid', 'clOrdId', 'clientOrderId')
 _DEFINITE = {'INVALID_REQUEST', 'MISSING_ACCOUNT', 'MISSING_EXCHANGE', 'UNKNOWN_EXCHANGE',
              'UNKNOWN_SPOT_EXCHANGE', 'UNSUPPORTED_OPERATION', 'INVALID_ORDER', 'VENUE_REJECTED',
              'ORDER_REJECTED', 'EXECUTION_OWNER_INVALID', 'EXECUTION_OWNED'}
 _LIMIT = 4 * 1024 * 1024
+
+
+def _correlation(request):
+    def subset(fields):
+        return {k:v for k,v in fields.items() if k in _CORRELATION and
+                (isinstance(v,(str,int,float)) or
+                 isinstance(v,list) and all(isinstance(x,(str,int,float)) for x in v))}
+    result = subset(request)
+    if isinstance(request.get('children'), list):
+        result['children'] = [subset(child) for child in request['children'] if isinstance(child,dict)]
+    return result
 
 
 def _latest(journal):
@@ -45,7 +59,8 @@ def _latest(journal):
                     if state not in {'preview','running'}:
                         raise ValueError
                 elif (previous['fingerprint'] != fp or previous['desk'] != row['desk'] or
-                      state not in {'preview': {'running'}, 'running': {'running','complete','ambiguous','rejected'},
+                      state not in {'preview': {'running'}, 'running': _UNRESOLVED | {'complete','rejected'},
+                                    'pending': {'reconciled_accepted','reconciled_rejected'},
                                     'ambiguous': {'reconciled_accepted','reconciled_rejected'}}.get(previous['state'], set())):
                     raise ValueError
             except (TypeError, KeyError, ValueError) as exc:
@@ -54,26 +69,37 @@ def _latest(journal):
     return latest
 
 
-def _uncertain(payload):
-    if isinstance(payload, list):
-        return any(_uncertain(v) for v in payload)
-    if not isinstance(payload, dict):
-        return False
-    for key, value in payload.items():
-        if ((key in {'ambiguous', 'unknown', 'uncertain', 'uncertain_child_count'} and value)
-                or (key in {'status', 'state', 'outcome', 'verification_status'} and
-                    any(x in str(value).lower() for x in ('unknown', 'uncertain', 'ambiguous', 'timeout', 'pending')))):
-            return True
-        if _uncertain(value):
-            return True
-    return False
+def _verification_states(payload):
+    """Canonical success alone does not establish venue settlement."""
+    if isinstance(payload, (list,tuple)):
+        for value in payload:
+            yield from _verification_states(value)
+    elif isinstance(payload, dict):
+        for key, value in payload.items():
+            if key in {'ambiguous','unknown','uncertain','uncertain_child_count','unknown_order_count'} and value:
+                yield 'ambiguous'
+            elif key in {'verification_pending','pending_verification'} and value:
+                yield 'pending'
+            elif key == 'verified' and value is False:
+                yield 'unverified'
+            elif key in {'status','state','outcome','verification_status','verification_result',
+                         'verification_state','execution_status','submission_status','submission_state','code'} and isinstance(value,str):
+                label = value.lower()
+                if value not in _DEFINITE and any(x in label for x in ('unknown','uncertain','ambiguous','timeout')):
+                    yield 'ambiguous'
+                elif 'pending' in label or 'unverified' in label or label in {'active','running','submitting','processing'}:
+                    yield 'pending'
+            yield from _verification_states(value)
 
 
 def _result_state(payload, write):
-    if write and _uncertain(payload):
+    flags = set(_verification_states(payload)) if write else set()
+    if 'ambiguous' in flags:
         return 'ambiguous'
+    if 'pending' in flags:
+        return 'pending'
     if payload.get('success') is True:
-        return 'complete'
+        return 'pending' if 'unverified' in flags else 'complete'
     code = (payload.get('error') or {}).get('code')
     return 'rejected' if not write or code in _DEFINITE else 'ambiguous'
 
@@ -151,14 +177,22 @@ class TradeBackend:
     def _assert_clean(self):
         durable = _latest(self.journal_path)
         if (self._journal_fault or self._active or durable != self._ops or
-                any(row['state'] in {'ambiguous', 'running'} for row in durable.values())):
+                any(row['state'] in _UNRESOLVED for row in durable.values())):
             raise RuntimeError('unfinished operations or unreadable journal')
 
     def _assert_generation(self):
-        if not self._generation or authority.load_owner(self.owner_file) != {'owner':'backend','generation':self._generation}:
+        expected = dict(authority.process_identity(), owner='backend', generation=self._generation)
+        if not self._generation or authority.load_owner(self.owner_file) != expected:
             raise RuntimeError('execution owner generation mismatch')
 
     def acquire_execution(self):
+        self._acquire(reclaim=False)
+
+    def reclaim_stale_owner(self):
+        """Separate operator action: never overwrite an incumbent on ordinary acquisition."""
+        self._acquire(reclaim=True)
+
+    def _acquire(self, *, reclaim):
         with self._condition:
             self._assert_started()
             if self._mode != 'read-only':
@@ -166,8 +200,13 @@ class TradeBackend:
             with authority.transition(self.owner_file):
                 if self._fence_check is None or self._fence_check() is not True:
                     raise RuntimeError('pre-gate writer fence not verified')
+                incumbent = authority.load_owner(self.owner_file)
+                if bool(incumbent and incumbent['owner'] == 'backend') != reclaim:
+                    raise RuntimeError('incumbent backend requires deliberate reclaim' if not reclaim
+                                       else 'no incumbent backend to reclaim')
                 self._assert_clean()
-                authority.load_owner(self.owner_file)  # invalid records require operator repair, never override
+                if reclaim:
+                    authority.verify_incumbent_dead(incumbent)
                 self._generation = authority.set_owner(self.owner_file, 'backend')['generation']
                 self._mode = 'acquired'
 
@@ -196,7 +235,7 @@ class TradeBackend:
 
     def active_or_ambiguous(self):
         with self._condition:
-            return sorted(op for op, row in self._ops.items() if row['state'] in {'running', 'ambiguous'})
+            return sorted(op for op, row in self._ops.items() if row['state'] in _UNRESOLVED)
 
     def transfer_to_legacy(self):
         with self._condition:
@@ -221,8 +260,8 @@ class TradeBackend:
             if (outcome not in {'accepted','rejected'} or not isinstance(evidence,str) or not evidence.strip()
                     or len(evidence) > 2048):
                 raise ValueError('authoritative venue evidence required')
-            if operation_id in self._active or row['state'] != 'ambiguous':
-                raise RuntimeError('only inactive ambiguous writes can be reconciled')
+            if operation_id in self._active or row['state'] not in {'pending','ambiguous'}:
+                raise RuntimeError('only inactive pending or ambiguous writes can be reconciled')
             resolved = dict(row, state='reconciled_' + outcome, evidence=evidence, resubmitted=False)
             self._append(resolved)
             return dict(resolved)
@@ -328,7 +367,7 @@ class TradeBackend:
                 return {'ok':True,'state':existing['state'],'operation_id':op}
             if not write or self._journal_fault:
                 return {'ok':False,'error':'invalid preview'}
-            correlation = {k:req[k] for k in _CORRELATION if k in req}
+            correlation = _correlation(req)
             self._append(dict(operation_id=op, state='preview', fingerprint=fp, desk=req['desk'], correlation=correlation, events=[]))
             return {'ok':True,'state':'preview','operation_id':op}
 
@@ -362,7 +401,7 @@ class TradeBackend:
                 if target is None:
                     return {'ok':False,'error':'desk unavailable'}
                 row = dict(operation_id=op, fingerprint=fp, desk=desk, state='running',
-                           correlation={k:req[k] for k in _CORRELATION if k in req},
+                           correlation=_correlation(req), started_at=time.time(),
                            events=[{'kind':'started','operation':req['operation']}])
                 self._append(row)
                 self._active.add(op)
@@ -403,7 +442,7 @@ def release_ownership(root):
         rows = _latest(path)
     except (RuntimeError, OSError, ValueError) as exc:
         raise RuntimeError('ownership transfer blocked: unfinished history') from exc
-    if any(row['state'] in {'ambiguous','running'} for row in rows.values()):
+    if any(row['state'] in _UNRESOLVED for row in rows.values()):
         raise RuntimeError('ownership transfer blocked: unfinished operations')
 
 
