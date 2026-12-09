@@ -72,6 +72,18 @@ def test_process_cli_readonly_origins_transfer_rehearsal(tmp_path):
                 ('telegram','from plugins.trade.wizard import TradeWizard; from plugins.trade.tradespot_wizard import TradeSpotWizard; TradeWizard(); TradeSpotWizard()', 'telegram-spot'),
                 ('webtrade','from plugins.trade.webtrade.app import create_app; app=create_app()', 'webtrade'),
                 ('webtrade2','from plugins.trade.webtrade2.app import create_app; app=create_app(); assert app.state.phase2.desk is app.state.service.desk', 'webtrade2')):
+            if name=='webtrade2':
+                # Import one real frontend from a different release in its own process;
+                # its constructor, not an operator comparing PYTHONPATH, must refuse.
+                old=tmp_path/'previous-release'/'service.py';old.parent.mkdir()
+                old.write_bytes((trade/'webtrade2/service.py').read_bytes()+b'\n# alternate build\n')
+                boot=('import importlib.util,sys; import plugins.trade.webtrade2.phase2; '
+                      'name="plugins.trade.webtrade2.service"; s=importlib.util.spec_from_file_location(name,'+repr(str(old))+'); '
+                      'm=importlib.util.module_from_spec(s);sys.modules[name]=m;s.loader.exec_module(m);m.WebTrade2Service(session_secret="fixture")')
+                mixed=launch([sys.executable,'-c',boot],env=env)
+                assert mixed.wait(timeout=8)!=0 and 'unexpected import origin' in mixed.stderr.read()
+                Path('/run/fixture-'+name).write_text(str(mixed.pid));call('enable-live',success=False)
+                assert call('status')['live_writes'] is False
             bound=tmp_path/(name+'.ready')
             child=launch([sys.executable,'-c',setup+'; from pathlib import Path; Path('+repr(str(bound))+').touch(); import signal;signal.pause()'],env=env)
             Path('/run/fixture-'+name).write_text(str(child.pid));ready(bound,child);ready(identity.RUNTIME/f'{surface}.{child.pid}.origins.json',child)
