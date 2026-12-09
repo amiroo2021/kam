@@ -82,7 +82,7 @@ async def dispatch_ladder_progress(
     ):
         try:
             await query.edit_message_text(
-                "⏳ Ladder already submitting; wait for its result."
+                text="⏳ Ladder already submitting; wait for its result."
             )
         except Exception:
             pass

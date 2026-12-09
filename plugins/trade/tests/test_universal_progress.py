@@ -227,10 +227,12 @@ class TestProgressDispatcher:
     def test_returns_false_for_unknown_exchange(self):
         """Dispatcher must return False when exchange has no capability."""
         # Build a fake wizard with no agent
+        state = mock.MagicMock(exchange="nonexistent", state="ladder_confirm")
+        state.ladder = {}
         class FakeWizard:
             class _desk:
                 _agents: Dict[str, Any] = {}
-            def _state_for(self, _key): return mock.MagicMock(exchange="nonexistent")
+            def _state_for(self, _key): return state
         wizard = FakeWizard()
         # Can't await in sync test — run via asyncio
         async def _run():
