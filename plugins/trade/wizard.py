@@ -6225,6 +6225,10 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
                 ):
                     await _dispatch_aftermath_ladder_in_background(adapter, query, chat_key, suffix)
                     return
+                if current in {"ladder_confirm", "ladder_result", "ladder_inspect", "action"}:
+                    from plugins.trade.progress_dispatcher import dispatch_ladder_progress  # noqa: PLC0415
+                    if await dispatch_ladder_progress(adapter, query, chat_key, suffix, _WIZARD):
+                        return
                 if suffix == "confirm" and current == "ladder_confirm":
                     await query.edit_message_text(
                         text=(
