@@ -29,17 +29,46 @@ def unit_state(role, units=UNITS):
     return dict(line.split('=',1) for line in reply.stdout.splitlines() if '=' in line)
 
 
-def verify_stopped(probe=unit_state, cgroups=Path('/sys/fs/cgroup')):
-    for role in UNITS:
+def _cgroup_tree(root, mountinfo):
+    """Observe the whole v2 tree, not just an optional systemd property."""
+    root=Path(root)
+    try:
+        mounts=[row.split() for row in Path(mountinfo).read_text().splitlines()]
+        match=[row for row in mounts if len(row)>8 and row[4]==str(root)]
+        if (len(match)!=1 or match[0][3]!='/' or match[0][match[0].index('-')+1]!='cgroup2'
+                or any(row[4].startswith(str(root)+'/') for row in mounts)):
+            raise ValueError('missing, partial, or overmounted hierarchy')
+        # Guard against a stale/unreadable mount. The CLI must be in the service manager namespace.
+        if os.stat('/proc/self/ns/cgroup').st_ino != os.stat('/proc/1/ns/cgroup').st_ino:
+            raise ValueError('different cgroup namespace')
+        (root/'cgroup.controllers').read_text(); (root/'cgroup.procs').read_text()
+        def failed(exc): raise exc
+        return [Path(path) for path,_,_ in os.walk(root,onerror=failed)]
+    except (OSError, ValueError, IndexError) as exc:
+        raise RuntimeError('cannot independently inspect cgroup v2 hierarchy') from exc
+
+
+def verify_stopped(probe=unit_state, cgroups=Path('/sys/fs/cgroup'), mountinfo=Path('/proc/self/mountinfo'), *, units=UNITS, require_mask=True):
+    properties={}
+    for role in units:
         item=probe(role)
-        if (item.get('LoadState'),item.get('ActiveState'),item.get('SubState'),item.get('MainPID')) != ('masked','inactive','dead','0'):
+        loads={'masked'} if require_mask else {'masked','loaded','not-found'}
+        if (item.get('LoadState') not in loads or (item.get('ActiveState'),item.get('SubState'),item.get('MainPID')) != ('inactive','dead','0')):
             raise RuntimeError('pre-gate service not stopped and masked: '+role)
-        group=item['ControlGroup']
-        if group:
-            f=cgroups/group.lstrip('/')/'cgroup.events'
-            # systemd destroys an empty stopped unit cgroup; an existing one must prove empty.
-            if f.parent.exists() and 'populated 0' not in f.read_text().splitlines():
-                raise RuntimeError('pre-gate service still populated: '+role)
+        properties[role]=item
+    observed=_cgroup_tree(cgroups,mountinfo)
+    for role, (_, unit) in units.items():
+        reported=properties[role]['ControlGroup']
+        if reported and (not reported.startswith('/') or '..' in Path(reported).parts):
+            raise RuntimeError('invalid unit cgroup')
+        expected=cgroups/reported.lstrip('/') if reported else None
+        # Inactive units can have ControlGroup=''. Check *every* matching unit
+        # subtree; populated includes descendants even if the unit leader exited.
+        for group in observed:
+            if group.name!=unit and group!=expected: continue
+            try: events=dict(row.split() for row in (group/'cgroup.events').read_text().splitlines())
+            except (OSError, ValueError) as exc: raise RuntimeError('unobservable residual cgroup: '+role) from exc
+            if events.get('populated')!='0': raise RuntimeError('pre-gate service still populated: '+role)
     return True
 
 
@@ -77,7 +106,13 @@ def control(backend, message, verify):
     elif action=='enable-live': verify(); backend.enable_live_writes()
     elif action=='drain': backend.drain()
     elif action=='reconcile': return backend.reconcile(message['operation_id'],message.get('outcome'),message.get('evidence'))
-    elif action=='transfer': backend.transfer_to_legacy()
+    elif action=='transfer':
+        backend.transfer_to_legacy()
+        from . import execution_owner as authority
+        with authority.transition(backend.owner_file):
+            owner=authority.load_owner(backend.owner_file)
+            if not owner or owner['owner']!='legacy': raise RuntimeError('no durable legacy transfer receipt')
+            return dict(backend.admin_status(),legacy_generation=owner['generation'])
     else: raise ValueError('unknown administrative command')
     return backend.admin_status()
 
@@ -143,14 +178,40 @@ def admin_call(message,runtime=identity.RUNTIME):
     return response['result']
 
 
+def restore_legacy(expected_generation, *, restore=False, state=identity.STATE, probe=None, run=None):
+    """Offline operator transfer receipt. Never unmask a unit without holding both locks."""
+    from . import execution_owner as authority
+    from .trade_backend import release_ownership
+    owner=state/'owner.json'
+    with authority.file_lock(state/'owner.lock'), authority.transition(owner):
+        if probe is None:
+            verify_stopped()
+            verify_stopped(lambda role:unit_state(role,MIGRATED), units=MIGRATED, require_mask=False)
+        else: probe()
+        record=authority.load_owner(owner)
+        if not record or record['owner']!='legacy' or record['generation']!=expected_generation:
+            raise RuntimeError('legacy generation does not match transferred generation')
+        release_ownership(state)  # inspects the locked authoritative journal; unreadable/missing fails closed
+        if restore:
+            for action in ('unmask','start'):
+                for scope,unit in UNITS.values():
+                    cmd=['/usr/bin/systemctl']+(['--user'] if scope=='user' else [])+[action, unit]
+                    (run or subprocess.run)(cmd, check=True, timeout=90, stdin=subprocess.DEVNULL,
+                                             env={'PATH':'/usr/bin:/bin','XDG_RUNTIME_DIR':'/run/user/0'})
+        return {'mode':'legacy','generation':record['generation'],'restored':restore}
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__); sub=parser.add_subparsers(dest='command',required=True)
     for name in ('serve','init-legacy','acquire','reclaim','enable-live','drain','status','origins','transfer'): sub.add_parser(name)
+    for name in ('verify-legacy','restore-legacy'): sub.add_parser(name).add_argument('generation')
     manifest=sub.add_parser('manifest'); manifest.add_argument('--repo',type=Path,required=True); manifest.add_argument('--revision',required=True);manifest.add_argument('--release-root',type=Path,required=True);manifest.add_argument('--out',type=Path,required=True)
     rec=sub.add_parser('reconcile'); rec.add_argument('operation_id'); rec.add_argument('--outcome',choices=['accepted','rejected']);rec.add_argument('--evidence',help='non-secret case or venue receipt reference; never supply credentials')
     args=parser.parse_args(); os.umask(0o077)
     try:
         if args.command=='manifest': identity.private_json(args.out,identity.make_manifest(args.repo,args.revision,args.release_root))
+        elif args.command in ('verify-legacy','restore-legacy'):
+            print(json.dumps(restore_legacy(args.generation,restore=args.command=='restore-legacy')))
         elif args.command=='init-legacy':
             from .execution_owner import initialize_legacy
             verify_stopped(); initialize_legacy()

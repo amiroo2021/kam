@@ -18,15 +18,27 @@ def test_backend_entrypoint_and_unit_really_exist():
 
 def test_fence_requires_mask_and_empty_cgroup_for_every_legacy_unit(tmp_path):
     from plugins.trade.backend_admin import UNITS, verify_stopped
-    state = {role:dict(LoadState='masked', ActiveState='inactive', SubState='dead', MainPID='0', ControlGroup='/fixture/'+role) for role in UNITS}
+    mountinfo=tmp_path/'mountinfo';mountinfo.write_text(f'9 1 0:2 / {tmp_path} ro - cgroup2 cgroup rw\n')
+    for prop in ('cgroup.controllers','cgroup.procs'): (tmp_path/prop).touch()
+    state = {role:dict(LoadState='masked', ActiveState='inactive', SubState='dead', MainPID='0', ControlGroup='') for role in UNITS}
     for role in state:
-        d = tmp_path / 'fixture' / role; d.mkdir(parents=True); (d/'cgroup.events').write_text('populated 0\n')
-    assert verify_stopped(state.__getitem__, tmp_path) is True
+        d = tmp_path / 'fixture' / UNITS[role][1]; d.mkdir(parents=True); (d/'cgroup.events').write_text('populated 0\n')
+    assert verify_stopped(state.__getitem__, tmp_path, mountinfo) is True
     state['telegram']['LoadState']='loaded'
     import pytest
-    with pytest.raises(RuntimeError): verify_stopped(state.__getitem__, tmp_path)
-    state['telegram']['LoadState']='masked'; (tmp_path/'fixture/webtrade/cgroup.events').write_text('populated 1\n')
-    with pytest.raises(RuntimeError): verify_stopped(state.__getitem__, tmp_path)
+    with pytest.raises(RuntimeError): verify_stopped(state.__getitem__, tmp_path, mountinfo)
+    state['telegram']['LoadState']='masked'; (tmp_path/'fixture/webtrade.service/cgroup.events').write_text('populated 1\n')
+    with pytest.raises(RuntimeError): verify_stopped(state.__getitem__, tmp_path, mountinfo)
+
+
+def test_masked_units_require_observable_cgroup_v2_even_if_manager_returns_empty(tmp_path):
+    from plugins.trade.backend_admin import verify_stopped
+    import pytest
+    def stopped(_):
+        return dict(LoadState='masked', ActiveState='inactive', SubState='dead', MainPID='0', ControlGroup='')
+    # /sys is not mounted in the isolated test runner; tmp_path is not cgroup2.
+    with pytest.raises(RuntimeError,match='cgroup'):
+        verify_stopped(stopped, tmp_path)
 
 
 def test_loaded_code_not_just_file_and_config(tmp_path, monkeypatch):

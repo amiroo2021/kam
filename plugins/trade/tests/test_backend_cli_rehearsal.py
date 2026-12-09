@@ -26,8 +26,8 @@ def test_process_cli_readonly_origins_transfer_rehearsal(tmp_path):
     assert not any(p.exists() for p in (identity.MANIFEST.parent, identity.RUNTIME, identity.STATE))
     assert Path('/usr/bin/systemctl').read_text().startswith('#!/bin/sh\n# isolated unit fixture')
     cli=[sys.executable,'-m','plugins.trade.backend_admin']
-    def call(*args,success=True):
-        run=subprocess.run(cli+list(args), text=True,capture_output=True,timeout=10)
+    def call(*args,success=True,program=None):
+        run=subprocess.run((program or cli)+list(args), text=True,capture_output=True,timeout=10)
         assert (run.returncode==0)==success, (args,run.stderr)
         return json.loads(run.stdout) if success and run.stdout.strip() else run.stderr
     # Make an actual local commit from the code mounted by the isolation harness.
@@ -58,7 +58,16 @@ def test_process_cli_readonly_origins_transfer_rehearsal(tmp_path):
         backend=launch(cli+['serve']);ready(identity.RUNTIME/'admin.sock',backend)
         start=call('status'); assert not start.get('live_enabled',start.get('live_writes',False))
         call('acquire',success=False)  # old units not masked
-        Path('/run/fixture-masked').touch();call('acquire');call('enable-live',success=False)
+        Path('/run/fixture-masked').touch()
+        assert 'cgroup' in call('acquire',success=False)  # a mask alone is insufficient
+        backend.terminate(); assert backend.wait(timeout=8)==0
+        # Supply only synthetic kernel observation and manager output. No host /sys or bus.
+        cg=tmp_path/'cg'; cg.mkdir(); (cg/'cgroup.controllers').touch(); (cg/'cgroup.procs').touch()
+        mounts=tmp_path/'mountinfo'; mounts.write_text(f'9 1 0:2 / {cg} ro - cgroup2 cgroup rw\n')
+        stage=[sys.executable,'-c', 'from pathlib import Path; from plugins.trade import backend_admin as a; '
+               'check=a.verify_stopped; a.verify_stopped=lambda *x, **kw:check(*x,**kw,cgroups=Path('+repr(str(cg))+'),mountinfo=Path('+repr(str(mounts))+')); raise SystemExit(a.main())']
+        backend=launch(stage+['serve']);ready(identity.RUNTIME/'admin.sock',backend)
+        call('acquire');call('enable-live',success=False)
         for name,setup,surface in (
                 ('telegram','from plugins.trade.wizard import TradeWizard; from plugins.trade.tradespot_wizard import TradeSpotWizard; TradeWizard(); TradeSpotWizard()', 'telegram-spot'),
                 ('webtrade','from plugins.trade.webtrade.app import create_app; app=create_app()', 'webtrade'),
@@ -70,15 +79,26 @@ def test_process_cli_readonly_origins_transfer_rehearsal(tmp_path):
         assert call('enable-live')['mode']=='live'
         # Loss of this generation never grants authority to its replacement.
         backend.terminate(); assert backend.wait(timeout=8)==0
-        successor=launch(cli+['serve']);ready(identity.RUNTIME/'admin.sock',successor)
+        successor=launch(stage+['serve']);ready(identity.RUNTIME/'admin.sock',successor)
         assert call('status')['mode']=='read-only'
         call('acquire',success=False); assert call('reclaim')['mode']=='acquired'
         call('enable-live',success=False)  # previous frontend attestations belong to the old epoch
         assert call('drain')['mode']=='draining'
-        assert call('transfer')['mode']=='transferred'
+        receipt=call('transfer'); assert receipt['mode']=='transferred'
+        generation=receipt['legacy_generation']
         assert call('status')['live_writes'] is False
         assert json.loads((identity.STATE/'owner.json').read_text())['owner']=='legacy'
         assert (identity.STATE/'operations.jsonl').read_bytes()==b''
+        call('restore-legacy',generation,program=stage,success=False)  # backend still holds process lease
+        successor.terminate();assert successor.wait(timeout=8)==0
+        call('restore-legacy',generation,program=stage,success=False)  # migrated frontends still alive
+        for child in processes:
+            if child.poll() is None: child.terminate();child.wait(timeout=8)
+        call('restore-legacy','0'*32,program=stage,success=False)
+        assert not Path('/run/fixture-mutations').exists()
+        assert call('verify-legacy',generation,program=stage)['restored'] is False
+        assert call('restore-legacy',generation,program=stage)['restored'] is True
+        assert len(Path('/run/fixture-mutations').read_text().splitlines())==6
     finally:
         for child in reversed(processes):
             child.terminate()
@@ -88,5 +108,5 @@ def test_process_cli_readonly_origins_transfer_rehearsal(tmp_path):
         # Restore absence for other tests; keep the rehearsal evidence until namespace exit.
         for path in (identity.MANIFEST.parent, identity.RUNTIME, identity.STATE):
             if path.exists(): path.rename(path.with_name(path.name+'.rehearsal-'+tmp_path.name))
-        for role in ('masked','telegram','webtrade','webtrade2'):
+        for role in ('masked','telegram','webtrade','webtrade2','mutations'):
             Path('/run/fixture-'+role).unlink(missing_ok=True)

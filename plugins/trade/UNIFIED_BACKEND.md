@@ -45,15 +45,15 @@ Before introducing patched in-process desks, legacy authority may be initialized
 5. **Drain and rollback.** `ctl drain`; `ctl status`. A timeout is not rejection. Query `ctl reconcile OPERATION_ID` without resubmitting. Only with independent venue/journal evidence, use `ctl reconcile OPERATION_ID --outcome accepted --evidence CASE_REF` (or `rejected`). When evidence is insufficient, leave the write unresolved and keep legacy execution fenced. Require successful `ctl transfer` before restoring any legacy writer; do not unlink a lock or alter a journal to override refusal.
 
    ```sh
+   set -eu  # any refusal stops rollback before a legacy unit is unmasked
    ctl drain
    ctl status
-   ctl transfer
+   receipt=$(ctl transfer)
+   generation=$(printf '%s' "$receipt" | jq -er 'select(.mode == "transferred") | .legacy_generation | select(length == 32)')
    XDG_RUNTIME_DIR=/run/user/0 systemctl --user stop kam-socket-hermes-gateway.service
    systemctl stop kam-socket-webtrade.service kam-socket-webtrade2.service kam-trade-backend.service
-   XDG_RUNTIME_DIR=/run/user/0 systemctl --user unmask hermes-gateway.service
-   systemctl unmask webtrade.service webtrade2.service
-   XDG_RUNTIME_DIR=/run/user/0 systemctl --user start hermes-gateway.service
-   systemctl start webtrade.service webtrade2.service
+   ctl verify-legacy "$generation"
+   ctl restore-legacy "$generation"  # recheck under process + transition locks, then unmask and start only named units
    ```
 
 A fixture service manager can establish that these checks refuse unsafe inputs. It is not evidence that production units are masked, a production gateway loaded this code, or a venue accepted an order.
