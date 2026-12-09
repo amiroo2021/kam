@@ -55,17 +55,20 @@ def test_process_cli_readonly_origins_transfer_rehearsal(tmp_path):
             time.sleep(.02)
         pytest.fail('timeout waiting for '+str(path))
     try:
-        backend=launch(cli+['serve']);ready(identity.RUNTIME/'admin.sock',backend)
-        start=call('status'); assert not start.get('live_enabled',start.get('live_writes',False))
-        call('acquire',success=False)  # old units not masked
-        Path('/run/fixture-masked').touch()
-        assert 'cgroup' in call('acquire',success=False)  # a mask alone is insufficient
-        backend.terminate(); assert backend.wait(timeout=8)==0
+        call('init-legacy',success=False)  # no observable cgroup hierarchy
+        assert not identity.STATE.exists()
         # Supply only synthetic kernel observation and manager output. No host /sys or bus.
         cg=tmp_path/'cg'; cg.mkdir(); (cg/'cgroup.controllers').touch(); (cg/'cgroup.procs').touch()
         mounts=tmp_path/'mountinfo'; mounts.write_text(f'9 1 0:2 / {cg} ro - cgroup2 cgroup rw\n')
         stage=[sys.executable,'-c', 'from pathlib import Path; from plugins.trade import backend_admin as a; '
                'check=a.verify_stopped; a.verify_stopped=lambda *x, **kw:check(*x,**kw,cgroups=Path('+repr(str(cg))+'),mountinfo=Path('+repr(str(mounts))+')); raise SystemExit(a.main())']
+        call('init-legacy',program=stage,success=False)  # observable but units not masked
+        Path('/run/fixture-masked').touch()
+        call('init-legacy',program=stage);call('init-legacy',program=stage,success=False)
+        backend=launch(cli+['serve']);ready(identity.RUNTIME/'admin.sock',backend)
+        assert call('status')['live_writes'] is False
+        assert 'cgroup' in call('acquire',success=False)
+        backend.terminate();assert backend.wait(timeout=8)==0
         backend=launch(stage+['serve']);ready(identity.RUNTIME/'admin.sock',backend)
         call('acquire');call('enable-live',success=False)
         for name,setup,surface in (
