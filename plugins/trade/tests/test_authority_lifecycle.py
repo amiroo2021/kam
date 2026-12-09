@@ -280,6 +280,20 @@ def test_pre_dispatch_correlation_includes_allowlisted_child_references(site):
     finally: backend.stop()
 
 
+def test_journal_binding_never_changes_agent_submission_shape(site):
+    root, perp, spot, agent = site
+    backend = TradeBackend(perp,root,spot,fence_check=lambda:True)
+    backend.start()
+    try:
+        backend.acquire_execution(); backend.enable_live_writes()
+        assert request(backend, execution_id='venue-execution-1')['result']['success']
+        sent = agent.calls[0]
+        assert not ({'operation_id','desk','execution_owner_token','confirmed','confirmation_fingerprint'} & sent.keys())
+        assert sent['execution_id'] == 'venue-execution-1'
+        assert sent['client_order_id'] == 'venue-ref'
+    finally: backend.stop()
+
+
 def test_environment_never_redirects_authority(tmp_path, monkeypatch):
     monkeypatch.setenv('TRADE_EXECUTION_OWNER_FILE', str(tmp_path / 'redirect.json'))
     monkeypatch.setenv('TRADE_BACKEND_SOCKET', str(tmp_path / 'redirect.sock'))

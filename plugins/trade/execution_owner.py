@@ -199,5 +199,5 @@ def desk_gate(request):
 
 def strip_owner_token(request):
     return {k: v for k, v in request.items() if k not in {
-        'execution_owner_token', 'confirmed', 'confirmation_fingerprint', 'desk',
+        'execution_owner_token', 'confirmed', 'confirmation_fingerprint', 'desk', 'operation_id',
     }}
