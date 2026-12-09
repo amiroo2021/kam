@@ -56,4 +56,6 @@ Before introducing patched in-process desks, legacy authority may be initialized
    ctl restore-legacy "$generation"  # recheck under process + transition locks, then unmask and start only named units
    ```
 
+The rehearsal deliberately loads WebTrade2's service from an alternate release inside a running frontend process. The constructor refuses the mixed origin, and enablement remains off until a matching process reports. Persistent previews accept only documented non-secret trading fields (`preview_fields.py`); unknown fields or credential containers are refused, not silently discarded. Live progress uses a bounded window of recent frames with an absolute cursor. A crash may lose intermediate display frames, not the durable admission or final receipt. A pre-remediation journal lacking complete immutable preview records is deliberately refused; never discard an old history to make the service ready.
+
 A fixture service manager can establish that these checks refuse unsafe inputs. It is not evidence that production units are masked, a production gateway loaded this code, or a venue accepted an order.
