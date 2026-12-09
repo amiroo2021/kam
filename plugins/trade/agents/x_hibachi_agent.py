@@ -2668,6 +2668,15 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                 ladder=_ladder_result(status="failed", verified=False, partial=False, submitted_requests=[], accepted_child_count=0, child_order_ids=[], batches=[]),
             )
 
+        t0 = time.monotonic()
+        symbol = _canonical_symbol_from_request(requested_symbol)
+        _emit_progress_entry(request,
+            status="submitting", placed=0, total=len(final_requests),
+            symbol=symbol,
+            submission_mode="batch",
+            unsubmitted=len(final_requests),
+            elapsed_seconds=0.0,
+        )
         try:
             batch_payload = _build_hibachi_ladder_payload(
                 credentials=credentials,
@@ -2678,6 +2687,14 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             )
             response_payload = _submit_order_batch(credentials, batch_payload)
         except Exception as exc:  # noqa: BLE001
+            _emit_progress_entry(request,
+                status="complete", placed=0, total=len(final_requests),
+                symbol=symbol,
+                submission_mode="batch",
+                accepted=0,
+                elapsed_seconds=max(0.0, time.monotonic() - t0),
+                milestone=True,
+            )
             return make_failure(
                 operation="ladder",
                 exchange=name,
@@ -2705,6 +2722,23 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
         rejections = _extract_hibachi_submit_rejections(response_payload)
         accepted_child_count = len(accepted_pairs)
         child_order_ids = [order_id for _req, order_id in accepted_pairs]
+        try:
+            _emit_progress_entry(request,
+                status="acknowledged",
+                placed=accepted_child_count,
+                total=len(final_requests),
+                symbol=symbol,
+                submission_mode="batch",
+                batch=1,
+                total_batches=1,
+                child_start=1,
+                child_end=len(final_requests),
+                accepted=accepted_child_count,
+                unsubmitted=len(final_requests) - accepted_child_count,
+                elapsed_seconds=max(0.0, time.monotonic() - t0),
+            )
+        except Exception:
+            pass
         if rejections:
             result = _ladder_result(
                 status="partial" if accepted_child_count else "failed",
@@ -2765,6 +2799,14 @@ def _ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             accepted_child_count=accepted_child_count,
             child_order_ids=child_order_ids,
             batches=batches,
+        )
+        _emit_progress_entry(request,
+            status="complete", placed=accepted_child_count, total=len(final_requests),
+            symbol=symbol,
+            submission_mode="batch",
+            accepted=accepted_child_count,
+            elapsed_seconds=max(0.0, time.monotonic() - t0),
+            milestone=True,
         )
         if verified:
             return make_success(

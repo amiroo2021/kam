@@ -162,7 +162,7 @@ class _AzverseLimiter:
 _LIMITER = _AzverseLimiter()
 
 # ── universal progress capability (Phase B) ──
-AGENT_LADDER_PROGRESS_MODE = "batch"
+AGENT_LADDER_PROGRESS_MODE = "sequential"
 AGENT_LADDER_VERIFY_MODE = "accepted"
 
 
@@ -1755,11 +1755,12 @@ def _get_order_by_id(credentials: Mapping[str, str], order_id: str) -> Optional[
     return None
 
 
-def _place_sequential(credentials: Mapping[str, str], items: List[Dict[str, Any]], native: str) -> List[Dict[str, Any]]:
+def _place_sequential(credentials: Mapping[str, str], items: List[Dict[str, Any]], native: str, *, request: Any = None, t0: float = 0.0) -> List[Dict[str, Any]]:
     """Exclusive live ladder path: one create at a time, never create-batch."""
     reports: List[Dict[str, Any]] = []
     next_post = 0.0
-    for item in items:
+    total = len(items)
+    for idx, item in enumerate(items):
         wait = next_post - time.monotonic()
         if wait > 0:
             time.sleep(wait)
@@ -1768,6 +1769,22 @@ def _place_sequential(credentials: Mapping[str, str], items: List[Dict[str, Any]
             next_post = time.monotonic() + _AZVERSE_SEQUENTIAL_PAUSE_S
             payload = _signed_request(credentials, "POST", ORDER_CREATE_PATH, body=item)
             oid = _order_id_from_payload(payload)
+            accepted = bool(oid)
+            if request is not None:
+                try:
+                    _emit_progress_entry(request,
+                        status="acknowledged",
+                        placed=idx + 1,
+                        total=total,
+                        symbol=native,
+                        submission_mode="sequential",
+                        current_child=idx + 1,
+                        accepted=1 if accepted else 0,
+                        unsubmitted=total - (idx + 1),
+                        elapsed_seconds=max(0.0, time.monotonic() - t0),
+                    )
+                except Exception:
+                    pass
             if not oid:
                 reports.append({"client_order_id": cid, "status": "unknown", "error": "create_omitted_order_id"})
                 break
@@ -1999,7 +2016,7 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
             unsubmitted=order_count,
             elapsed_seconds=max(0.0, time.monotonic() - t0),
         )
-        child_reports = _place_sequential(credentials, prepared, native)
+        child_reports = _place_sequential(credentials, prepared, native, request=request, t0=t0)
         accepted_ids = [
             str(r.get("order_id"))
             for r in child_reports
@@ -2017,6 +2034,15 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
         partial_n = accepted not in {0, order_count} or unknown_n > 0
         verified = accepted == order_count and unknown_n == 0 and rejected == 0 and unsubmitted_n == 0
         status = "success" if verified else ("unknown" if unknown_n else ("partial" if accepted else "failed"))
+        _emit_progress_entry(request,
+            status="complete", placed=accepted, total=order_count,
+            symbol=native,
+            submission_mode="sequential",
+            accepted=accepted,
+            accepted_volume=_format_decimal(accepted_volume),
+            elapsed_seconds=max(0.0, time.monotonic() - t0),
+            milestone=True,
+        )
         result = CanonicalLadderResult(
             symbol=display,
             side=side,

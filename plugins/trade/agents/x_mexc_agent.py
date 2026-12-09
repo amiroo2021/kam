@@ -1358,6 +1358,14 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                 lev = DEFAULT_LEVERAGE
         lev = max(1, min(lev, int(meta.get("max_leverage") or 200)))
 
+        t0 = time.monotonic()
+        _emit_progress_entry(request,
+            status="submitting", placed=0, total=count,
+            symbol=native,
+            submission_mode="sequential",
+            unsubmitted=count,
+            elapsed_seconds=0.0,
+        )
         submitted_children: List[Dict[str, Any]] = []
         batches: List[Optional[Dict[str, Any]]] = [None] * count
         omitted_below_minimum = 0
@@ -1377,6 +1385,20 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                 child_index=i,
             )
             batches[i] = result
+            try:
+                _emit_progress_entry(request,
+                    status="acknowledged",
+                    placed=i + 1,
+                    total=count,
+                    symbol=native,
+                    submission_mode="sequential",
+                    current_child=i + 1,
+                    accepted=1 if result.get("ok") else 0,
+                    unsubmitted=count - (i + 1),
+                    elapsed_seconds=max(0.0, time.monotonic() - t0),
+                )
+            except Exception:
+                pass
             if result.get("rate_limited"):
                 rate_limited = True
             if result.get("error") == "below_min_or_zero":
@@ -1414,6 +1436,14 @@ def _ladder(account: str, request: Mapping[str, Any]) -> CanonicalResponse:
                         break
 
         ok_count = len(submitted_children)
+        _emit_progress_entry(request,
+            status="complete", placed=ok_count, total=count,
+            symbol=native,
+            submission_mode="sequential",
+            accepted=ok_count,
+            elapsed_seconds=max(0.0, time.monotonic() - t0),
+            milestone=True,
+        )
         if ok_count == 0:
             return make_failure(
                 operation="ladder",

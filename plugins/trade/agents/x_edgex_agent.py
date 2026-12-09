@@ -1256,6 +1256,14 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
                 ),
             )
 
+        t0_ladder = time.monotonic()
+        _emit_progress_entry(request,
+            status="submitting", placed=0, total=count,
+            symbol=symbol,
+            submission_mode="sequential",
+            unsubmitted=count,
+            elapsed_seconds=0.0,
+        )
         async def _submit_all() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[str]]:
             """One event loop + one SDK client for the full paced ladder."""
             submitted_local: List[Dict[str, Any]] = []
@@ -1342,6 +1350,20 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
                         "size": size,
                     })
                     batch_accepted += 1
+                    try:
+                        _emit_progress_entry(request,
+                            status="acknowledged",
+                            placed=child_i + 1,
+                            total=count,
+                            symbol=symbol,
+                            submission_mode="sequential",
+                            current_child=child_i + 1,
+                            accepted=1,
+                            unsubmitted=count - (child_i + 1),
+                            elapsed_seconds=max(0.0, time.monotonic() - t0_ladder),
+                        )
+                    except Exception:
+                        pass
                 else:
                     if batch_submitted:
                         batches_local.append({
@@ -1361,6 +1383,14 @@ def _ladder(request: Dict[str, Any]) -> CanonicalResponse:
 
         ids = [str(child["order_id"]) for child in submitted_children]
         submitted = sum((Decimal(str(child["size"])) for child in submitted_children), Decimal(0))
+        _emit_progress_entry(request,
+            status="complete", placed=len(ids), total=count,
+            symbol=symbol,
+            submission_mode="sequential",
+            accepted=len(ids),
+            elapsed_seconds=max(0.0, time.monotonic() - t0_ladder),
+            milestone=True,
+        )
         verified = False
         if len(submitted_children) == count and stop_reason is None:
             try:

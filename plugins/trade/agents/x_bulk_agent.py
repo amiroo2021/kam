@@ -2075,12 +2075,22 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
     child_batches = _chunk_list(children, LADDER_BATCH_SIZE)
     batch_plan = [{"index": i, "size": len(batch)} for i, batch in enumerate(action_batches)]
     batches: list[Dict[str, Any]] = []
+    t0 = time.monotonic()
+    total_batches = len(action_batches)
+    placed_so_far = 0
     accepted_actions = 0
     accepted_volume = Decimal("0")
     accepted_order_ids: list[Any] = []
     first_error: Optional[str] = None
     rate_limited = False
     last_payload: Any = None
+    _emit_progress_entry(request,
+        status="submitting", placed=0, total=len(children),
+        symbol=symbol,
+        submission_mode="batch",
+        unsubmitted=len(children),
+        elapsed_seconds=0.0,
+    )
 
     for batch_index, (batch_actions, batch_children) in enumerate(zip(action_batches, child_batches)):
         batch_meta: Dict[str, Any] = {
@@ -2153,6 +2163,25 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
             batches.append(batch_meta)
             break
         batches.append(batch_meta)
+        placed_so_far += len(batch_children)
+        try:
+            _emit_progress_entry(request,
+                status="acknowledged",
+                placed=placed_so_far,
+                total=len(children),
+                symbol=symbol,
+                submission_mode="batch",
+                batch=batch_index + 1,
+                total_batches=total_batches,
+                child_start=placed_so_far - len(batch_children) + 1,
+                child_end=placed_so_far,
+                accepted=batch_meta.get("accepted", 0),
+                accepted_volume=str(accepted_volume),
+                unsubmitted=len(children) - placed_so_far,
+                elapsed_seconds=max(0.0, time.monotonic() - t0),
+            )
+        except Exception:
+            pass
         if not batch_meta["ok"]:
             break
         if batch_index + 1 < len(action_batches):
@@ -2246,6 +2275,15 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
             batches=batches,
         )
     except Exception as exc:  # noqa: BLE001
+        _emit_progress_entry(request,
+            status="complete", placed=accepted_actions, total=len(children),
+            symbol=symbol,
+            submission_mode="batch",
+            accepted=accepted_actions,
+            accepted_volume=str(accepted_volume),
+            elapsed_seconds=max(0.0, time.monotonic() - t0),
+            milestone=True,
+        )
         if accepted_actions > 0:
             return _non_retry_safe_ladder_failure(
                 account,
@@ -2257,6 +2295,15 @@ def _ladder(credentials: Mapping[str, str], account: str, request: Mapping[str, 
                 batches=batches,
             )
         raise
+    _emit_progress_entry(request,
+        status="complete", placed=accepted_actions, total=len(children),
+        symbol=symbol,
+        submission_mode="batch",
+        accepted=accepted_actions,
+        accepted_volume=str(accepted_volume),
+        elapsed_seconds=max(0.0, time.monotonic() - t0),
+        milestone=True,
+    )
     data: Dict[str, Any] = {
         "requested": requested,
         "succeeded": accepted_actions,

@@ -5291,6 +5291,13 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     # ------------------------------------------------------------------
     cid = _ladder_cid()
     t0 = time.monotonic()
+    _emit_progress_entry(request,
+        status="submitting", placed=0, total=len(children),
+        symbol=requested_symbol,
+        submission_mode="batch",
+        unsubmitted=len(children),
+        elapsed_seconds=0.0,
+    )
     client_order_indices = _allocate_client_order_indices(len(children))
     market_id_int = int(str(market.get("market_id") or 0))
     batch_records: List[Dict[str, Any]] = []
@@ -5548,6 +5555,25 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             # Always set the batch-level reason to the per-tx outcome
             # (so the canonical ledger tells the user what happened).
             batch_records[-1]["reason"] = outcome_kind.upper()
+
+            chunk_end = start + len(chunk_children)
+            try:
+                _emit_progress_entry(request,
+                    status="acknowledged",
+                    placed=chunk_end,
+                    total=len(children),
+                    symbol=requested_symbol,
+                    submission_mode="batch",
+                    batch=batch_index + 1,
+                    total_batches=len(chunk_starts),
+                    child_start=start + 1,
+                    child_end=chunk_end,
+                    accepted=accepted_count,
+                    unsubmitted=len(children) - chunk_end,
+                    elapsed_seconds=max(0.0, time.monotonic() - t0),
+                )
+            except Exception:
+                pass
 
             # ------------------------------------------------------------------
             # Continue / STOP decision
@@ -6016,6 +6042,14 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
         rejected_child_count=rejected_child_count,
         uncertain_child_count=uncertain_child_count,
         not_attempted_child_count=max(0, requested_count - submitted_batch_children),
+    )
+    _emit_progress_entry(request,
+        status="complete", placed=accepted_child_count, total=requested_count,
+        symbol=requested_symbol,
+        submission_mode="batch",
+        accepted=accepted_child_count,
+        elapsed_seconds=max(0.0, time.monotonic() - t0),
+        milestone=True,
     )
     # Report success only if every child landed. A partial ladder —
     # whether due to a definite stop_reason OR to reconciliation
