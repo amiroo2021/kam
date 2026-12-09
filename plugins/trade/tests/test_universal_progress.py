@@ -528,33 +528,35 @@ class TestDeskRouting:
     """/trade must read TradeDesk agents and /tradespot must read SpotDesk agents."""
 
     def test_wizards_bind_their_own_desk(self):
-        """/trade and /tradespot keep separate desks.
+        """/trade and /tradespot bind separate desks at construction.
 
-        plugins.trade.tests.conftest._isolate_trade_test_state resets
-        tradedesk._default_desk before every test. That makes
-        ``_WIZARD._desk is get_tradedesk()`` order-dependent: the module
-        wizard was bound at import, and the getter returns a new desk
-        after the reset. The production contract is the constructor bind,
-        which this test checks on a fresh wizard, plus the live module
-        wizards remaining on different desk types.
+        Do not read the module-level ``_WIZARD``. Other tests replace it
+        (test_edgex_cancel_group, test_summative_protection_telegram_routing,
+        test_summative_reliability, test_summative_protection_workflow) and
+        conftest._isolate_trade_test_state clears tradedesk._default_desk
+        before every test. Those are test-isolation leaks, not production
+        routing. This test uses fresh wizards only.
         """
-        from plugins.trade import wizard as perp_wizard
-        from plugins.trade import tradespot_wizard as spot_wizard
+        from plugins.trade.wizard import TradeWizard
+        from plugins.trade.tradespot_wizard import TradeSpotWizard
+        from plugins.trade.tradedesk import TradeDesk, get_tradedesk
+        from plugins.trade.spotdesk import SpotDesk, get_spotdesk
         from plugins.trade.progress_dispatcher import _read_capability
 
-        assert type(perp_wizard._WIZARD._desk).__name__ == "TradeDesk"
-        assert type(spot_wizard._WIZARD._desk).__name__ == "SpotDesk"
-        assert perp_wizard._WIZARD._desk is not spot_wizard._WIZARD._desk
+        perp = TradeWizard()
+        spot = TradeSpotWizard()
+        assert isinstance(perp._desk, TradeDesk)
+        assert isinstance(spot._desk, SpotDesk)
+        assert perp._desk is get_tradedesk()
+        assert spot._desk is get_spotdesk()
+        assert perp._desk is not spot._desk
 
-        fresh_perp = perp_wizard.TradeWizard()
-        fresh_spot = spot_wizard.TradeSpotWizard()
-        assert fresh_perp._desk is perp_wizard.get_tradedesk()
-        assert fresh_spot._desk is spot_wizard.get_spotdesk()
-        assert fresh_perp._desk is not fresh_spot._desk
+        class _Wrap:
+            def __init__(self, desk):
+                self._desk = desk
 
-        perp_mode, _ = _read_capability(perp_wizard._WIZARD, "azverse")
-        assert perp_mode == "sequential"
-        assert _read_capability(spot_wizard._WIZARD, "azverse") == (None, None)
+        assert _read_capability(_Wrap(perp._desk), "azverse")[0] == "sequential"
+        assert _read_capability(_Wrap(spot._desk), "azverse") == (None, None)
 
 
 class TestTelegramEditFailuresNeverAffectExecution:
