@@ -114,6 +114,22 @@ _APEX_PRICE_FIELD_CANDIDATES: Tuple[str, ...] = (
     "price",
 )
 
+# ── universal progress capability (Phase B) ──
+AGENT_LADDER_PROGRESS_MODE = "batch"
+AGENT_LADDER_VERIFY_MODE = "ack"
+
+
+def _emit_progress_entry(request: Dict[str, Any], **payload: Any) -> None:
+    """Safe emit into the shared progress contract.  Never raises."""
+    cb = request.get("on_progress")
+    if not callable(cb):
+        return
+    try:
+        cb(payload)
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------------------
 # Module-level public surface (TradeDesk contract)
 # ---------------------------------------------------------------------------
@@ -4362,6 +4378,7 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             )
             _per_child_taker_fee_rate = _contract_acct.get("takerFeeRate") or "0.0005"
             _per_child_maker_fee_rate = _contract_acct.get("makerFeeRate") or "0.0002"
+            t0 = time.monotonic()
             for chunk_start in range(0, len(children), _APEX_LADDER_BATCH_SIZE):
                 chunk = children[chunk_start: chunk_start + _APEX_LADDER_BATCH_SIZE]
                 models = [_ApexLadderOrder(
@@ -4409,6 +4426,22 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                     "ok": accepted_in_batch == len(chunk) and len(batch_rows) == len(chunk),
                     "response_count": len(batch_rows),
                 })
+                _emit_progress_entry(
+                    request,
+                    status="acknowledged",
+                    placed=min(chunk_start + len(chunk), len(children)),
+                    total=order_count,
+                    symbol=symbol,
+                    submission_mode="batch",
+                    batch=chunk_start // _APEX_LADDER_BATCH_SIZE + 1,
+                    total_batches=(len(children) + _APEX_LADDER_BATCH_SIZE - 1) // _APEX_LADDER_BATCH_SIZE,
+                    child_start=chunk_start + 1,
+                    child_end=min(chunk_start + _APEX_LADDER_BATCH_SIZE, len(children)),
+                    accepted=accepted_in_batch,
+                    unsubmitted=order_count - min(chunk_start + len(chunk), len(children)),
+                    accepted_volume=str(_format_decimal(Decimal("0"))),  # Apex doesn't report per-child volume
+                    elapsed_seconds=max(0.0, time.monotonic() - t0),
+                )
     except Exception as exc:  # noqa: BLE001
         ladder = CanonicalLadderResult(
             symbol=symbol, side=requested_side, distribution=distribution,

@@ -198,6 +198,21 @@ _pacifica_rate_limit: Dict[str, Any] = {}
 _pacifica_credit_spends: deque = deque()
 
 
+# ── universal progress capability (Phase B) ──
+AGENT_LADDER_PROGRESS_MODE = "batch"
+AGENT_LADDER_VERIFY_MODE = "accepted"  # _ladder_verify_children confirms by client id
+
+def _emit_progress_entry(request: Dict[str, Any], **payload: Any) -> None:
+    """Safe emit into the shared progress contract.  Never raises."""
+    cb = request.get("on_progress")
+    if not callable(cb):
+        return
+    try:
+        cb(payload)
+    except Exception:
+        pass
+
+
 def reset_pacifica_rate_limit_state() -> None:
     """Test helper: drop captured headers and the local rolling window."""
     _pacifica_rate_limit.clear()
@@ -2388,6 +2403,16 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     accepted_order_ids: List[int] = []
     request_count = 0
     rate_limit_seen = False
+    t0 = time.monotonic()
+    # pre-building already done; first frame for capability-aware callers
+    _emit_progress_entry(
+        request,
+        status="building", placed=0, total=order_count,
+        symbol=requested_symbol, unsubmitted=order_count,
+        target_volume=str(_format_market_value(total_volume, lot_size)),
+        submission_mode=submission_mode,
+        elapsed_seconds=0.0,
+    )
     if submission_mode == "sequential":
         for index, child in enumerate(children):
             if index:
@@ -2437,6 +2462,20 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
                     pacifica_batch_commit_need(len(chunk)),
                 )
             rate_limit_seen |= rate_limited
+            _emit_progress_entry(
+                request,
+                status="submitting", placed=min(start + len(chunk), kept_count), total=order_count,
+                symbol=requested_symbol,
+                submission_mode="batch",
+                batch=start // batch_size + 1,
+                total_batches=(kept_count + batch_size - 1) // batch_size if batch_size else 0,
+                child_start=start + 1, child_end=min(start + batch_size, kept_count),
+                accepted=sum(1 for r in rows if r.get("outcome") == "accepted"),
+                rejected=sum(1 for r in rows if r.get("outcome") == "rejected"),
+                unsubmitted=order_count - min(start + len(chunk), kept_count),
+                target_volume=str(_format_market_value(total_volume, lot_size)),
+                elapsed_seconds=max(0.0, time.monotonic() - t0),
+            )
             halt = preflight_failed or rate_limited
             halt_reason = None
             if preflight_failed:
@@ -2555,6 +2594,21 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     partial = status == "partial_success"
     submitted_order_count = accepted_child_count
     _ladder_log_outcomes(creds["account"], requested_symbol, batches)
+
+    _emit_progress_entry(
+        request,
+        status="verified" if verified else "partial verification",
+        placed=accepted_child_count, total=order_count,
+        symbol=requested_symbol,
+        submission_mode=submission_mode,
+        accepted=accepted_child_count, rejected=rejected_count,
+        unknown=uncertain_count, unsubmitted=not_attempted_count,
+        accepted_volume=str(_format_market_value(submitted_volume, lot_size)),
+        target_volume=str(_format_market_value(total_volume, lot_size)),
+        confirm_label="Accepted volume",
+        elapsed_seconds=max(0.0, time.monotonic() - t0),
+        milestone=True,
+    )
 
     ladder_result = CanonicalLadderResult(
         symbol=requested_symbol, side=requested_side, distribution=distribution,

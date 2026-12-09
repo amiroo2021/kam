@@ -98,6 +98,20 @@ _PERP_MARKET_CANDIDATES_TTL_SECONDS = 60.0
 # 40-char hex string. We don't strictly validate the checksum — the API
 # will reject mismatches. We do require the 0x prefix and 40 hex chars.
 _WALLET_HEX_PATTERN = re.compile(r"^0x[a-fA-F0-9]{40}$")
+# ── universal progress capability (Phase B) ──
+AGENT_LADDER_PROGRESS_MODE = "sequential"
+AGENT_LADDER_VERIFY_MODE = "ack"
+
+
+def _emit_progress_entry(request: Dict[str, Any], **payload: Any) -> None:
+    """Safe emit into the shared progress contract.  Never raises."""
+    cb = request.get("on_progress")
+    if not callable(cb):
+        return
+    try:
+        cb(payload)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -639,7 +653,7 @@ def _fetch_perp_market_candidates() -> List[Dict[str, Any]]:
 
 def _normalize_hyperliquid_market(candidate: Dict[str, Any]) -> Dict[str, Any]:
     """Normalize a single Hyperliquid perp-market candidate to the
-    shared normalized schema.
+    Fibo common schema.
 
     Only ``instrument`` is required; the rest may be ``None`` if
     the upstream payload doesn't supply them. The HL
@@ -651,7 +665,7 @@ def _normalize_hyperliquid_market(candidate: Dict[str, Any]) -> Dict[str, Any]:
 
     Phase 2.4.1: the Hyperliquid ``/info metaAndAssetCtxs`` payload
     also returns spot markets via the ``cash`` dex. Those are
-    spot/cash instruments and MUST NOT be exposed to the
+    spot/cash instruments and MUST NOT be exposed to Fibo's
     GoldenFibo (which targets perpetuals only). Entries with
     ``route_symbol`` starting with ``cash:`` are filtered out by
     the caller; this function additionally tags each remaining
@@ -670,7 +684,7 @@ def _normalize_hyperliquid_market(candidate: Dict[str, Any]) -> Dict[str, Any]:
         return {"instrument": ""}
     # Phase 2.4.1 safety filter: spot markets live under the
     # ``cash`` dex namespace. ``resolve_instrument`` for those
-    # would succeed but the write paths target perpetuals
+    # would succeed but the Fibo write paths target perpetuals
     # only. Drop them at the normalize step so the picker never
     # offers them.
     if instrument.startswith("cash:"):
@@ -708,8 +722,8 @@ def _execute_list_instruments(
 ) -> CanonicalResponse:
     """Phase 2.4: read-only catalog enumeration for Hyperliquid.
 
-    Returns the normalized schema (see
-    the shared instrument discovery layer) inside
+    Returns the normalized Fibo schema (see
+    ``plugins/trade/fibo/discovery.py``) inside
     ``data["instruments"]``. Each record carries at minimum the
     venue-native ``instrument`` id (the route_symbol used by the
     existing write paths). Mark price is attached when present on
@@ -1656,6 +1670,7 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     requested_symbol = str(request.get("symbol") or "").strip()
     requested_side = str(request.get("side") or "").strip().lower()
     distribution = str(request.get("distribution") or "").strip().lower()
+    t0 = time.monotonic()
     requested_order_count_raw = request.get("order_count")
     requested_volume_text = str(request.get("total_volume") or "").strip()
     start_price_text = str(request.get("start_price") or "").strip()
@@ -1847,6 +1862,14 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
     child_order_ids: List[int] = []
     accepted_total = 0
     batch_count = 0
+    _emit_progress_entry(
+        request,
+        status="submitting", placed=0, total=len(final_requests),
+        symbol=requested_symbol,
+        submission_mode="sequential",
+        unsubmitted=len(final_requests),
+        elapsed_seconds=max(0.0, time.monotonic() - t0),
+    )
     for batch_index, start in enumerate(range(0, len(final_requests), CANCEL_BATCH_SIZE), start=1):
         chunk = [_client_ladder_request(request) for request in final_requests[start : start + CANCEL_BATCH_SIZE]]
         try:
@@ -1917,6 +1940,17 @@ def _execute_ladder(account: str, request: Dict[str, Any]) -> CanonicalResponse:
             }
         )
         batch_count = batch_index
+
+        _emit_progress_entry(
+            request,
+            status="acknowledged", placed=min(start + len(chunk), len(final_requests)),
+            total=len(final_requests), symbol=requested_symbol,
+            submission_mode="sequential",
+            current_child=min(start + len(chunk), len(final_requests)),
+            accepted=accepted_total,
+            unsubmitted=len(final_requests) - min(start + len(chunk), len(final_requests)),
+            elapsed_seconds=max(0.0, time.monotonic() - t0),
+        )
 
     verified, verified_count, verified_oids = _verify_ladder_submission(wallet, candidate, requested_side, final_requests, submission_records)
     if not verified:

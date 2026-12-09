@@ -66,6 +66,22 @@ _WALLET_PATTERN = re.compile(r"^(0x|0X)?[0-9a-fA-F]{40}$")
 _HTTP_LOGGER = logging.getLogger("plugins.trade.agents.x_arcus_agent.http")
 _HTTP_LOGGER.addHandler(logging.NullHandler())
 
+# ── universal progress capability (Phase B) ──
+AGENT_LADDER_PROGRESS_MODE = "batch"
+AGENT_LADDER_VERIFY_MODE = "accepted"
+
+
+def _emit_progress_entry(request: Dict[str, Any], **payload: Any) -> None:
+    """Safe emit into the shared progress contract.  Never raises."""
+    cb = request.get("on_progress")
+    if not callable(cb):
+        return
+    try:
+        cb(payload)
+    except Exception:
+        pass
+
+
 
 def _safe_fingerprint(value: Any) -> str:
     text = str(value or "").strip()
@@ -1854,6 +1870,7 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     accepted_child_count = 0
     child_order_ids: List[int] = []
     batches: List[Dict[str, Any]] = []
+    t0 = time.monotonic()
     try:
         for chunk_start in range(0, len(children), _ARCUS_BATCH_SIZE):
             chunk = children[chunk_start: chunk_start + _ARCUS_BATCH_SIZE]
@@ -1893,6 +1910,19 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                 "ok": accepted_in_batch == len(chunk),
                 "response_count": len(responses),
             })
+            _emit_progress_entry(
+                request,
+                status="acknowledged", placed=min(chunk_start + _ARCUS_BATCH_SIZE, len(children)),
+                total=order_count, symbol=requested_symbol,
+                submission_mode="batch",
+                batch=chunk_start // _ARCUS_BATCH_SIZE + 1,
+                total_batches=(len(children) + _ARCUS_BATCH_SIZE - 1) // _ARCUS_BATCH_SIZE,
+                child_start=chunk_start + 1,
+                child_end=min(chunk_start + _ARCUS_BATCH_SIZE, len(children)),
+                accepted=accepted_in_batch,
+                unsubmitted=order_count - min(chunk_start + _ARCUS_BATCH_SIZE, len(children)),
+                elapsed_seconds=max(0.0, time.monotonic() - t0),
+            )
     except Exception as exc:
         ladder = CanonicalLadderResult(
             symbol=requested_symbol, side=requested_side, distribution=distribution,

@@ -161,6 +161,22 @@ class _AzverseLimiter:
 
 _LIMITER = _AzverseLimiter()
 
+# ── universal progress capability (Phase B) ──
+AGENT_LADDER_PROGRESS_MODE = "batch"
+AGENT_LADDER_VERIFY_MODE = "accepted"
+
+
+def _emit_progress_entry(request: Dict[str, Any], **payload: Any) -> None:
+    """Safe emit into the shared progress contract.  Never raises."""
+    cb = request.get("on_progress")
+    if not callable(cb):
+        return
+    try:
+        cb(payload)
+    except Exception:
+        pass
+
+
 
 def _hermes_home() -> Path:
     return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser()
@@ -1951,6 +1967,7 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
                 "Ladder exceeds AZverse maxOpenOrders for this market. No children were submitted.",
             )
         exec_id = uuid.uuid4().hex
+        t0 = time.monotonic()
         prepared: List[Dict[str, Any]] = []
         for index, child in enumerate(children):
             cid = _client_order_id(
@@ -1973,6 +1990,14 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
                 "client_ids": [item["clientOrderId"] for item in prepared],
                 "children": prepared,
             }
+        )
+        _emit_progress_entry(
+            request,
+            status="submitting", placed=0, total=order_count,
+            symbol=native,
+            submission_mode="sequential",
+            unsubmitted=order_count,
+            elapsed_seconds=max(0.0, time.monotonic() - t0),
         )
         child_reports = _place_sequential(credentials, prepared, native)
         accepted_ids = [
