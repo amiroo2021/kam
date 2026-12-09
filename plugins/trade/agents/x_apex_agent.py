@@ -4445,7 +4445,6 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
                     child_end=min(chunk_start + _APEX_LADDER_BATCH_SIZE, len(children)),
                     accepted=accepted_in_batch,
                     unsubmitted=order_count - min(chunk_start + len(chunk), len(children)),
-                    accepted_volume=str(_format_decimal(Decimal("0"))),  # Apex doesn't report per-child volume
                     elapsed_seconds=max(0.0, time.monotonic() - t0),
                 )
     except Exception as exc:  # noqa: BLE001

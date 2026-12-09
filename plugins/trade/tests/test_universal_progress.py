@@ -485,6 +485,16 @@ class TestVolumeSemantics:
         })
         assert "Accepted volume: 230.4 X" in text
 
+    def test_missing_volume_is_omitted_not_zero_confirmed(self):
+        from plugins.trade.progress_formatter import ladder_progress_text
+        text = ladder_progress_text({
+            "status": "submitting", "placed": 1, "total": 4, "symbol": "BTC",
+            "submission_mode": "batch",
+        })
+        assert "Confirmed volume" not in text
+        assert "Accepted volume" not in text
+        assert "volume: 0" not in text
+
 
 class TestTelegramEditIsolation:
     """A failing Telegram edit must never interrupt or duplicate execution."""

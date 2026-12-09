@@ -54,8 +54,9 @@ def ladder_progress_text(payload: Optional[Mapping[str, Any]] = None) -> str:
         elif info.get("submitted_volume"):
             vol, label = info["submitted_volume"], "Submitted volume"
         else:
-            vol, label = "0", confirm_label
-        lines.append(f"{label}: {vol} {symbol}")
+            vol, label = None, None
+        if vol is not None:
+            lines.append(f"{label}: {vol} {symbol}")
     else:
         # Fallback when no confirm_label was supplied (e.g. a raw frame): show the
         # genuine volume that is present, with a label that names its real kind.
@@ -67,8 +68,9 @@ def ladder_progress_text(payload: Optional[Mapping[str, Any]] = None) -> str:
         elif info.get("submitted_volume"):
             vol, label = info["submitted_volume"], "Submitted volume"
         else:
-            vol, label = "0", "Confirmed volume"
-        lines.append(f"{label}: {vol} {symbol}")
+            vol, label = None, None
+        if vol is not None:
+            lines.append(f"{label}: {vol} {symbol}")
 
     # ── target volume (requested quantized) ──
     target_volume = info.get("target_volume") or info.get("quantized_total_volume")
