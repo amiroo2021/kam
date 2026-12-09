@@ -28,10 +28,16 @@ import pytest
 # Must import before any agent module touches sockets.
 # The netguard plugin is in the conftest; here we ensure no test accidentally
 # calls a real endpoint.
-os.environ.setdefault("AFTERMATH_DRY_RUN", "1")
-os.environ.setdefault("PACIFICA_DRY_RUN", "1")
-os.environ.setdefault("HYPERLIQUID_DRY_RUN", "1")
-logging.disable(logging.CRITICAL)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_dry_run_env(monkeypatch):
+    """Dry-run flags scoped to each test. No import-time global side effects
+    (a global logging.disable() here leaked into later test modules)."""
+    monkeypatch.setenv("AFTERMATH_DRY_RUN", "1")
+    monkeypatch.setenv("PACIFICA_DRY_RUN", "1")
+    monkeypatch.setenv("HYPERLIQUID_DRY_RUN", "1")
+    yield
 
 
 # ── shared module imports ──────────────────────────────────────────────────
