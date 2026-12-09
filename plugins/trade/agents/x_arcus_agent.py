@@ -1871,6 +1871,12 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
     child_order_ids: List[int] = []
     batches: List[Dict[str, Any]] = []
     t0 = time.monotonic()
+    _emit_progress_entry(
+        request,
+        status="submitting", placed=0, total=order_count,
+        symbol=requested_symbol, submission_mode="batch",
+        unsubmitted=order_count, elapsed_seconds=0.0,
+    )
     try:
         for chunk_start in range(0, len(children), _ARCUS_BATCH_SIZE):
             chunk = children[chunk_start: chunk_start + _ARCUS_BATCH_SIZE]
@@ -1945,6 +1951,14 @@ def _execute_ladder(request: Dict[str, Any]) -> CanonicalResponse:
             ladder=ladder,
         )
 
+    _emit_progress_entry(
+        request,
+        status="complete", placed=accepted_child_count, total=order_count,
+        symbol=requested_symbol, submission_mode="batch",
+        accepted=accepted_child_count,
+        unsubmitted=max(0, order_count - accepted_child_count),
+        elapsed_seconds=max(0.0, time.monotonic() - t0), milestone=True,
+    )
     verified = accepted_child_count == kept_count
     status = "success" if verified else "partial"
     ladder = CanonicalLadderResult(
