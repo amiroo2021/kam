@@ -320,9 +320,12 @@ def build_request(
     reports one, the native ticket.  A multi-ticket position is addressed by
     its full ticket list so the venue can act on every leg.
     """
+    import uuid
     operation = agent_operation(plan.operation)
     request: Dict[str, Any] = {
         "operation": operation,
+        "desk": "perp",
+        "operation_id": uuid.uuid5(uuid.UUID(plan.preview_id), target.identity).hex,
         "exchange": target.exchange,
         "account": target.account,
         # The WRITE symbol is the one the venue's set_tp/set_sl handler
@@ -694,7 +697,7 @@ def run_protection_job(
                 )
             )
             continue
-        safe.append(current)
+        safe.append(planned)  # Fresh read verifies eligibility, not new write parameters.
 
     if not safe:
         # Say WHY nothing was written.  "changed" was wrong for a position

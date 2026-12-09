@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
 
 from plugins.trade.canonical import CanonicalInstrument, make_success
 
+from plugins.trade.tests.web_confirmation import confirm_management
 from fastapi.testclient import TestClient
 
 
@@ -459,10 +460,10 @@ class WebTrade2Phase2Tests(unittest.TestCase):
         # first execute succeeds (DRY_RUN)
         r2 = client.post("/api/trade/execute", json={"preview_id": pid}, headers=_hdr(csrf))
         self.assertEqual(r2.status_code, 200, r2.text)
-        # second execute on same pid: PREVIEW_CONSUMED
+        # Replay retrieves the same receipt; it cannot dispatch again.
         r3 = client.post("/api/trade/execute", json={"preview_id": pid}, headers=_hdr(csrf))
-        self.assertEqual(r3.status_code, 400)
-        self.assertEqual(r3.json().get("error", {}).get("code"), "PREVIEW_CONSUMED")
+        self.assertEqual(r3.status_code, r2.status_code)
+        self.assertEqual(r3.json(), r2.json())
 
     # ---- 12. replay rejected (signature / length) ---------------------
 
@@ -782,10 +783,10 @@ class WebTrade2Phase2Tests(unittest.TestCase):
         )
         pid = r.json()["preview_id"]
         # Two execute calls; agent must only see one
-        client.post("/api/trade/execute", json={"preview_id": pid}, headers=_hdr(csrf))
-        # second execute must be PREVIEW_CONSUMED
+        first = client.post("/api/trade/execute", json={"preview_id": pid}, headers=_hdr(csrf))
+        # Second execute retrieves the partial receipt.
         r2 = client.post("/api/trade/execute", json={"preview_id": pid}, headers=_hdr(csrf))
-        self.assertEqual(r2.json().get("error", {}).get("code"), "PREVIEW_CONSUMED")
+        self.assertEqual(r2.json(), first.json())
         # exactly one ladder write to the agent
         writes = [c for c in partial.calls if c.get("operation") == "ladder"]
         self.assertEqual(len(writes), 1)
@@ -796,7 +797,7 @@ class WebTrade2Phase2Tests(unittest.TestCase):
         app, desk, _, _ = _build_app()
         client = TestClient(app)
         csrf = _login(client)
-        r = client.post("/api/position/set_tp", json={"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "price": "110"}, headers=_hdr(csrf))
+        r = confirm_management(client, "/api/position/set_tp", json={"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "price": "110"}, headers=_hdr(csrf))
         self.assertEqual(r.status_code, 200, r.text)
         out = r.json()
         self.assertEqual(out.get("status"), "DRY_RUN")
@@ -807,7 +808,7 @@ class WebTrade2Phase2Tests(unittest.TestCase):
         app, desk, _, _ = _build_app()
         client = TestClient(app)
         csrf = _login(client)
-        r = client.post("/api/position/set_sl", json={"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "price": "90"}, headers=_hdr(csrf))
+        r = confirm_management(client, "/api/position/set_sl", json={"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "price": "90"}, headers=_hdr(csrf))
         self.assertEqual(r.status_code, 200)
         out = r.json()
         self.assertEqual(out.get("status"), "DRY_RUN")
@@ -818,7 +819,7 @@ class WebTrade2Phase2Tests(unittest.TestCase):
         app, desk, _, _ = _build_app()
         client = TestClient(app)
         csrf = _login(client)
-        r = client.post("/api/position/close", json={"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC"}, headers=_hdr(csrf))
+        r = confirm_management(client, "/api/position/close", json={"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC"}, headers=_hdr(csrf))
         self.assertEqual(r.status_code, 200)
         out = r.json()
         self.assertEqual(out.get("status"), "DRY_RUN")
@@ -829,7 +830,7 @@ class WebTrade2Phase2Tests(unittest.TestCase):
         app, desk, _, _ = _build_app()
         client = TestClient(app)
         csrf = _login(client)
-        r = client.post("/api/orders/cancel_group", json={"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "side": "buy", "order_type": "limit"}, headers=_hdr(csrf))
+        r = confirm_management(client, "/api/orders/cancel_group", json={"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "side": "buy", "order_type": "limit"}, headers=_hdr(csrf))
         self.assertEqual(r.status_code, 200)
         out = r.json()
         self.assertEqual(out.get("status"), "DRY_RUN")
@@ -867,7 +868,7 @@ class WebTrade2Phase2Tests(unittest.TestCase):
             ("/api/position/close", {"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "side": "BUY"}, "close_position"),
         ]
         for path, payload, op in cases:
-            r = client.post(path, json=payload, headers=_hdr(csrf))
+            r = confirm_management(client, path, json=payload, headers=_hdr(csrf))
             self.assertEqual(r.status_code, 200, r.text)
             out = r.json()
             self.assertEqual(out.get("status"), "DRY_RUN")
@@ -880,7 +881,7 @@ class WebTrade2Phase2Tests(unittest.TestCase):
         app, desk, _, _ = _build_app()
         client = TestClient(app)
         csrf = _login(client)
-        r = client.post(
+        r = confirm_management(client,
             "/api/position/set_tp",
             json={"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "price": "110"},
             headers=_hdr(csrf),
@@ -954,7 +955,7 @@ class WebTrade2Phase2Tests(unittest.TestCase):
             ("/api/position/close", {"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "side": "buy"}),
             ("/api/orders/cancel_group", {"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "side": "buy", "order_type": "limit", "order_ids": ["a", "b"]}),
         ]:
-            r = client.post(path, json=payload, headers=_hdr(csrf))
+            r = confirm_management(client, path, json=payload, headers=_hdr(csrf))
             self.assertEqual(r.status_code, 200, f"{path}: {r.text}")
             self.assertEqual(r.json().get("status"), "DRY_RUN")
 
@@ -1113,7 +1114,7 @@ class HedgingHTTPMutationDesk(HedgingPositionDesk):
         client = TestClient(app)
         csrf = _login(client)
         for side in ("BUY", "SELL"):
-            r = client.post(
+            r = confirm_management(client,
                 "/api/position/set_tp",
                 json={"exchange": "hedgedvenue", "account": "LITE7486706HEDGE",
                       "symbol": "BTCUSD", "side": side, "price": "70000"},
@@ -1139,7 +1140,7 @@ class HedgingHTTPMutationDesk(HedgingPositionDesk):
         client = TestClient(app)
         csrf = _login(client)
         for side in ("BUY", "SELL"):
-            r = client.post(
+            r = confirm_management(client,
                 "/api/position/set_sl",
                 json={"exchange": "hedgedvenue", "account": "LITE7486706HEDGE",
                       "symbol": "BTCUSD", "side": side, "price": "70000"},
@@ -1164,7 +1165,7 @@ class HedgingHTTPMutationDesk(HedgingPositionDesk):
         client = TestClient(app)
         csrf = _login(client)
         for side in ("BUY", "SELL"):
-            r = client.post(
+            r = confirm_management(client,
                 "/api/position/close",
                 json={"exchange": "hedgedvenue", "account": "LITE7486706HEDGE",
                       "symbol": "BTCUSD", "side": side},
@@ -1427,7 +1428,7 @@ class HedgingHTTPMutationDesk(HedgingPositionDesk):
         client = TestClient(app)
         csrf = _login(client)
         # /api/orders/cancel_group with order_ids list of 1 must route via cancel_order_group (existing endpoint), still server-validated
-        r = client.post("/api/orders/cancel_group", json={"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "side": "buy", "order_ids": ["ord-1"]}, headers=_hdr(csrf))
+        r = confirm_management(client, "/api/orders/cancel_group", json={"exchange": "hyperliquid", "account": "fibo", "symbol": "BTC", "side": "buy", "order_ids": ["ord-1"]}, headers=_hdr(csrf))
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json().get("status"), "DRY_RUN")
         writes = [c for c in desk.calls if c.get("operation") in {"cancel_order", "cancel_order_group"}]

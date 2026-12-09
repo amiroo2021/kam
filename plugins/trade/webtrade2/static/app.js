@@ -103,9 +103,13 @@
   async function api(path, options = {}) {
     const headers = Object.assign({ 'Accept': 'application/json' }, options.headers || {});
     if (state.csrf) headers['X-CSRF-Token'] = state.csrf;
-    const res = await fetch(path, Object.assign({ credentials: 'same-origin', headers }, options));
-    if (!res.ok) throw new Error(`${path} ${res.status}`);
-    return res.json();
+    const res = await fetch(path, Object.assign({ credentials: 'same-origin' }, options, { headers }));
+    const result = await res.json();
+    if (!res.ok) {
+      if (path === '/api/trade/execute' && result?.error && res.status < 500) return result;
+      throw new Error(result?.error?.message || `${path} ${res.status}`);
+    }
+    return result;
   }
 
   function showLogin(show, msg = '') {
@@ -1044,12 +1048,14 @@
     if (e.target?.hasAttribute?.('data-result-dismiss')) hideResult();
   });
 
-  function contextRows() {
+  function contextRows(preview) {
+    const req = preview.request || preview;
     return [
-      { label: 'Exchange', value: fmt(state.exchange) || '—' },
-      { label: 'Account', value: fmt(state.account) || '—' },
-      { label: 'Market Type', value: fmt(state.marketType) || 'futures' },
-      { label: 'Instrument', value: fmt(state.market?.symbol || $('#instrument')?.value) || '—' },
+      { label: 'Exchange', value: fmt(req.exchange) },
+      { label: 'Account', value: fmt(req.account) },
+      { label: 'Market Type', value: fmt(req.market_type || 'futures') },
+      { label: 'Instrument', value: fmt(req.native_symbol || req.symbol) },
+      { label: 'Mode', value: preview.dry_run ? 'DRY RUN' : 'LIVE' },
     ];
   }
 
@@ -1234,7 +1240,7 @@
     });
     showModal(
       'CONFIRM ORDER',
-      contextRows(),
+      contextRows(body),
       `<div class="ctx-row"><span class="ctx-lbl">Side</span><span class="ctx-val">${body.side.toUpperCase()}</span></div>
        <div><span class="ctx-lbl">Order Type</span><span class="ctx-val">LIMIT</span></div>
        <div class="ctx-row"><span class="ctx-lbl">Final Price</span><span class="ctx-val">${fmt(body.final_price)}</span></div>
@@ -1244,10 +1250,7 @@
        <div class="muted">${summary}</div>`,
       async () => {
         try {
-          const r = await api('/api/trade/execute', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ preview_id: body.preview_id }),
-          });
+          const r = await executeManagement(body);
           activeOrderPreview = null;
           $('#orderPreview').hidden = true;
           clearPreviewCountdown();
@@ -1303,7 +1306,7 @@
     if (!state.dryRun) {
       showModal(
         'CONFIRM LADDER (BLOCKED)',
-        contextRows().concat([
+        contextRows(body).concat([
           { label: 'Side', value: body.side.toUpperCase() },
           { label: 'Distribution', value: body.distribution },
           { label: 'Start', value: fmt(body.start_price) },
@@ -1328,7 +1331,7 @@
     }
     showModal(
       'CONFIRM LADDER',
-      contextRows().concat([
+      contextRows(body).concat([
         { label: 'Side', value: body.side.toUpperCase() },
         { label: 'Distribution', value: body.distribution },
         { label: 'Start', value: fmt(body.start_price) },
@@ -1341,10 +1344,7 @@
        <table class="modal-children"><thead><tr><th>PRICE</th><th>SIZE</th></tr></thead><tbody>${childrenRows}</tbody></table>`,
       async () => {
         try {
-          const r = await api('/api/trade/execute', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ preview_id: body.preview_id }),
-          });
+          const r = await executeManagement(body);
           activeLadderPreview = null;
           clearPreviewCountdown();
           await loadAccountState();
@@ -1366,71 +1366,103 @@
     return '';
   }
 
+  async function executeManagement(preview) {
+    if (!state.dryRun) window.tradeReceipts?.watch(preview.operation_id);
+    try {
+      return await api('/api/trade/execute', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({preview_id: preview.preview_id})});
+    } catch (err) {
+      return {status: 'UNKNOWN', operation_id: preview.operation_id, message: 'Check status; do not resubmit.'};
+    }
+  }
+
   async function confirmTP(position, newPrice) {
-    showModal('SET TAKE PROFIT', contextRows().concat([
+    if (state.marketType !== "futures") return;
+    const account = state.account, exchange = state.exchange;
+    const preview = await api('/api/position/set_tp', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ exchange: state.exchange, account: state.account, symbol: position.symbol, side: positionSideForRequest(position), price: newPrice }),
+      });
+    if (!preview.preview_id || account !== state.account || exchange !== state.exchange) return;
+    showModal('SET TAKE PROFIT', contextRows(preview).concat([
       { label: 'Position Side', value: fmt(position.side) },
       { label: 'Position Size', value: fmt(position.size) },
       { label: 'Entry', value: fmt(position.entry_price) },
       { label: 'Mark', value: fmt(position.mark) },
       { label: 'New TP', value: fmt(newPrice) },
     ]), '', async () => {
-      const r = await api('/api/position/set_tp', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ exchange: state.exchange, account: state.account, symbol: position.symbol, side: positionSideForRequest(position), price: newPrice }),
-      });
+      if (account !== state.account || exchange !== state.exchange) return false;
+      const r = await executeManagement(preview);
       await loadAccountState();
       return r;
     }, state.dryRun ? 'CONFIRM TP (DRY RUN)' : 'Confirm TP');
   }
 
   async function confirmSL(position, newPrice) {
-    showModal('SET STOP LOSS', contextRows().concat([
+    if (state.marketType !== "futures") return;
+    const account = state.account, exchange = state.exchange;
+    const preview = await api('/api/position/set_sl', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ exchange: state.exchange, account: state.account, symbol: position.symbol, side: positionSideForRequest(position), price: newPrice }),
+      });
+    if (!preview.preview_id || account !== state.account || exchange !== state.exchange) return;
+    showModal('SET STOP LOSS', contextRows(preview).concat([
       { label: 'Position Side', value: fmt(position.side) },
       { label: 'Position Size', value: fmt(position.size) },
       { label: 'Entry', value: fmt(position.entry_price) },
       { label: 'Mark', value: fmt(position.mark) },
       { label: 'New SL', value: fmt(newPrice) },
     ]), '', async () => {
-      const r = await api('/api/position/set_sl', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ exchange: state.exchange, account: state.account, symbol: position.symbol, side: positionSideForRequest(position), price: newPrice }),
-      });
+      if (account !== state.account || exchange !== state.exchange) return false;
+      const r = await executeManagement(preview);
       await loadAccountState();
       return r;
     }, state.dryRun ? 'CONFIRM SL (DRY RUN)' : 'Confirm SL');
   }
 
   async function confirmClose(position) {
-    showModal('CLOSE POSITION', contextRows().concat([
+    if (state.marketType !== "futures") return;
+    const account = state.account, exchange = state.exchange;
+    const preview = await api('/api/position/close', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ exchange: state.exchange, account: state.account, symbol: position.symbol, side: positionSideForRequest(position) }),
+      });
+    if (!preview.preview_id || account !== state.account || exchange !== state.exchange) return;
+    showModal('CLOSE POSITION', contextRows(preview).concat([
       { label: 'Side', value: fmt(position.side) },
       { label: 'Current Size', value: fmt(position.size) },
       { label: 'Mark', value: fmt(position.mark) },
       { label: 'Requested Close', value: 'Full Close' },
     ]), '', async () => {
-      const r = await api('/api/position/close', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ exchange: state.exchange, account: state.account, symbol: position.symbol, side: positionSideForRequest(position) }),
-      });
+      if (account !== state.account || exchange !== state.exchange) return false;
+      const r = await executeManagement(preview);
       await loadAccountState();
       return r;
     }, state.dryRun ? 'CONFIRM CLOSE (DRY RUN)' : 'CONFIRM CLOSE');
   }
 
   async function confirmCancel(order) {
-    showModal('CANCEL ORDER', contextRows().concat([
+    if (state.marketType !== "futures") return;
+    const id = order.order_id || order.id;
+    if (!id) { alert('Missing order ID; cannot cancel this order.'); return; }
+    const account = state.account, exchange = state.exchange;
+    const preview = await api('/api/orders/cancel_group', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          exchange: state.exchange, account: state.account, symbol: order.symbol,
+          side: order.side, order_type: order.order_type || order.classification || 'limit',
+          order_ids: [id],
+        }),
+      });
+    if (!preview.preview_id || account !== state.account || exchange !== state.exchange) return;
+    showModal('CANCEL ORDER', contextRows(preview).concat([
       { label: 'Side', value: fmt(order.side) },
       { label: 'Price', value: fmt(order.price) },
       { label: 'Remaining Size', value: fmt(order.size || order.remaining) },
       { label: 'Order ID', value: fmt(order.order_id || order.id || '') },
     ]), '', async () => {
-      const r = await api('/api/orders/cancel_group', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          exchange: state.exchange, account: state.account, symbol: order.symbol,
-          side: order.side, order_type: order.order_type || order.classification || 'limit',
-          order_ids: order.order_id ? [order.order_id] : undefined,
-        }),
-      });
+      if (account !== state.account || exchange !== state.exchange) return false;
+      const r = await executeManagement(preview);
       await loadAccountState();
       return r;
     }, state.dryRun ? 'CONFIRM CANCEL (DRY RUN)' : 'CONFIRM CANCEL');

@@ -377,6 +377,7 @@ def create_app(
             str(body.get("account") or ""),
             str(body.get("symbol") or ""),
             str(body.get("price") or ""),
+            side=str(body.get("side") or ""),
         )
         return JSONResponse(out, status_code=200 if out.get("success") else 400)
 
@@ -391,6 +392,7 @@ def create_app(
             str(body.get("account") or ""),
             str(body.get("symbol") or ""),
             str(body.get("price") or ""),
+            side=str(body.get("side") or ""),
         )
         return JSONResponse(out, status_code=200 if out.get("success") else 400)
 
@@ -404,6 +406,7 @@ def create_app(
             str(body.get("exchange") or ""),
             str(body.get("account") or ""),
             str(body.get("symbol") or ""),
+            side=str(body.get("side") or ""),
         )
         return JSONResponse(out, status_code=200 if out.get("success") else 400)
 
@@ -467,7 +470,7 @@ def create_app(
             return denied
         body = await _read_json(request)
         out = await run_in_threadpool(svc.execute_preview, str(body.get("preview_id") or ""))
-        return JSONResponse(out, status_code=200 if out.get("success") else 400)
+        return JSONResponse(out, status_code=202 if out.get("status") in {"PENDING", "UNKNOWN"} else 200 if out.get("success") else 400)
 
     return app
 

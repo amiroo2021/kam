@@ -18,23 +18,30 @@ def _wizard(desk):
     return wizard
 
 
-def test_double_confirm_reuses_the_preview_operation_id(tmp_path, monkeypatch):
-    _allow_local_socket(monkeypatch)
-    desk = Desk()
-    backend = TradeBackend(perp=desk, root=tmp_path)
+def _start_enabled(desk, root, monkeypatch):
+    from plugins.trade import execution_owner
+    monkeypatch.setattr(execution_owner, 'owner_path', lambda: root / 'owner.json')
+    backend = TradeBackend(perp=desk, root=root, fence_check=lambda: True)
+    import sys
+    guard = next(m for n, m in sys.modules.items() if n.endswith('conftest') and hasattr(m, '_is_loopback'))
+    monkeypatch.setattr(guard, '_is_loopback', lambda address: address == str(backend.socket_path))
     backend.start()
+    backend.acquire_execution()
+    backend.enable_live_writes()
+    return backend
+
+
+def test_double_confirm_reuses_the_preview_operation_id(tmp_path, monkeypatch):
+    desk = Desk()
+    backend = _start_enabled(desk, tmp_path, monkeypatch)
     try:
         client = SocketTradeClient(backend.socket_path, backend.token_path)
         wizard = _wizard(client)
-        wizard._render_new_order_confirm(("chat",))
-        first = wizard._state_for(("chat",)).order["operation_id"]
-        wizard._handle_new_order_confirm(("chat",), "confirm")
-        wizard._state_for(("chat",)).order["operation_id"] = first
-        wizard._state_for(("chat",)).order["preview_fingerprint"] = confirmation_fingerprint({
-            "operation": "new_order", "exchange": "demo", "account": "a1", "symbol": "BTC",
-            "side": "buy", "order_type": "limit", "volume": "1", "price": "10",
-        })
-        wizard._handle_new_order_confirm(("chat",), "confirm")
+        key = ("chat",)
+        button = wizard._render_new_order_confirm(key).buttons[0][0]['callback_data']
+        first = wizard._state_for(key).order["operation_id"]
+        wizard.handle_callback(key, button)
+        wizard.handle_callback(key, button)
         assert len(desk.calls) == 1
         assert client.status(first)["state"] == "complete"
     finally:
@@ -43,12 +50,12 @@ def test_double_confirm_reuses_the_preview_operation_id(tmp_path, monkeypatch):
 
 def test_changed_parameters_do_not_execute_the_old_preview():
     wizard = _wizard(Desk())
-    wizard._render_new_order_confirm(("chat",))
+    button = wizard._render_new_order_confirm(("chat",)).buttons[0][0]["callback_data"]
     old = wizard._state_for(("chat",)).order["operation_id"]
     wizard._state_for(("chat",)).order["price"] = "11"
-    screen = wizard._handle_new_order_confirm(("chat",), "confirm")
+    screen = wizard.handle_callback(("chat",), button)
     assert screen.state == "new_order_confirm"
-    assert wizard._state_for(("chat",)).order["operation_id"] != old
+    assert wizard._state_for(("chat",)).order["operation_id"] == old
     assert wizard._desk.calls == []
 
 
@@ -63,7 +70,6 @@ def test_a_new_preview_gets_a_new_id_after_completion():
 
 
 def test_concurrent_confirms_execute_once(tmp_path, monkeypatch):
-    _allow_local_socket(monkeypatch)
     started = threading.Event()
     release = threading.Event()
 
@@ -74,16 +80,15 @@ def test_concurrent_confirms_execute_once(tmp_path, monkeypatch):
             return super().execute(request)
 
     desk = Waiting()
-    backend = TradeBackend(perp=desk, root=tmp_path)
-    backend.start()
+    backend = _start_enabled(desk, tmp_path, monkeypatch)
     try:
         wizard = _wizard(SocketTradeClient(backend.socket_path, backend.token_path))
-        wizard._render_new_order_confirm(("chat",))
+        button = wizard._render_new_order_confirm(("chat",)).buttons[0][0]["callback_data"]
         errors = []
 
         def click():
             try:
-                wizard._handle_new_order_confirm(("chat",), "confirm")
+                wizard.handle_callback(("chat",), button)
             except Exception as exc:
                 errors.append(exc)
 
@@ -102,7 +107,6 @@ def test_concurrent_confirms_execute_once(tmp_path, monkeypatch):
 
 
 def test_timeout_reuses_the_preview_id(tmp_path, monkeypatch):
-    _allow_local_socket(monkeypatch)
     started = threading.Event()
     release = threading.Event()
 
@@ -113,18 +117,24 @@ def test_timeout_reuses_the_preview_id(tmp_path, monkeypatch):
             return super().execute(request)
 
     desk = Waiting()
-    backend = TradeBackend(perp=desk, root=tmp_path)
-    backend.start()
+    backend = _start_enabled(desk, tmp_path, monkeypatch)
     try:
         client = SocketTradeClient(backend.socket_path, backend.token_path, timeout_s=0.05)
         wizard = _wizard(client)
-        wizard._render_new_order_confirm(("chat",))
+        button = wizard._render_new_order_confirm(("chat",)).buttons[0][0]["callback_data"]
         operation_id = wizard._state_for(("chat",)).order["operation_id"]
-        pending = wizard._handle_new_order_confirm(("chat",), "confirm")
+        pending = wizard.handle_callback(("chat",), button)
         assert started.wait(timeout=1)
-        assert pending.state == "new_order_result" or client.status(operation_id)["operation_id"] == operation_id
+        assert "PENDING" in pending.text and operation_id in pending.text
+        assert wizard._state_for(("chat",)).order["operation_id"] == operation_id
         release.set()
+        import time
+        until = time.monotonic() + 2
+        while client.status(operation_id)["state"] == "running" and time.monotonic() < until:
+            time.sleep(.01)
         row = client.status(operation_id)
+        checked = wizard.handle_callback(("chat",), pending.buttons[0][0]["callback_data"])
+        assert "COMPLETE" in checked.text and operation_id in checked.text
         assert row["operation_id"] == operation_id
         assert len(desk.calls) == 1
     finally:

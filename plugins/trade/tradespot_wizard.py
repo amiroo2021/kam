@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple, cast
 from .canonical import CanonicalResponse
 from .spotdesk import SpotDesk, get_spotdesk
 from .trade_client import frontend_client
-from .confirmation import apply_confirmation
+from .confirmation import bind_preview, claim_preview, pending_receipt
 from .wizard import _account_option_parts, _button_row, _render_error_lines
 
 logger = logging.getLogger(__name__)
@@ -272,6 +272,7 @@ class SpotWizardState:
     order_side: Optional[str] = None
     order_quantity: Optional[str] = None
     order_limit_price: Optional[str] = None
+    write_preview: dict = field(default_factory=dict)
     confirm_token: Optional[str] = None
     confirm_consumed: bool = False
     last_submit_screen: Optional["Screen"] = None
@@ -336,6 +337,13 @@ class TradeSpotWizard:
     def handle_callback(self, chat_key: Tuple[Any, ...], callback_suffix: str) -> Screen:
         suffix = (callback_suffix or "").strip()
         state = self._state_for(chat_key)
+        if suffix.startswith("receipt:"):
+            from .confirmation import read_receipt
+            ident = suffix.removeprefix("receipt:")
+            row = read_receipt(self._desk, ident) if (ident and state.write_preview.get("submitted") and
+                                                     ident == state.write_preview.get("operation_id")) else None
+            return Screen((row or {}).get("message", "Status unavailable. Do not resubmit."),
+                          [[_button_row("Check status", suffix)], [_button_row(*BUTTON_BACK)]], state.state)
         if suffix in {"close", "exit"}:
             self.reset(chat_key)
             return Screen("Spot trading closed.", [], "closed")
@@ -828,6 +836,69 @@ class TradeSpotWizard:
         )
         return Screen(body, [[_button_row(*BUTTON_BACK), _button_row(*BUTTON_CLOSE)]], "ladder_result")
 
+    @staticmethod
+    def _ladder_fields(state, plan, fresh, side):
+        # Build the FINAL precomputed children for the agent.
+        children_payload = []
+        execution_id = state.ladder_execution_id or "lad00000"
+        for idx, child in enumerate(plan.get("children") or []):
+            children_payload.append({
+                "instrument": fresh,
+                "symbol": str(fresh.get("symbol") or ""),
+                "side": side,
+                "quantity": str(child.get("size") or "0"),
+                "price": str(child.get("price") or "0"),
+                "client_order_id": f"ts_{execution_id}_{idx:03d}"[:32],
+            })
+
+        return {
+            "operation": "ladder",
+            "exchange": state.exchange,
+            "account": state.account,
+            "children": children_payload,
+            "distribution": plan.get("distribution") or "",
+            # Forward the wizard's execution_id so the agent's durable
+            # record uses the SAME exec_id the wizard's confirm token
+            # was minted for. This is what lets the wizard's reconcile
+            # button later find the exact persisted record by id.
+            "execution_id": state.ladder_execution_id,
+        }
+
+    def _bind_write(self, state, fields, token):
+        bind_preview(state.write_preview, fields, desk="spot", client=self._desk,
+                     operation_id=token, new=True)
+
+    def _confirmed_write(self, state, fields, token, result_state):
+        request = claim_preview(state.write_preview, fields, token, desk="spot")
+        if request is None:
+            message = "Preview changed or already submitted. No additional request was sent."
+        else:
+            if fields.get("operation") == "ladder" and callable(state.ladder.get("on_progress")):
+                request["on_progress"] = state.ladder["on_progress"]
+            response = self._desk.execute(request)
+            pending = pending_receipt(response, token)
+            if not pending:
+                return response, None
+            message = pending["message"]
+        state.state = result_state
+        buttons = [[_button_row(*BUTTON_BACK)]]
+        if request is not None:
+            buttons.insert(0, [_button_row("Check status", f"receipt:{token}")])
+        screen = Screen(message, buttons, result_state)
+        state.last_submit_screen = screen
+        return None, screen
+
+    @staticmethod
+    def _order_fields(state, item, qty, price, token):
+        return dict(operation="new_order", exchange=state.exchange or "", account=state.account or "",
+                    symbol=str(item.get("symbol") or ""), side=str(state.order_side or "").upper(),
+                    order_type="LIMIT", quantity=qty, price=price, client_order_id=token)
+
+    @staticmethod
+    def _cancel_fields(state, symbol, side, ids):
+        return dict(operation="cancel_orders", exchange=state.exchange or "", account=state.account or "",
+                    symbol=symbol, side=side, order_ids=list(ids))
+
     def _render_ladder_preview(self, chat_key: Tuple[Any, ...]) -> Screen:
         state = self._state_for(chat_key)
         item = state.selected_instrument or {}
@@ -917,9 +988,7 @@ class TradeSpotWizard:
             state.state = "ladder_result"
             return Screen(body, rows, "ladder_result")
 
-        if not state.ladder_confirm_token:
-            import secrets
-            state.ladder_confirm_token = f"lad:{secrets.token_hex(8)}"
+        state.ladder_confirm_token = secrets.token_hex(16)
         if not state.ladder_execution_id:
             import secrets as _secrets
             # Deterministic per-preview execution ID; all child
@@ -927,6 +996,7 @@ class TradeSpotWizard:
             # Confirm (which is rejected by single-use token below)
             # would map to the same exchange orders.
             state.ladder_execution_id = _secrets.token_hex(8)
+        self._bind_write(state, self._ladder_fields(state, plan, item, side), state.ladder_confirm_token)
         rows: List[List[Dict[str, str]]] = [
             [_button_row("✅ Confirm & Place Ladder", f"ladder_confirm:{state.ladder_confirm_token}")],
             [_button_row(*BUTTON_BACK), _button_row(*BUTTON_CLOSE)],
@@ -1018,32 +1088,10 @@ class TradeSpotWizard:
                     "ladder_result",
                 )
 
-        # Build the FINAL precomputed children for the agent.
-        children_payload = []
-        execution_id = state.ladder_execution_id or "lad00000"
-        for idx, child in enumerate(plan.get("children") or []):
-            children_payload.append({
-                "instrument": fresh,
-                "symbol": str(fresh.get("symbol") or ""),
-                "side": side,
-                "quantity": str(child.get("size") or "0"),
-                "price": str(child.get("price") or "0"),
-                "client_order_id": f"ts_{execution_id}_{idx:03d}"[:32],
-            })
-
-        response = self._desk.execute(apply_confirmation({
-            "operation": "ladder",
-            "confirmed": True,
-            "exchange": state.exchange,
-            "account": state.account,
-            "children": children_payload,
-            "distribution": plan.get("distribution") or "",
-            # Forward the wizard's execution_id so the agent's durable
-            # record uses the SAME exec_id the wizard's confirm token
-            # was minted for. This is what lets the wizard's reconcile
-            # button later find the exact persisted record by id.
-            "execution_id": state.ladder_execution_id,
-        }))
+        fields = self._ladder_fields(state, plan, fresh, side)
+        response, error = self._confirmed_write(state, fields, token, "ladder_result")
+        if error:
+            return error
         # Persist the durable execution_id on the wizard state so the
         # reconcile button can find the persisted record after restart.
         if response.success and isinstance(getattr(response, "data", None), dict):
@@ -1060,7 +1108,7 @@ class TradeSpotWizard:
             base=base,
             quote=quote,
             side=side,
-            children=children_payload,
+            children=fields["children"],
         )
 
     def _render_ladder_result(
@@ -1985,7 +2033,8 @@ class TradeSpotWizard:
             ]
             state.order_quantity = qty
             state.order_limit_price = price
-            state.confirm_token = secrets.token_hex(8)
+            state.confirm_token = secrets.token_hex(16)
+            self._bind_write(state, self._order_fields(state, item, self._format_decimal(Decimal(qty)), self._format_decimal(Decimal(price)), state.confirm_token), state.confirm_token)
             return Screen(
                 "\n".join(lines),
                 [[_button_row("Confirm & Place Order", f"place:{state.confirm_token}")], [_button_row(*BUTTON_BACK), _button_row("Cancel", "cancel")]],
@@ -2055,6 +2104,7 @@ class TradeSpotWizard:
         else:
             token = secrets.token_hex(8)
             state.confirm_token = token
+            self._bind_write(state, self._order_fields(state, item, state.order_quantity, state.order_limit_price, token), token)
             buttons = [
                 [_button_row("Confirm & Place Order", f"place:{token}")],
                 [_button_row(*BUTTON_BACK), _button_row("Cancel", "cancel")],
@@ -2165,20 +2215,10 @@ class TradeSpotWizard:
             state.state = "order_result"
             return screen
         pair = self._selected_pair_name(state)
-        response = self._desk.execute(apply_confirmation(
-            {
-                "operation": "new_order",
-                "confirmed": True,
-                "exchange": state.exchange or "",
-                "account": state.account or "",
-                "symbol": str(item.get("symbol") or ""),
-                "side": side,
-                "order_type": "LIMIT",
-                "quantity": self._format_decimal(qty),
-                "price": self._format_decimal(price),
-                "client_order_id": token,
-            }
-        ))
+        fields = self._order_fields(state, item, self._format_decimal(qty), self._format_decimal(price), token)
+        response, error = self._confirmed_write(state, fields, token, "order_result")
+        if error:
+            return error
         if not response.success:
             err = getattr(response, "error", None)
             code = getattr(err, "code", "") if err is not None else ""
@@ -2442,6 +2482,7 @@ class TradeSpotWizard:
         token = secrets.token_hex(8)
         state.confirm_token = token
         state.confirm_consumed = False
+        self._bind_write(state, self._cancel_fields(state, compact, side_u, group["order_ids"]), token)
         count = int(group["order_count"])
         lines = [
             f"🟦 {(state.exchange or 'Spot').upper()} Spot — Cancel Orders",
@@ -2494,17 +2535,9 @@ class TradeSpotWizard:
             state.last_submit_screen = screen
             state.state = "cancel_result"
             return screen
-        response = self._desk.execute(apply_confirmation(
-            {
-                "operation": "cancel_orders",
-                "confirmed": True,
-                "exchange": state.exchange or "",
-                "account": state.account or "",
-                "symbol": symbol,
-                "side": side,
-                "order_ids": order_ids,
-            }
-        ))
+        response, error = self._confirmed_write(state, self._cancel_fields(state, symbol, side, order_ids), token, "cancel_result")
+        if error:
+            return error
         err = getattr(response, "error", None)
         code = getattr(err, "code", "") if err is not None else ""
         if code == "CANCEL_STATUS_UNKNOWN" or (not response.success and code == "CANCEL_STATUS_UNKNOWN"):

@@ -24,6 +24,7 @@ import json
 import sys
 from typing import Any, Dict, List
 
+from plugins.trade.tests.web_confirmation import confirm_management
 from fastapi.testclient import TestClient
 
 
@@ -202,7 +203,7 @@ class TestOperationAllowlist:
         )
         client = TestClient(app)
         csrf = _login(client)
-        r = client.post(
+        r = confirm_management(client,
             "/api/orders/cancel_group",
             json={"exchange": "hedgedvenue", "account": "acc1",
                   "symbol": "BTCUSD", "side": "buy"},
@@ -224,7 +225,7 @@ class TestOperationAllowlist:
         )
         client = TestClient(app)
         csrf = _login(client)
-        r = client.post(
+        r = confirm_management(client,
             "/api/position/set_tp",
             json={"exchange": "hedgedvenue", "account": "acc1",
                   "symbol": "BTCUSD", "side": "buy", "price": "110"},
@@ -243,7 +244,7 @@ class TestOperationAllowlist:
         )
         client = TestClient(app)
         csrf = _login(client)
-        r = client.post(
+        r = confirm_management(client,
             "/api/position/set_sl",
             json={"exchange": "hedgedvenue", "account": "acc1",
                   "symbol": "BTCUSD", "side": "buy", "price": "90"},
@@ -262,7 +263,7 @@ class TestOperationAllowlist:
         )
         client = TestClient(app)
         csrf = _login(client)
-        r = client.post(
+        r = confirm_management(client,
             "/api/position/close",
             json={"exchange": "hedgedvenue", "account": "acc1",
                   "symbol": "BTCUSD", "side": "buy"},
@@ -330,7 +331,7 @@ class TestOperationAllowlist:
         client = TestClient(app)
         csrf = _login(client)
         for side in ("buy", "sell"):
-            r = client.post(
+            r = confirm_management(client,
                 "/api/position/set_tp",
                 json={"exchange": "hedgedvenue", "account": "acc1",
                       "symbol": "BTCUSD", "side": side, "price": "110"},

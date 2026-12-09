@@ -654,7 +654,7 @@ class WebTradeService:
         operation: str,
         exchange: str,
         account: str,
-        extra: Optional[Dict[str, Any]] = None,
+        extra: Optional[Dict[str, Any]] = None, *, approved=None,
     ) -> Dict[str, Any]:
         err = self.validate_exchange_account(exchange, account)
         if err:
@@ -672,10 +672,14 @@ class WebTradeService:
         }
         if extra:
             req.update(extra)
-        from plugins.trade.confirmation import apply_confirmation
-        req = apply_confirmation(req)
+        if approved is None:
+            return self.previews.management(req, self.desk, audience="webtrade")
+        from ..confirmation import apply_confirmation, pending_receipt
+        req = apply_confirmation(approved["request"])
         t0 = time.perf_counter()
         resp = self.desk.execute(req)
+        if pending := pending_receipt(resp, req["operation_id"]):
+            return pending
         desk_ms = (time.perf_counter() - t0) * 1000.0
         self.invalidate_positions_cache(exchange, account)
         self.invalidate_balance_cache(exchange, account)
@@ -748,28 +752,28 @@ class WebTradeService:
             )
         return out
 
-    def set_tp(self, exchange: str, account: str, symbol: str, price: str) -> Dict[str, Any]:
+    def set_tp(self, exchange: str, account: str, symbol: str, price: str, side: str = "") -> Dict[str, Any]:
         return self._execute_write(
             "set_tp",
             exchange,
             account,
-            {"symbol": str(symbol or "").strip(), "price": str(price or "").strip()},
+            {**({"side": side} if side else {}), "symbol": str(symbol or "").strip(), "price": str(price or "").strip()},
         )
 
-    def set_sl(self, exchange: str, account: str, symbol: str, price: str) -> Dict[str, Any]:
+    def set_sl(self, exchange: str, account: str, symbol: str, price: str, side: str = "") -> Dict[str, Any]:
         return self._execute_write(
             "set_sl",
             exchange,
             account,
-            {"symbol": str(symbol or "").strip(), "price": str(price or "").strip()},
+            {**({"side": side} if side else {}), "symbol": str(symbol or "").strip(), "price": str(price or "").strip()},
         )
 
-    def close_position(self, exchange: str, account: str, symbol: str) -> Dict[str, Any]:
+    def close_position(self, exchange: str, account: str, symbol: str, side: str = "") -> Dict[str, Any]:
         return self._execute_write(
             "close_position",
             exchange,
             account,
-            {"symbol": str(symbol or "").strip()},
+            {**({"side": side} if side else {}), "symbol": str(symbol or "").strip()},
         )
 
     def cancel_order_group(
@@ -915,10 +919,12 @@ class WebTradeService:
             "final_size": format(final_size.normalize(), "f"),
             "notional": format(notional.normalize(), "f"),
         }
-        preview_id = self.previews.issue(plan)
+        plan["audience"] = "webtrade"
+        preview_id = self.previews.issue_write(plan, self.desk)
         return {
             "success": True,
             "preview_id": preview_id,
+            "operation_id": plan["operation_id"],
             "kind": "order",
             "exchange": exchange,
             "account": account,
@@ -1088,11 +1094,13 @@ class WebTradeService:
                 "end_price": format(ep.normalize(), "f"),
             },
         }
-        preview_id = self.previews.issue(plan)
+        plan["audience"] = "webtrade"
+        preview_id = self.previews.issue_write(plan, self.desk)
         meta = resolved.get("format_meta") or {}
         return {
             "success": True,
             "preview_id": preview_id,
+            "operation_id": plan["operation_id"],
             "kind": "ladder",
             "exchange": exchange,
             "account": account,
@@ -1117,7 +1125,9 @@ class WebTradeService:
         }
 
     def execute_preview(self, preview_id: str) -> Dict[str, Any]:
-        plan, err = self.previews.consume(str(preview_id or ""))
+        plan, err = self.previews.consume(str(preview_id or ""), audience="webtrade", client=self.desk)
+        if err == "PREVIEW_CONSUMED":
+            return self.previews.receipt(plan, self.desk)
         if err or not plan:
             return {
                 "success": False,
@@ -1130,6 +1140,19 @@ class WebTradeService:
                     }.get(err or "", "Invalid preview."),
                 },
             }
+        if not plan.get("request"):
+            return {"success": False, "error": {"code": "PREVIEW_INVALID", "message": "Re-open preview."}}
+        result = self._execute_plan(plan, preview_id)
+        result["operation_id"] = plan["operation_id"]
+        self.previews.remember(plan, result)
+        return result
+
+    def _execute_plan(self, plan, preview_id):
+        from ..confirmation import apply_confirmation, pending_receipt
+        if plan["kind"] == "management":
+            fields = dict(plan["fields"])
+            operation, exchange, account = [fields.pop(k) for k in ("operation", "exchange", "account")]
+            return self._execute_write(operation, exchange, account, fields, approved=plan)
         exchange = str(plan.get("exchange") or "")
         account = str(plan.get("account") or "")
         verr = self.validate_exchange_account(exchange, account)
@@ -1137,21 +1160,11 @@ class WebTradeService:
             return {"success": False, "error": {"code": verr, "message": verr.replace("_", " ").title()}}
         kind = str(plan.get("kind") or "")
         if kind == "order":
-            req = {
-                "operation": "new_order",
-                "exchange": exchange,
-                "account": account,
-                "symbol": plan.get("native_symbol") or plan.get("requested_symbol"),
-                "side": plan.get("side"),
-                "order_type": "limit",
-                "volume": plan.get("final_size"),
-                "price": plan.get("final_price"),
-                "operation_id": plan.get("operation_id"),
-            }
-            from plugins.trade.confirmation import apply_confirmation
-            req = apply_confirmation(req)
+            req = apply_confirmation(plan["request"])
             t0 = time.perf_counter()
             resp = self.desk.execute(req)
+            if pending := pending_receipt(resp, req["operation_id"]):
+                return pending
             desk_ms = (time.perf_counter() - t0) * 1000.0
             self.invalidate_positions_cache(exchange, account)
             self.invalidate_balance_cache(exchange, account)
@@ -1185,26 +1198,11 @@ class WebTradeService:
             return out
 
         if kind == "ladder":
-            exec_body = plan.get("exec") or {}
-            req = {
-                "operation": "ladder",
-                "exchange": exchange,
-                "account": account,
-                "symbol": exec_body.get("symbol") or plan.get("native_symbol"),
-                "side": exec_body.get("side") or plan.get("side"),
-                "distribution": exec_body.get("distribution") or plan.get("distribution"),
-                "order_count": exec_body.get("order_count") or plan.get("order_count"),
-                "total_volume": exec_body.get("total_volume") or plan.get("requested_total_size"),
-                "start_price": exec_body.get("start_price") or plan.get("start_price"),
-                "end_price": exec_body.get("end_price") or plan.get("end_price"),
-                # Audit only — agents may ignore; execution still uses same inputs.
-                "preview_children": plan.get("children"),
-                "operation_id": plan.get("operation_id"),
-            }
-            from plugins.trade.confirmation import apply_confirmation
-            req = apply_confirmation(req)
+            req = apply_confirmation(plan["request"])
             t0 = time.perf_counter()
             resp = self.desk.execute(req)
+            if pending := pending_receipt(resp, req["operation_id"]):
+                return pending
             desk_ms = (time.perf_counter() - t0) * 1000.0
             self.invalidate_positions_cache(exchange, account)
             self.invalidate_balance_cache(exchange, account)

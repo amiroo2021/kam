@@ -192,7 +192,7 @@ def create_app(
             status = int(result.pop("_http_status"))
             return JSONResponse(result, status_code=status)
         ok = bool(result.get("success"))
-        return JSONResponse(result, status_code=200 if ok else 400)
+        return JSONResponse(result, status_code=202 if result.get("status") in {"PENDING", "UNKNOWN"} else 200 if ok else 400)
 
     @app.get("/api/phase2")
     def api_phase2(_: str = Depends(require_auth)) -> dict:

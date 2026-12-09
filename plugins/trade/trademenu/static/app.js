@@ -1074,9 +1074,37 @@
     return false;
   }
 
+  async function prepareManagement(path, fields, snap) {
+    if (snap !== accountKey()) return null;
+    const preview = await runWrite(path, fields, snap);
+    if (!preview?.preview_id) {
+      showToast(preview?.error?.message || "Preview unavailable; nothing sent.", "error");
+      return null;
+    }
+    return preview;
+  }
+
+  async function submitManagement(preview, snap) {
+    if (snap !== accountKey()) return null;
+    window.tradeReceipts?.watch(preview.operation_id);
+    let data;
+    try {
+      data = await runWrite("/api/trade/execute", {preview_id: preview.preview_id}, snap);
+    } catch (err) {
+      data = {status: "UNKNOWN", message: `Unknown outcome: ${preview.operation_id}. Check status; do not resubmit.`};
+    }
+    if (["PENDING", "UNKNOWN"].includes(data?.status)) {
+      closeModal();
+      showToast(data.message, "busy");
+      setLine($("tradeStatus"), data.message, "busy");
+      return null;
+    }
+    return data;
+  }
+
   function wirePositionActions() {
     positionsBody.querySelectorAll("[data-act]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const act = btn.getAttribute("data-act");
         const sym = btn.getAttribute("data-symbol");
         const side = btn.getAttribute("data-side") || "";
@@ -1091,20 +1119,23 @@
             body: `Current TP: ${curTp}`,
             input: true,
             inputLabel: "New TP",
-            confirmLabel: "Set TP",
+            confirmLabel: "Review TP",
             onConfirm: async (price) => {
               if (!price) throw new Error("Enter a TP price.");
-              // second confirm
+              // Price entry is not authorization; register it before confirming.
+              const preview = await prepareManagement("/api/position/set_tp", {
+                exchange: exchangeEl.value,
+                account: accountEl.value,
+                symbol: sym,
+                side,
+                price,
+              }, snap);
+              if (!preview) return;
               const ok = window.confirm(`Set ${sym} ${String(side).toUpperCase()} TP to ${price}?`);
               if (!ok) return { aborted: true };
               modalConfirm.disabled = true;
               modalConfirm.textContent = "Setting TP…";
-              const data = await runWrite("/api/position/set_tp", {
-                exchange: exchangeEl.value,
-                account: accountEl.value,
-                symbol: sym,
-                price,
-              }, snap);
+              const data = await submitManagement(preview, snap);
               if (!data) return { aborted: true };
               if (!data.success) throw new Error((data.error && data.error.message) || "Failed to update TP");
               await confirmProtectionAfterWrite("TP", sym, price);
@@ -1117,19 +1148,22 @@
             body: `Current SL: ${curSl}`,
             input: true,
             inputLabel: "New SL",
-            confirmLabel: "Set SL",
+            confirmLabel: "Review SL",
             onConfirm: async (price) => {
               if (!price) throw new Error("Enter an SL price.");
+              const preview = await prepareManagement("/api/position/set_sl", {
+                exchange: exchangeEl.value,
+                account: accountEl.value,
+                symbol: sym,
+                side,
+                price,
+              }, snap);
+              if (!preview) return;
               const ok = window.confirm(`Set ${sym} ${String(side).toUpperCase()} stop loss to ${price}?`);
               if (!ok) return { aborted: true };
               modalConfirm.disabled = true;
               modalConfirm.textContent = "Setting SL…";
-              const data = await runWrite("/api/position/set_sl", {
-                exchange: exchangeEl.value,
-                account: accountEl.value,
-                symbol: sym,
-                price,
-              }, snap);
+              const data = await submitManagement(preview, snap);
               if (!data) return { aborted: true };
               if (!data.success) throw new Error((data.error && data.error.message) || "Failed to update SL");
               await confirmProtectionAfterWrite("SL", sym, price);
@@ -1137,6 +1171,13 @@
             },
           });
         } else if (act === "close") {
+          const preview = await prepareManagement("/api/position/close", {
+                exchange: exchangeEl.value,
+                account: accountEl.value,
+                symbol: sym,
+                side,
+              }, snap);
+          if (!preview) return;
           openModal({
             title: `Close ${sym} ${String(side).toUpperCase()}?`,
             body: `Size: ${size}\nMark: ${mark}\n\nThis will close the full position.`,
@@ -1145,11 +1186,7 @@
             onConfirm: async () => {
               modalConfirm.disabled = true;
               modalConfirm.textContent = "Closing…";
-              const data = await runWrite("/api/position/close", {
-                exchange: exchangeEl.value,
-                account: accountEl.value,
-                symbol: sym,
-              }, snap);
+              const data = await submitManagement(preview, snap);
               if (!data) return { aborted: true };
               if (!data.success) throw new Error((data.error && data.error.message) || "Close failed");
               showToast(`${sym} close confirmed`, "ok");
@@ -1198,7 +1235,7 @@
 
   function wireOrderActions() {
     ordersBody.querySelectorAll("[data-cancel-group]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const sym = btn.getAttribute("data-symbol");
         const side = btn.getAttribute("data-side");
         const count = btn.getAttribute("data-count");
@@ -1211,7 +1248,7 @@
         const limit = btn.getAttribute("data-limit") || "";
         const idsRaw = btn.getAttribute("data-order-ids") || "";
         const orderIds = idsRaw
-          ? idsRaw.split(",").map((x) => x.trim()).filter(Boolean).map((x) => Number(x)).filter((n) => Number.isFinite(n))
+          ? idsRaw.split(",").map((x) => x.trim()).filter(Boolean)
           : [];
         const snap = accountKey();
         const isTp = classification === "take_profit";
@@ -1234,16 +1271,7 @@
           cancelLabel = "Keep Take Profit";
           confirmLabel = "Cancel Take Profit";
         }
-        openModal({
-          title,
-          body,
-          danger: true,
-          cancelLabel,
-          confirmLabel,
-          onConfirm: async () => {
-            modalConfirm.disabled = true;
-            modalConfirm.textContent = "Cancelling…";
-            const data = await runWrite(
+        const preview = await prepareManagement(
               "/api/orders/cancel_group",
               {
                 exchange: exchangeEl.value,
@@ -1256,6 +1284,17 @@
               },
               snap
             );
+        if (!preview) return;
+        openModal({
+          title,
+          body,
+          danger: true,
+          cancelLabel,
+          confirmLabel,
+          onConfirm: async () => {
+            modalConfirm.disabled = true;
+            modalConfirm.textContent = "Cancelling…";
+            const data = await submitManagement(preview, snap);
             if (!data) return { aborted: true };
             if (!data.success) throw new Error((data.error && data.error.message) || "Cancel failed");
             const msg = data.message || `Cancelled ${data.cancelled || count} orders.`;
@@ -1729,10 +1768,21 @@
     const snap = accountKey();
     const previewId = activePreview.id;
     window.tradeReceipts?.watch(activePreview.data.operation_id);
+    const operationId = activePreview.data.operation_id;
     try {
-      const { data } = await apiPost("/api/trade/execute", { preview_id: previewId });
+      const {data} = await apiPost("/api/trade/execute", {preview_id: previewId}).catch(() => ({data: {}}));
+      if (typeof data?.success !== "boolean") {
+        setLine($("tradeStatus"), `Unknown outcome: ${operationId}. Check status; do not resubmit.`, "busy");
+        place.textContent = "UNKNOWN";
+        return;
+      }
       if (snap !== accountKey()) {
         showToast("Selection changed; ignored stale execute result.", "error");
+        return;
+      }
+      if (["PENDING", "UNKNOWN"].includes(data.status)) {
+        setLine($("tradeStatus"), data.message, "busy");
+        place.textContent = data.status;
         return;
       }
       const accepted = Number(data.accepted || 0);

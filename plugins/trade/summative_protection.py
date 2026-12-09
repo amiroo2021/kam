@@ -33,6 +33,7 @@ Safety rules enforced here
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -533,6 +534,8 @@ class ProtectionPlan:
     coverage_incomplete: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
+    preview_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
     @property
     def is_removal(self) -> bool:
         return is_removal(self.operation)
@@ -977,6 +980,11 @@ def classify_write_result(
     message = str(getattr(error, "message", "") or "") if error is not None else ""
     action = getattr(response, "position_action", None)
 
+    from .confirmation import pending_receipt
+    data = getattr(response, "data", None) or {}
+    pending = pending_receipt(response, data.get("operation_id", ""))
+    if pending:
+        return OUTCOME_UNCERTAIN, pending["message"], False
     if not success:
         if code in {"NOT_IMPLEMENTED", "UNSUPPORTED", "OPERATION_UNSUPPORTED"}:
             return OUTCOME_UNSUPPORTED, message or code, False

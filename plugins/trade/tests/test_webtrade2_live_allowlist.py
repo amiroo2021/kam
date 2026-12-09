@@ -17,6 +17,7 @@ import sys
 import unittest
 from typing import Any, Dict, Optional
 
+from plugins.trade.tests.web_confirmation import confirm_management
 from starlette.testclient import TestClient
 
 sys.path.insert(0, "/root/kam")
@@ -136,7 +137,7 @@ class WebTrade2AllowlistHardSafetyTests(unittest.TestCase):
             ("/api/orders/cancel_group", {"exchange": "hedgedvenue", "account": "acc1",
                                            "symbol": "BTCUSD", "side": "buy"}),
         ]:
-            r = client.post(path, json=body, headers=_hdr(csrf))
+            r = confirm_management(client, path, json=body, headers=_hdr(csrf))
             self.assertEqual(r.json().get("status"), "DRY_RUN", path)
         # Desk MUST have zero mutation calls.
         mutation_calls = [c for c in desk.calls if c.get("operation") in FakeDesk.MUTATIONS]
@@ -294,7 +295,7 @@ class WebTrade2AllowlistHardSafetyTests(unittest.TestCase):
                                            "symbol": "BTCUSD", "side": "sell"},
              "cancel_order_group"),
         ]:
-            r = client.post(path, json=body, headers=_hdr(csrf))
+            r = confirm_management(client, path, json=body, headers=_hdr(csrf))
             self.assertFalse(r.json().get("success"), path)
             self.assertEqual(r.json().get("error", {}).get("code"),
                              "LIVE_ACCOUNT_NOT_ALLOWED", path)
@@ -311,7 +312,7 @@ class WebTrade2AllowlistHardSafetyTests(unittest.TestCase):
         )
         client3 = TestClient(app3)
         csrf3 = _login(client3)
-        r = client3.post("/api/position/set_tp",
+        r = confirm_management(client3, "/api/position/set_tp",
                          json={"exchange": "hedgedvenue", "account": "acc1",
                                "symbol": "BTCUSD", "side": "buy", "price": "110"},
                          headers=_hdr(csrf3))
@@ -338,7 +339,7 @@ class WebTrade2AllowlistHardSafetyTests(unittest.TestCase):
             ("/api/position/close", {"exchange": "hedgedvenue", "account": "acc1",
                                       "symbol": "BTCUSD", "side": "sell"}, "close_position"),
         ]:
-            r = client4.post(path, json=body, headers=_hdr(csrf4))
+            r = confirm_management(client4, path, json=body, headers=_hdr(csrf4))
             self.assertFalse(r.json().get("success"), path)
             self.assertEqual(r.json().get("error", {}).get("code"),
                              "LIVE_OPERATION_NOT_ALLOWED", path)
@@ -354,7 +355,7 @@ class WebTrade2AllowlistHardSafetyTests(unittest.TestCase):
         )
         client2 = TestClient(app2)
         csrf2 = _login(client2)
-        r = client2.post("/api/position/set_tp",
+        r = confirm_management(client2, "/api/position/set_tp",
                          json={"exchange": "hedgedvenue", "account": "acc1",
                                "symbol": "BTCUSD", "side": "buy", "price": "110"},
                          headers=_hdr(csrf2))
@@ -384,7 +385,7 @@ class WebTrade2AllowlistHardSafetyTests(unittest.TestCase):
                 ("set_tp", {"price": "110"}),
                 ("set_sl", {"price": "90"}),
             ]:
-                r = client.post(
+                r = confirm_management(client,
                     f"/api/position/{op}",
                     json={"exchange": "hedgedvenue", "account": "acc1",
                           "symbol": "BTCUSD", "side": side, **body_extra},
@@ -393,7 +394,7 @@ class WebTrade2AllowlistHardSafetyTests(unittest.TestCase):
                 self.assertTrue(r.json().get("success"),
                                 f"{op} {side}: {r.text}")
                 self.assertEqual(r.json().get("side"), side)
-            r = client.post(
+            r = confirm_management(client,
                 "/api/position/close",
                 json={"exchange": "hedgedvenue", "account": "acc1",
                       "symbol": "BTCUSD", "side": side},

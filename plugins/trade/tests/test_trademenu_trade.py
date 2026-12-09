@@ -235,8 +235,8 @@ class TradePreviewApiTests(unittest.TestCase):
             headers={"X-CSRF-Token": csrf},
             json={"preview_id": pid},
         )
-        self.assertEqual(r3.status_code, 400)
-        self.assertEqual(r3.json()["error"]["code"], "PREVIEW_CONSUMED")
+        self.assertEqual(r3.status_code, 200)
+        self.assertEqual(r3.json(), r2.json())
         self.assertEqual(len([c for c in self.desk.calls if c.get("operation") == "new_order"]), 1)
 
     def test_preview_order_requires_csrf(self) -> None:

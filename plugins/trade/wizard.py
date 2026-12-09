@@ -452,6 +452,7 @@ class WizardState:
     # Ranked venue instruments for the picker (symbol + optional price).
     instrument_candidates: List[Dict[str, Any]] = field(default_factory=list)
     order: Dict[str, Any] = field(default_factory=dict)
+    last_pending_id: Optional[str] = None
     flow: Optional[str] = None
     ladder: Dict[str, Any] = field(default_factory=dict)
     cancel: Dict[str, Any] = field(default_factory=dict)
@@ -626,6 +627,21 @@ class TradeWizard:
         inspects exchange names.
         """
         state = self._state_for(chat_key)
+        if suffix.startswith("receipt:"):
+            from .confirmation import read_receipt
+            ident = suffix.removeprefix("receipt:")
+            if not ident or state.last_pending_id != ident:
+                return self._stale_preview(state)
+            row = read_receipt(self._desk, ident) or {"message": "Status unavailable. Do not resubmit."}
+            return self._receipt_screen(state, ident, row["message"])
+        if state.state == "ladder_resume_confirm" and suffix.startswith("resume_confirm:"):
+            return self._handle_ladder_confirm(chat_key, suffix)
+        if suffix.startswith("resume_confirm:"):
+            return self._stale_preview(state)
+        if state.state == "ladder_resume_confirm":
+            state.state = "ladder_inspect"
+        # Leaving the aggregate preview invalidates its old keyboard.
+        state.report.pop(summative_protection_ui.JOB_KEY, None)
 
         if suffix == "exit":
             self.reset(chat_key)
@@ -901,8 +917,8 @@ class TradeWizard:
             return self._render_aftermath_incomplete_ladder(chat_key)
         if suffix == "resume" and state.exchange == "aftermath":
             return self._render_aftermath_resume_confirm(chat_key)
-        if suffix == "resume_confirm" and state.exchange == "aftermath":
-            return self._handle_ladder_confirm(chat_key, "resume")
+        if suffix.startswith("resume_confirm:") and state.exchange == "aftermath":
+            return self._handle_ladder_confirm(chat_key, suffix)
         if not suffix.startswith("action:"):
             return self._render_action(chat_key)
         action = suffix[len("action:"):].strip()
@@ -2391,12 +2407,12 @@ class TradeWizard:
         else:
             lines.append(f"Price: {price}")
         from plugins.trade.confirmation import bind_preview
-        bind_preview(state.order, _new_order_fields(state))
+        ident = bind_preview(state.order, dict(_new_order_fields(state), dry_run=False), client=self._desk, new=True)
         state.state = "new_order_confirm"
         return Screen(
             text="\n".join(lines).rstrip(),
             buttons=[
-                [_button_row(*BUTTON_CONFIRM_ORDER)],
+                [_button_row(BUTTON_CONFIRM_ORDER[0], f"confirm:{ident}")],
                 [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)],
             ],
             state="new_order_confirm",
@@ -2404,8 +2420,6 @@ class TradeWizard:
 
     def _render_new_order_result(self, chat_key: Tuple[Any, ...], response: CanonicalResponse) -> Screen:
         state = self._state_for(chat_key)
-        state.order.pop("operation_id", None)
-        state.order.pop("preview_fingerprint", None)
         state.state = "new_order_result"
         symbol = str(state.order.get("symbol") or state.symbol or "").strip()
         side = str(state.order.get("side") or "").strip().lower()
@@ -2549,6 +2563,118 @@ class TradeWizard:
             return self._render_position_sl_confirm(chat_key, rendered)
         return self._render_position_detail(chat_key, state.position)
 
+    def _preview_button(self, holder, fields, prefix="confirm"):
+        from plugins.trade.confirmation import bind_preview
+        ident = bind_preview(holder, fields, client=self._desk, new=True)
+        return f"{prefix}:{ident}"
+
+    @staticmethod
+    def _claim_button(holder, fields, suffix, prefix="confirm"):
+        from plugins.trade.confirmation import claim_preview
+        action, _, ident = suffix.partition(":")
+        return claim_preview(holder, fields, ident if action == prefix else None, desk="perp")
+
+    @staticmethod
+    def _receipt_screen(state, ident, message):
+        state.last_pending_id = ident
+        return Screen(message, [[_button_row("Check status", f"receipt:{ident}")],
+                                [_button_row(*BUTTON_BACK)]], state.state)
+
+    def _pending_screen(self, state, response, request):
+        from plugins.trade.confirmation import pending_receipt
+        pending = pending_receipt(response, request["operation_id"])
+        if pending:
+            return self._receipt_screen(state, request["operation_id"], pending["message"])
+
+    def _set_tp_fields(self, state):
+        request = {
+            "operation": "set_tp",
+            "exchange": state.exchange or "",
+            "account": state.account or "",
+            "symbol": state.position.get("symbol") or "",
+            "side": _request_side(state.position.get("side")),
+            "price": state.position.get("tp_price_input") if state.position.get("tp_price_input") is not None else "",
+            "dry_run": False,
+        }
+        ticket = state.position.get("ticket")
+        if ticket not in (None, ""):
+            request["ticket"] = ticket
+        tickets = self._position_request_tickets(state)
+        if tickets:
+            request["tickets"] = tickets
+        return request
+
+    def _set_sl_fields(self, state):
+        request = {
+            "operation": "set_sl",
+            "exchange": state.exchange or "",
+            "account": state.account or "",
+            "symbol": state.position.get("symbol") or "",
+            "side": _request_side(state.position.get("side")),
+            "price": state.position.get("sl_price_input") if state.position.get("sl_price_input") is not None else "",
+            "dry_run": False,
+        }
+        ticket = state.position.get("ticket")
+        if ticket not in (None, ""):
+            request["ticket"] = ticket
+        tickets = self._position_request_tickets(state)
+        if tickets:
+            request["tickets"] = tickets
+        return request
+
+    def _close_position_fields(self, state):
+        request = {
+            "operation": "close_position",
+            "exchange": state.exchange or "",
+            "account": state.account or "",
+            "symbol": state.position.get("symbol") or "",
+            "side": _request_side(state.position.get("side")),
+            "dry_run": False,
+        }
+        ticket = state.position.get("ticket")
+        if ticket not in (None, ""):
+            request["ticket"] = ticket
+        tickets = self._position_request_tickets(state)
+        if tickets:
+            request["tickets"] = tickets
+        return request
+
+    def _cancel_order_fields(self, state):
+        request = {
+            "operation": "cancel_order",
+            "exchange": state.exchange or "",
+            "account": state.account or "",
+            "ticket": state.cancel.get("ticket"),
+            "symbol": state.cancel.get("symbol") or "",
+            "side": state.cancel.get("side") or "",
+        }
+        return request
+
+    def _cancel_order_group_fields(self, state):
+        request = {
+            "operation": "cancel_order_group",
+            "exchange": state.exchange or "",
+            "account": state.account or "",
+            "symbol": state.cancel.get("symbol") or "",
+            "side": state.cancel.get("side") or "",
+            "dry_run": False,
+        }
+        order_type = str(state.cancel.get("order_type") or "").strip()
+        if order_type:
+            request["order_type"] = order_type
+        tickets = list(state.cancel.get("tickets") or [])
+        if tickets:
+            request["tickets"] = tickets
+        progress = state.cancel.get("on_progress")
+        if callable(progress):
+            request["on_progress"] = progress
+        return request
+
+    @staticmethod
+    def _stale_preview(state):
+        return Screen("Preview changed or already submitted. Nothing else was sent.",
+                      [[_button_row(*BUTTON_BACK)]], state.state)
+
     def _handle_new_order_confirm(self, chat_key: Tuple[Any, ...], suffix: str) -> Screen:
         state = self._state_for(chat_key)
         if suffix == "back":
@@ -2558,20 +2684,17 @@ class TradeWizard:
         if suffix == "exit":
             self.reset(chat_key)
             return Screen(text="Trade closed.", buttons=[], state="closed")
-        if suffix != "confirm":
-            return self._render_new_order_confirm(chat_key)
-        fields = _new_order_fields(state)
-        from plugins.trade.confirmation import confirmation_fingerprint
-        if state.order.get("preview_fingerprint") != confirmation_fingerprint(fields):
-            return self._render_new_order_confirm(chat_key)
-        request = dict(fields)
-        request["dry_run"] = False
-        request["operation_id"] = state.order.get("operation_id")
+        from plugins.trade.confirmation import claim_preview, pending_receipt
+        request = claim_preview(state.order, dict(_new_order_fields(state), dry_run=False),
+                                suffix.removeprefix("confirm:") if suffix.startswith("confirm:") else None, desk="perp")
+        if request is None:
+            return self._stale_preview(state)
         self._invalidate_list_screens(chat_key)
-        request["confirmed"] = True
-        from plugins.trade.confirmation import apply_confirmation
-        request = apply_confirmation(request)
-        response: CanonicalResponse = self._desk.execute(request)
+        response = self._desk.execute(request)
+        pending = pending_receipt(response, request["operation_id"])
+        if pending:
+            state.state = "new_order_result"
+            return self._receipt_screen(state, request["operation_id"], pending["message"])
         return self._render_new_order_result(chat_key, response)
 
     def _handle_awaiting_text(self, chat_key: Tuple[Any, ...], text: str) -> Screen:
@@ -2849,13 +2972,12 @@ class TradeWizard:
                     "Largest size near End",
                 ]
             )
-        from plugins.trade.confirmation import bind_preview
-        bind_preview(state.ladder, _ladder_fields(state))
+        button = self._preview_button(state.ladder, self._ladder_request(state))
         state.state = "ladder_confirm"
         return Screen(
             text="\n".join(lines).rstrip(),
             buttons=[
-                [_button_row(*BUTTON_LADDER_CONFIRM)],
+                [_button_row(BUTTON_LADDER_CONFIRM[0], button)],
                 [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)],
             ],
             state="ladder_confirm",
@@ -2943,30 +3065,7 @@ class TradeWizard:
         except Exception:  # noqa: BLE001
             return None
 
-    def _handle_ladder_confirm(self, chat_key: Tuple[Any, ...], suffix: str) -> Screen:
-        if suffix == "back":
-            return self._render_ladder_end_price(chat_key)
-        if suffix == "exit":
-            self.reset(chat_key)
-            return Screen(text="Trade closed.", buttons=[], state="closed")
-        if suffix != "confirm" and suffix != "resume":
-            return self._render_ladder_confirm(chat_key)
-        state = self._state_for(chat_key)
-        if suffix == "resume":
-            incomplete = state.ladder.get("incomplete") if isinstance(state.ladder.get("incomplete"), dict) else state.ladder
-            unknown = int((incomplete or {}).get("unknown_order_count") or 0)
-            if unknown > 0:
-                return Screen(
-                    text="Cannot resume: one or more children remain uncertain. Reconcile them before submitting anything else.",
-                    buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
-                    state="ladder_result",
-                )
-            if str((incomplete or {}).get("failed_stage") or "") == "gas":
-                return Screen(
-                    text="Cannot resume: the last batch was rejected before execution because the Hermes signer address balance cannot cover gas. Fund 0x38a4…daf564 with send_funds, then start a new ladder. Do not treat the last successful digest as failed.",
-                    buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
-                    state="ladder_result",
-                )
+    def _ladder_request(self, state, resume=False):
         total_volume = state.ladder.get("total_volume") or (state.ladder.get("incomplete") or {}).get("requested_volume") or ""
         execution_id = str(state.ladder.get("execution_id") or (state.ladder.get("incomplete") or {}).get("execution_id") or "").strip()
         if not execution_id:
@@ -2986,9 +3085,8 @@ class TradeWizard:
             "end_price": state.ladder.get("end_price") or "",
             "execution_id": execution_id,
             "dry_run": False,
-            "operation_id": state.ladder.get("operation_id"),
         }
-        if suffix == "resume":
+        if resume:
             request["resume"] = True
             incomplete = state.ladder.get("incomplete") if isinstance(state.ladder.get("incomplete"), dict) else {}
             if incomplete.get("child_states"):
@@ -3004,20 +3102,50 @@ class TradeWizard:
             request["total_volume_underlying"] = state.ladder.get("total_volume_underlying")
             request["volume_unit"] = state.ladder.get("qty_unit") or ""
             request["contract_size"] = state.ladder.get("contract_size") or ""
+        return request
+
+    def _handle_ladder_confirm(self, chat_key: Tuple[Any, ...], suffix: str) -> Screen:
+        if suffix == "back":
+            return self._render_ladder_end_price(chat_key)
+        if suffix == "exit":
+            self.reset(chat_key)
+            return Screen(text="Trade closed.", buttons=[], state="closed")
+        resume = suffix.startswith("resume_confirm:")
+        state = self._state_for(chat_key)
+        if resume:
+            incomplete = state.ladder.get("incomplete") if isinstance(state.ladder.get("incomplete"), dict) else state.ladder
+            unknown = int((incomplete or {}).get("unknown_order_count") or 0)
+            if unknown > 0:
+                return Screen(
+                    text="Cannot resume: one or more children remain uncertain. Reconcile them before submitting anything else.",
+                    buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
+                    state="ladder_result",
+                )
+            if str((incomplete or {}).get("failed_stage") or "") == "gas":
+                return Screen(
+                    text="Cannot resume: the last batch was rejected before execution because the Hermes signer address balance cannot cover gas. Fund 0x38a4…daf564 with send_funds, then start a new ladder. Do not treat the last successful digest as failed.",
+                    buttons=[[_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
+                    state="ladder_result",
+                )
+        request = self._claim_button(state.ladder, self._ladder_request(state, resume), suffix,
+                                     "resume_confirm" if resume else "confirm")
+        if request is None:
+            return self._stale_preview(state)
         if state.exchange in {"pacifica", "lighter", "aftermath"}:
             # Mark before calling the blocking desk: concurrent Confirm
             # callbacks see the in-flight state instead of submitting twice.
             state.state = "ladder_submitting"
         try:
-            request["confirmed"] = True
-            from plugins.trade.confirmation import apply_confirmation
-            request = apply_confirmation(request)
             response: CanonicalResponse = self._desk.execute(request)
         except Exception:
             if state.exchange in {"pacifica", "lighter", "aftermath"}:
                 state.state = "ladder_result"
             raise
+        execution_id = request["execution_id"]
         state.state = "ladder_result"
+        pending = self._pending_screen(state, response, request)
+        if pending:
+            return pending
         lines = ["Ladder"]
         data = response.data if isinstance(response.data, dict) else {}
         requested = data.get("requested")
@@ -3252,7 +3380,9 @@ class TradeWizard:
         if suffix == "inspect":
             return self._render_aftermath_incomplete_ladder(chat_key)
         if suffix == "resume":
-            return self._handle_ladder_confirm(chat_key, "resume")
+            return self._render_aftermath_resume_confirm(chat_key)
+        if suffix.startswith("resume_confirm:"):
+            return self._handle_ladder_confirm(chat_key, suffix)
         if suffix == "back":
             state = self._state_for(chat_key)
             incomplete = state.ladder.get("incomplete") if isinstance(state.ladder.get("incomplete"), dict) else None
@@ -3298,8 +3428,8 @@ class TradeWizard:
             return self._render_action(chat_key)
         if suffix == "resume":
             return self._render_aftermath_resume_confirm(chat_key)
-        if suffix == "resume_confirm":
-            return self._handle_ladder_confirm(chat_key, "resume")
+        if suffix.startswith("resume_confirm:"):
+            return self._handle_ladder_confirm(chat_key, suffix)
         if suffix == "exit":
             self.reset(chat_key)
             return Screen(text="Trade closed.", buttons=[], state="closed")
@@ -3324,10 +3454,11 @@ class TradeWizard:
             "Fresh order-slot and gas checks run before anything is submitted.",
             "",
         ] + _aftermath_volume_breakdown_lines(data)
+        state.state = "ladder_resume_confirm"
         return Screen(
             text="\n".join(lines),
-            buttons=[[_button_row(*BUTTON_LADDER_RESUME_CONFIRM)], [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
-            state="ladder_inspect",
+            buttons=[[_button_row(BUTTON_LADDER_RESUME_CONFIRM[0], self._preview_button(state.ladder, self._ladder_request(state, True), "resume_confirm"))], [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)]],
+            state="ladder_resume_confirm",
         )
 
     def _render_cancel_orders(self, chat_key: Tuple[Any, ...], refresh: bool) -> Screen:
@@ -3484,7 +3615,7 @@ class TradeWizard:
         return Screen(
             text="\n".join(lines).rstrip(),
             buttons=[
-                [_button_row("✅ Confirm Cancel", "confirm")],
+                [_button_row("✅ Confirm Cancel", self._preview_button(state.cancel, self._cancel_order_group_fields(state)))],
                 [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)],
             ],
             state="cancel_group_confirm",
@@ -3564,7 +3695,7 @@ class TradeWizard:
         return Screen(
             text="\n".join(lines).rstrip(),
             buttons=[
-                [_button_row("✅ Confirm Cancel", "confirm")],
+                [_button_row("✅ Confirm Cancel", self._preview_button(state.cancel, self._cancel_order_group_fields(state)))],
                 [_button_row("Cancel one ticket…", "tickets")],
                 [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)],
             ],
@@ -3643,7 +3774,7 @@ class TradeWizard:
         return Screen(
             text="\n".join(lines).rstrip(),
             buttons=[
-                [_button_row("✅ Confirm Cancel", "confirm")],
+                [_button_row("✅ Confirm Cancel", self._preview_button(state.cancel, self._cancel_order_fields(state)))],
                 [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)],
             ],
             state="cancel_ticket_confirm",
@@ -3658,21 +3789,15 @@ class TradeWizard:
         if suffix == "exit":
             self.reset(chat_key)
             return Screen(text="Trade closed.", buttons=[], state="closed")
-        if suffix != "confirm":
-            return self._render_mt5_cancel_ticket_confirm(chat_key)
-        request = {
-            "operation": "cancel_order",
-            "exchange": state.exchange or "",
-            "account": state.account or "",
-            "ticket": state.cancel.get("ticket"),
-            "symbol": state.cancel.get("symbol") or "",
-            "side": state.cancel.get("side") or "",
-        }
+        state = self._state_for(chat_key)
+        request = self._claim_button(state.cancel, self._cancel_order_fields(state), suffix)
+        if request is None:
+            return self._stale_preview(state)
         self._invalidate_list_screens(chat_key)
-        request["confirmed"] = True
-        from plugins.trade.confirmation import apply_confirmation
-        request = apply_confirmation(request)
         response: CanonicalResponse = self._desk.execute(request)
+        pending = self._pending_screen(state, response, request)
+        if pending:
+            return pending
         state.state = "cancel_result"
         lines = ["Cancel Orders"]
         if response.success:
@@ -3702,32 +3827,15 @@ class TradeWizard:
             return Screen(text="Trade closed.", buttons=[], state="closed")
         if suffix == "tickets" and self._is_mt5(state):
             return self._render_mt5_cancel_group(chat_key)
-        if suffix != "confirm":
-            if self._is_mt5(state):
-                return self._render_mt5_group_confirm(chat_key)
-            return self._render_cancel_confirm(chat_key)
-        request = {
-            "operation": "cancel_order_group",
-            "exchange": state.exchange or "",
-            "account": state.account or "",
-            "symbol": state.cancel.get("symbol") or "",
-            "side": state.cancel.get("side") or "",
-            "dry_run": False,
-        }
-        order_type = str(state.cancel.get("order_type") or "").strip()
-        if order_type:
-            request["order_type"] = order_type
-        tickets = list(state.cancel.get("tickets") or [])
-        if tickets:
-            request["tickets"] = tickets
-        progress = state.cancel.get("on_progress")
-        if callable(progress):
-            request["on_progress"] = progress
+        state = self._state_for(chat_key)
+        request = self._claim_button(state.cancel, self._cancel_order_group_fields(state), suffix)
+        if request is None:
+            return self._stale_preview(state)
         self._invalidate_list_screens(chat_key)
-        request["confirmed"] = True
-        from plugins.trade.confirmation import apply_confirmation
-        request = apply_confirmation(request)
         response: CanonicalResponse = self._desk.execute(request)
+        pending = self._pending_screen(state, response, request)
+        if pending:
+            return pending
         state.state = "cancel_result"
         lines = ["Cancel Orders"]
         result = getattr(response, "cancel_group", None)
@@ -4206,7 +4314,7 @@ class TradeWizard:
                 ]
             ),
             buttons=[
-                [_button_row(confirm_label, "confirm")],
+                [_button_row(confirm_label, self._preview_button(state.position, self._set_tp_fields(state)))],
                 [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)],
             ],
             state="position_tp_confirm",
@@ -4254,7 +4362,7 @@ class TradeWizard:
                 ]
             ),
             buttons=[
-                [_button_row(confirm_label, "confirm")],
+                [_button_row(confirm_label, self._preview_button(state.position, self._set_sl_fields(state)))],
                 [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)],
             ],
             state="position_sl_confirm",
@@ -4285,7 +4393,7 @@ class TradeWizard:
                 ]
             ),
             buttons=[
-                [_button_row("Confirm Close", "confirm")],
+                [_button_row("Confirm Close", self._preview_button(state.position, self._close_position_fields(state)))],
                 [_button_row(*BUTTON_BACK), _button_row(*BUTTON_EXIT)],
             ],
             state="position_close_confirm",
@@ -4550,29 +4658,15 @@ class TradeWizard:
         if suffix == "exit":
             self.reset(chat_key)
             return Screen(text="Trade closed.", buttons=[], state="closed")
-        if suffix != "confirm":
-            return self._render_position_tp_confirm(chat_key, str(self._state_for(chat_key).position.get("tp_price_input") or ""))
         state = self._state_for(chat_key)
-        request = {
-            "operation": "set_tp",
-            "exchange": state.exchange or "",
-            "account": state.account or "",
-            "symbol": state.position.get("symbol") or "",
-            "side": _request_side(state.position.get("side")),
-            "price": state.position.get("tp_price_input") if state.position.get("tp_price_input") is not None else "",
-            "dry_run": False,
-        }
-        ticket = state.position.get("ticket")
-        if ticket not in (None, ""):
-            request["ticket"] = ticket
-        tickets = self._position_request_tickets(state)
-        if tickets:
-            request["tickets"] = tickets
+        request = self._claim_button(state.position, self._set_tp_fields(state), suffix)
+        if request is None:
+            return self._stale_preview(state)
         self._invalidate_list_screens(chat_key)
-        request["confirmed"] = True
-        from plugins.trade.confirmation import apply_confirmation
-        request = apply_confirmation(request)
         response: CanonicalResponse = self._desk.execute(request)
+        pending = self._pending_screen(state, response, request)
+        if pending:
+            return pending
         return self._render_position_action_result(chat_key, response, "set_tp")
 
     def _handle_position_sl_input(self, chat_key: Tuple[Any, ...], suffix: str) -> Screen:
@@ -4589,29 +4683,15 @@ class TradeWizard:
         if suffix == "exit":
             self.reset(chat_key)
             return Screen(text="Trade closed.", buttons=[], state="closed")
-        if suffix != "confirm":
-            return self._render_position_sl_confirm(chat_key, str(self._state_for(chat_key).position.get("sl_price_input") or ""))
         state = self._state_for(chat_key)
-        request = {
-            "operation": "set_sl",
-            "exchange": state.exchange or "",
-            "account": state.account or "",
-            "symbol": state.position.get("symbol") or "",
-            "side": _request_side(state.position.get("side")),
-            "price": state.position.get("sl_price_input") if state.position.get("sl_price_input") is not None else "",
-            "dry_run": False,
-        }
-        ticket = state.position.get("ticket")
-        if ticket not in (None, ""):
-            request["ticket"] = ticket
-        tickets = self._position_request_tickets(state)
-        if tickets:
-            request["tickets"] = tickets
+        request = self._claim_button(state.position, self._set_sl_fields(state), suffix)
+        if request is None:
+            return self._stale_preview(state)
         self._invalidate_list_screens(chat_key)
-        request["confirmed"] = True
-        from plugins.trade.confirmation import apply_confirmation
-        request = apply_confirmation(request)
         response: CanonicalResponse = self._desk.execute(request)
+        pending = self._pending_screen(state, response, request)
+        if pending:
+            return pending
         return self._render_position_action_result(chat_key, response, "set_sl")
 
     def _handle_position_close_confirm(self, chat_key: Tuple[Any, ...], suffix: str) -> Screen:
@@ -4620,28 +4700,15 @@ class TradeWizard:
         if suffix == "exit":
             self.reset(chat_key)
             return Screen(text="Trade closed.", buttons=[], state="closed")
-        if suffix != "confirm":
-            return self._render_position_close_confirm(chat_key)
         state = self._state_for(chat_key)
-        request = {
-            "operation": "close_position",
-            "exchange": state.exchange or "",
-            "account": state.account or "",
-            "symbol": state.position.get("symbol") or "",
-            "side": _request_side(state.position.get("side")),
-            "dry_run": False,
-        }
-        ticket = state.position.get("ticket")
-        if ticket not in (None, ""):
-            request["ticket"] = ticket
-        tickets = self._position_request_tickets(state)
-        if tickets:
-            request["tickets"] = tickets
+        request = self._claim_button(state.position, self._close_position_fields(state), suffix)
+        if request is None:
+            return self._stale_preview(state)
         self._invalidate_list_screens(chat_key)
-        request["confirmed"] = True
-        from plugins.trade.confirmation import apply_confirmation
-        request = apply_confirmation(request)
         response: CanonicalResponse = self._desk.execute(request)
+        pending = self._pending_screen(state, response, request)
+        if pending:
+            return pending
         return self._render_position_action_result(chat_key, response, "close_position")
 
     def _handle_position_action_result(self, chat_key: Tuple[Any, ...], suffix: str) -> Screen:
@@ -5806,7 +5873,7 @@ def _protection_progress_text(
 
 
 async def _dispatch_protection_in_background(
-    adapter: Any, query: Any, chat_key: Tuple[Any, ...]
+    adapter: Any, query: Any, chat_key: Tuple[Any, ...], ident: str
 ) -> None:
     """Ack + ⏳ immediately; run the aggregate protection job off the update path.
 
@@ -5826,10 +5893,16 @@ async def _dispatch_protection_in_background(
         await _edit_query_text(query, "❌ No protection plan to execute.")
         return
 
-    job_id = str(report.get(summative_protection_ui.JOB_KEY) or "")
-    if not job_id:
-        job_id = f"{chat_key!r}:{id(plan)}"
-        report[summative_protection_ui.JOB_KEY] = job_id
+    from copy import deepcopy
+    from dataclasses import asdict
+    from .confirmation import confirmation_fingerprint
+    plan = deepcopy(plan)
+    job_id = plan.preview_id
+    if (ident != job_id or report.get(summative_protection_ui.JOB_KEY) != job_id or
+            report.get("protection_preview_hash") != confirmation_fingerprint(asdict(plan))):
+        await _edit_query_text(query, "Protection preview changed or already submitted. Nothing else was sent.")
+        return
+    report.pop(summative_protection_ui.JOB_KEY)
 
     report["protection_in_flight"] = True
     await _edit_query_text(query, _protection_progress_text(state, total=plan.position_count), None)
@@ -6123,7 +6196,7 @@ async def _dispatch_aftermath_ladder_in_background(
     asyncio.create_task(_job())
 
 
-async def _dispatch_cancel_group_in_background(adapter: Any, query: Any, chat_key: Tuple[Any, ...]) -> None:
+async def _dispatch_cancel_group_in_background(adapter: Any, query: Any, chat_key: Tuple[Any, ...], suffix: str) -> None:
     """Ack + ⏳ immediately; run cancel off the Telegram update path."""
     state = _WIZARD._state_for(chat_key)
     if state.cancel.get("in_flight"):
@@ -6176,7 +6249,7 @@ async def _dispatch_cancel_group_in_background(adapter: Any, query: Any, chat_ke
         pump_task = asyncio.create_task(_pump())
         screen: Optional[Screen] = None
         try:
-            screen = await asyncio.to_thread(_WIZARD.handle_callback, chat_key, "confirm")
+            screen = await asyncio.to_thread(_WIZARD.handle_callback, chat_key, suffix)
         except Exception:
             logger.exception("trade wizard: background cancel failed")
         finally:
@@ -6261,30 +6334,30 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
 
         # Aggregate protection confirm → run the job off the update path so
         # the event loop stays responsive (same pattern as the group cancel).
-        if suffix == f"{summative_protection_ui.PROT_PREFIX}:confirm":
+        if suffix.startswith(f"{summative_protection_ui.PROT_PREFIX}:confirm:"):
             try:
-                await _dispatch_protection_in_background(adapter, query, chat_key)
+                await _dispatch_protection_in_background(adapter, query, chat_key, suffix.rsplit(":", 1)[1])
             except Exception:
                 logger.exception("trade wizard: background protection dispatch failed")
             return
 
         # ladder_confirm + confirm → show progress before the long write.
-        if suffix in {"confirm", "resume"}:
+        if suffix.startswith(("confirm:", "resume_confirm:")):
             try:
                 state = _WIZARD._state_for(chat_key)
                 current = getattr(state, "state", None)
                 if (
                     state.exchange == "aftermath"
-                    and suffix in {"confirm", "resume"}
-                    and current in {"ladder_confirm", "ladder_result", "ladder_inspect", "action"}
+                    and suffix.startswith(("confirm:", "resume_confirm:"))
+                    and current in {"ladder_confirm", "ladder_resume_confirm"}
                 ):
                     await _dispatch_aftermath_ladder_in_background(adapter, query, chat_key, suffix)
                     return
-                if current in {"ladder_confirm", "ladder_result", "ladder_inspect", "action"}:
+                if current in {"ladder_confirm", "ladder_resume_confirm"}:
                     from plugins.trade.progress_dispatcher import dispatch_ladder_progress  # noqa: PLC0415
                     if await dispatch_ladder_progress(adapter, query, chat_key, suffix, _WIZARD):
                         return
-                if suffix == "confirm" and current == "ladder_confirm":
+                if suffix.startswith("confirm:") and current == "ladder_confirm":
                     await query.edit_message_text(
                         text=(
                             "⏳ Submitting ladder…\n"
@@ -6293,8 +6366,8 @@ async def handle_trade_callback(adapter: Any, query: Any, data: str) -> None:
                         ),
                         reply_markup=None,
                     )
-                elif suffix == "confirm" and current == "cancel_group_confirm":
-                    await _dispatch_cancel_group_in_background(adapter, query, chat_key)
+                elif suffix.startswith("confirm:") and current == "cancel_group_confirm":
+                    await _dispatch_cancel_group_in_background(adapter, query, chat_key, suffix)
                     return
             except Exception:
                 pass

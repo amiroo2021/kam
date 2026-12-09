@@ -600,6 +600,8 @@ class WebTrade2Phase2Service:
         if gate:
             return {"_http_status": gate[0], **gate[1]}
 
+        if market_type != "futures":
+            return {"success": False, "error": {"code": "UNSUPPORTED_MARKET", "message": "This write desk is futures only."}}
         cap_err = self._require_capability(exchange, "new_order")
         if cap_err:
             return cap_err
@@ -697,10 +699,14 @@ class WebTrade2Phase2Service:
             "notional": _fmt_dec(notional),
             "reduce_only": bool(reduce_only),
         }
-        preview_id = self.previews.issue(plan)
+        plan["dry_run"] = self.dry_run
+        plan["audience"] = "webtrade2"
+        preview_id = self.previews.issue_write(plan, self.desk)
         return {
             "success": True,
             "preview_id": preview_id,
+            "operation_id": plan["operation_id"],
+            "dry_run": plan["dry_run"],
             "kind": "order",
             "exchange": exchange,
             "account": account,
@@ -740,6 +746,8 @@ class WebTrade2Phase2Service:
         gate = self._gate()
         if gate:
             return {"_http_status": gate[0], **gate[1]}
+        if market_type != "futures":
+            return {"success": False, "error": {"code": "UNSUPPORTED_MARKET", "message": "This write desk is futures only."}}
         cap_err = self._require_capability(exchange, "ladder")
         if cap_err:
             return cap_err
@@ -847,10 +855,14 @@ class WebTrade2Phase2Service:
             },
             "reduce_only": bool(reduce_only),
         }
-        preview_id = self.previews.issue(plan)
+        plan["dry_run"] = self.dry_run
+        plan["audience"] = "webtrade2"
+        preview_id = self.previews.issue_write(plan, self.desk)
         return {
             "success": True,
             "preview_id": preview_id,
+            "operation_id": plan["operation_id"],
+            "dry_run": plan["dry_run"],
             "kind": "ladder",
             "exchange": exchange,
             "account": account,
@@ -882,7 +894,9 @@ class WebTrade2Phase2Service:
         gate = self._gate()
         if gate:
             return {"_http_status": gate[0], **gate[1]}
-        plan, err = self.previews.consume(str(preview_id or ""))
+        plan, err = self.previews.consume(str(preview_id or ""), audience="webtrade2", client=self.desk)
+        if err == "PREVIEW_CONSUMED":
+            return self.previews.receipt(plan, self.desk)
         if err or not plan:
             return {
                 "success": False,
@@ -895,6 +909,23 @@ class WebTrade2Phase2Service:
                     }.get(err or "", "Invalid preview."),
                 },
             }
+        if not plan.get("request"):
+            return {"success": False, "error": {"code": "PREVIEW_INVALID", "message": "Re-open preview."}}
+        result = self._execute_plan(plan, preview_id)
+        result["operation_id"] = plan["operation_id"]
+        self.previews.remember(plan, result)
+        return result
+
+    def _execute_plan(self, plan, preview_id):
+        from ..confirmation import apply_confirmation, pending_receipt
+        if plan.get("dry_run") is not self.dry_run:
+            return {"success": False, "error": {"code": "MODE_CHANGED", "message": "Re-open preview."}}
+        if plan["kind"] == "management":
+            fields = dict(plan["fields"])
+            operation, exchange, account = [fields.pop(k) for k in ("operation", "exchange", "account")]
+            return self._one_shot(operation=operation, exchange=exchange, account=account,
+                                  symbol=fields.pop("symbol"), side=fields.pop("side", ""), extra=fields,
+                                  preview_kind=plan["preview_kind"], approved=plan)
         exchange = str(plan.get("exchange") or "")
         account = str(plan.get("account") or "")
         kind = str(plan.get("kind") or "")
@@ -981,22 +1012,11 @@ class WebTrade2Phase2Service:
                     error_code="LIVE_OPERATION_NOT_ALLOWED",
                 )
                 return op_gate
-            req = {
-                "operation": "new_order",
-                "exchange": exchange,
-                "account": account,
-                "symbol": symbol,
-                "side": side,
-                "order_type": "limit",
-                "volume": plan.get("final_size"),
-                "price": plan.get("final_price"),
-                "confirmed": True,
-                "operation_id": plan.get("operation_id"),
-            }
-            from ..confirmation import apply_confirmation
-            req = apply_confirmation(req)
+            req = apply_confirmation(plan["request"])
             t0 = time.perf_counter()
             resp = self.desk.execute(req)
+            if pending := pending_receipt(resp, req["operation_id"]):
+                return pending
             desk_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             ok = bool(getattr(resp, "success", False))
             order = _to_plain(getattr(resp, "order", None))
@@ -1145,26 +1165,11 @@ class WebTrade2Phase2Service:
                     error_code="LIVE_OPERATION_NOT_ALLOWED",
                 )
                 return op_gate
-            exec_body = plan.get("exec") or {}
-            req = {
-                "operation": "ladder",
-                "exchange": exchange,
-                "account": account,
-                "symbol": exec_body.get("symbol") or symbol,
-                "side": exec_body.get("side") or side,
-                "distribution": exec_body.get("distribution"),
-                "order_count": exec_body.get("order_count"),
-                "total_volume": exec_body.get("total_volume"),
-                "start_price": exec_body.get("start_price"),
-                "end_price": exec_body.get("end_price"),
-                "preview_children": plan.get("children"),
-                "confirmed": True,
-                "operation_id": plan.get("operation_id"),
-            }
-            from ..confirmation import apply_confirmation
-            req = apply_confirmation(req)
+            req = apply_confirmation(plan["request"])
             t0 = time.perf_counter()
             resp = self.desk.execute(req)
+            if pending := pending_receipt(resp, req["operation_id"]):
+                return pending
             desk_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             ok = bool(getattr(resp, "success", False))
             ladder = _to_plain(getattr(resp, "ladder", None))
@@ -1278,7 +1283,7 @@ class WebTrade2Phase2Service:
         symbol: str,
         side: str = "",
         extra: Optional[Dict[str, Any]] = None,
-        preview_kind: str,
+        preview_kind: str, approved=None,
     ) -> Dict[str, Any]:
         gate = self._gate()
         if gate:
@@ -1292,6 +1297,19 @@ class WebTrade2Phase2Service:
         cap_err = self._require_capability(exchange, operation)
         if cap_err:
             return cap_err
+
+        req: Dict[str, Any] = {
+            "operation": operation,
+            "exchange": exchange,
+            "account": account,
+            "symbol": symbol,
+        }
+        if normalized_side:
+            req["side"] = normalized_side
+        if extra:
+            req.update(extra)
+        if approved is None:
+            return self.previews.management(req, self.desk, audience="webtrade2", dry_run=self.dry_run, preview_kind=preview_kind)
 
         if self.dry_run:
             status = "DRY_RUN"
@@ -1328,18 +1346,8 @@ class WebTrade2Phase2Service:
             )
             return out
 
-        req: Dict[str, Any] = {
-            "operation": operation,
-            "exchange": exchange,
-            "account": account,
-            "symbol": symbol,
-        }
-        if normalized_side:
-            req["side"] = normalized_side
-        if extra:
-            req.update(extra)
-        from ..confirmation import apply_confirmation
-        req = apply_confirmation(req)
+        from ..confirmation import apply_confirmation, pending_receipt
+        req = apply_confirmation(approved["request"])
         # LIVE-path gate (Step 8): block desk.execute when the account is
         # not in the LIVE allowlist. This MUST run before TradeDesk.execute.
         live_gate = self._gate_live_account(exchange, account)
@@ -1380,6 +1388,8 @@ class WebTrade2Phase2Service:
             return op_gate
         t0 = time.perf_counter()
         resp = self.desk.execute(req)
+        if pending := pending_receipt(resp, req["operation_id"]):
+            return pending
         desk_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         ok = bool(getattr(resp, "success", False))
         status = "SUBMITTED" if ok else "REJECTED"
