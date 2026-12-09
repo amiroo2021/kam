@@ -1777,7 +1777,7 @@ def _place_sequential(credentials: Mapping[str, str], items: List[Dict[str, Any]
                 try:
                     _emit_progress_entry(request,
                         status="acknowledged",
-                        placed=accepted_n,
+                        placed=idx + 1,
                         total=total,
                         symbol=native,
                         submission_mode="sequential",
@@ -2038,10 +2038,15 @@ def _handle_ladder(account: str, request: Mapping[str, Any]):
         verified = accepted == order_count and unknown_n == 0 and rejected == 0 and unsubmitted_n == 0
         status = "success" if verified else ("unknown" if unknown_n else ("partial" if accepted else "failed"))
         _emit_progress_entry(request,
-            status="complete", placed=accepted, total=order_count,
+            status="complete",
+            placed=accepted + rejected + unknown_n,
+            total=order_count,
             symbol=native,
             submission_mode="sequential",
             accepted=accepted,
+            rejected=rejected,
+            unknown=unknown_n,
+            unsubmitted=unsubmitted_n,
             accepted_volume=_format_decimal(accepted_volume),
             elapsed_seconds=max(0.0, time.monotonic() - t0),
             milestone=True,

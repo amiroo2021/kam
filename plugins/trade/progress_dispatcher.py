@@ -129,7 +129,11 @@ async def dispatch_ladder_progress(
         submission_mode=mode,
         confirm_label=volume_label(vmode),
     )
-    await _edit_query_text(query, ladder_progress_text(initial_payload), None)
+    # Do not await Telegram before the ladder job is scheduled. A slow or
+    # failing edit must not delay the first exchange submission.
+    asyncio.create_task(
+        _edit_query_text(query, ladder_progress_text(initial_payload), None)
+    )
 
     # ── 5. shared pump machinery (identical to Aftermath) ──
     loop = asyncio.get_running_loop()

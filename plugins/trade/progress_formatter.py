@@ -13,7 +13,59 @@ the wizard is updated. Until then this module lives independently.
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Optional
+
+
+def _volume_text(value: Any, *, drop_zero: bool = False) -> Optional[str]:
+    """Return a displayable volume, or None when it is absent.
+
+    A confirmed volume of zero is not confirmation. Do not print it.
+    """
+    if value is None or value == "":
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if drop_zero:
+        try:
+            if Decimal(text) == 0:
+                return None
+        except InvalidOperation:
+            pass
+    return text
+
+
+def _outcome_label(info: Mapping[str, Any]) -> Optional[str]:
+    """Name the terminal result. In-progress frames stay unlabeled."""
+    status = str(info.get("status") or "").strip().lower()
+    if status in {"", "submitting", "preparing ladder", "building", "waiting for exchange"}:
+        return None
+    unknown = int(info.get("unknown") or 0)
+    unsubmitted = int(info.get("unsubmitted") or 0)
+    total = int(info.get("total") or 0)
+    accepted = info.get("accepted")
+    rejected = info.get("rejected")
+    acc = int(accepted) if accepted is not None else None
+    rej = int(rejected) if rejected is not None else None
+    verified = _volume_text(info.get("confirmed_volume"), drop_zero=True) is not None
+    if unknown:
+        return "Ambiguous submission"
+    if unsubmitted and status != "acknowledged":
+        return "Interrupted submission — unsubmitted orders remain"
+    if status == "acknowledged" and not verified:
+        return None if unsubmitted else "Verification pending"
+    if acc == 0 and rej is not None and total and rej == total:
+        return "Total rejection"
+    if acc and rej:
+        return "Partial success"
+    if acc is not None and total and acc == total and not unsubmitted:
+        return "Complete success"
+    if status == "rejected" and acc in (None, 0):
+        return "Total rejection"
+    if status == "complete" and acc and total and acc < total:
+        return "Partial success"
+    return None
 
 
 def ladder_progress_text(payload: Optional[Mapping[str, Any]] = None) -> str:
@@ -44,9 +96,9 @@ def ladder_progress_text(payload: Optional[Mapping[str, Any]] = None) -> str:
     if confirm_label:
         # Label follows the volume kind actually present: an accepted amount must
         # never be displayed as "Confirmed" (accepted != independently confirmed).
-        if info.get("confirmed_volume"):
+        if _volume_text(info.get("confirmed_volume"), drop_zero=True):
             vol, label = info["confirmed_volume"], confirm_label
-        elif info.get("accepted_volume"):
+        elif _volume_text(info.get("accepted_volume")):
             # Keep an agent-declared label (e.g. MT5 "Posted volume"); only the
             # generic confirmed label is remapped to the accepted kind.
             generic = confirm_label in ("", "Confirmed volume")
@@ -61,9 +113,9 @@ def ladder_progress_text(payload: Optional[Mapping[str, Any]] = None) -> str:
         # Fallback when no confirm_label was supplied (e.g. a raw frame): show the
         # genuine volume that is present, with a label that names its real kind.
         # Never show 0 while a real accepted/submitted volume is in the frame.
-        if info.get("confirmed_volume"):
+        if _volume_text(info.get("confirmed_volume"), drop_zero=True):
             vol, label = info["confirmed_volume"], "Confirmed volume"
-        elif info.get("accepted_volume"):
+        elif _volume_text(info.get("accepted_volume")):
             vol, label = info["accepted_volume"], "Accepted volume"
         elif info.get("submitted_volume"):
             vol, label = info["submitted_volume"], "Submitted volume"
@@ -117,6 +169,9 @@ def ladder_progress_text(payload: Optional[Mapping[str, Any]] = None) -> str:
     # ── elapsed ──
     elapsed = int(float(info.get("elapsed_seconds") or 0))
     lines.append(f"Elapsed: {elapsed}s")
+    outcome = _outcome_label(info)
+    if outcome:
+        lines.append(f"Outcome: {outcome}")
 
     # ── backoff (only when present) ──
     backoff = info.get("backoff_seconds")
