@@ -1,15 +1,15 @@
 {
   "product": "kam",
   "status": "alpha",
-  "release_series": "0.1.0a6",
-  "tradecore_version": "0.1.0a6",
-  "wheel": "tradecore-0.1.0a6-py3-none-any.whl",
-  "wheel_sha256": "f80187704a0306ce367d7f4265df6e60e582bd7adfe8aca3ebe210ca10bb68e7",
-  "tradecore_source_commit": "6590ef587c2fcae3f0068480cf7203aa7c252cef",
+  "release_series": "0.1.0a7",
+  "tradecore_version": "0.1.0a7",
+  "wheel": "tradecore-0.1.0a7-py3-none-any.whl",
+  "wheel_sha256": "15508d06ba95f7efcef2be352f7356c3db7acac722729a1ab41750f508b05cbc",
+  "tradecore_source_commit": "7b88bb5d42d579ffc9d40b7eb103ece84bce3a4e",
   "entrypoint": "./install.sh",
   "install_guide": "README.md",
   "update": "./update.sh",
-  "offline_entrypoint": "./release",
-  "tradecore_tag_commit": "f140a995ce23c3cc1f3097d6ec47dc70972cf7e9",
+  "verify": "./verify.sh",
+  "tradecore_tag_commit": "7b88bb5d42d579ffc9d40b7eb103ece84bce3a4e",
   "target": "linux-x86_64-cp311-release-v1"
 }

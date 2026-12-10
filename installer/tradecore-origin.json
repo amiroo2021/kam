@@ -17,7 +17,7 @@
     "tradecore/browser_assets/webtrade2/lightweight-charts.standalone.production.js": "46fc69534ec098f095bbcd1d9a26d693d39a8b9eeff7343536765b3dd28c2bdf",
     "tradecore/browser_assets/webtrade2/operation-receipts.js": "c0de168085395b860d0cc07c75ab2d52eb468ea807ea20a65621a62cd18aa61a",
     "tradecore/browser_assets/webtrade2/style.css": "6b31396e9a5d4271b8bc981641d64ebe1327ca2efd1ef14f4bd69d5af0fa4b84",
-    "tradecore/browser_resources.py": "3e08149caa00b8864cbbf806bb1c894d79251b156c8537b9993282826d4a40a7",
+    "tradecore/browser_resources.py": "b48ef35874a941ed0b55cb384e7a8f05f7a11c3aedcfea0ea05f86ce6f1cd1f9",
     "tradecore/candle_payloads.py": "e5b0cf5301fa97565b762bf4d1a90c95c659662f7e8ac6f49d0b79581a9cd17c",
     "tradecore/candle_read.py": "c9fdacacac222d3b29e37a4cbfd787d61413bf91d8aa25d24a9280bd3223e4f7",
     "tradecore/canonical.py": "0eda329c1193ec97f0de3ccfac317d56cf05877420ef259158a64948d54f5f04",
@@ -97,6 +97,6 @@
     "tradecore/webtrade_routes.py": "44213df0b93088fc83dc7c05443cadb41b109fc6aee83406089c4c1ab1a23cbf",
     "tradecore/webtrade_service.py": "d72fc33c4bc0f3eb751131654a0b0e5d06be97c0c4a23b1a3eca628d010c738f"
   },
-  "version": "0.1.0a6",
-  "wheel_sha256": "f80187704a0306ce367d7f4265df6e60e582bd7adfe8aca3ebe210ca10bb68e7"
+  "version": "0.1.0a7",
+  "wheel_sha256": "15508d06ba95f7efcef2be352f7356c3db7acac722729a1ab41750f508b05cbc"
 }

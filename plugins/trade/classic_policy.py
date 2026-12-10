@@ -9,6 +9,7 @@ from contextlib import contextmanager, ExitStack
 # state. Never create or modify a unified owner record, journal, or unit.
 STATE = Path('/var/lib/kam-trade-backend')
 GRANT = 'classic.writer'
+LIGHT_BASE = Path('/opt/kam')
 
 
 READS = frozenset({'balance', 'positions_orders', 'positions', 'open_orders',
@@ -23,14 +24,14 @@ def _private(path, kind, mode):
 
 
 @contextmanager
-def _locked(exclusive=False):
+def _locked(exclusive=False, *, nonblocking=False):
     _private(STATE, stat.S_ISDIR, 0o700)
     if {p.name for p in STATE.iterdir()} != {'owner.lock', GRANT}:
         raise ValueError('conflicting or incomplete writer state')
     _private(STATE / 'owner.lock', stat.S_ISREG, 0o600)
     _private(STATE / GRANT, stat.S_ISREG, 0o600)
     with (STATE / 'owner.lock').open('rb') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        fcntl.flock(lock, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | (fcntl.LOCK_NB if nonblocking else 0))
         yield STATE / GRANT
 
 
@@ -38,6 +39,14 @@ def grant_value(root):
     """The immutable release direct grant expires on boot or deployment replacement."""
     import json
     root=Path(root).resolve();base=Path('/opt/kam-classic-private')
+    if root.parent.parent == LIGHT_BASE/'releases':
+        import re
+        rec=json.loads((LIGHT_BASE/'installed.json').read_text())
+        if (rec.get('product')!='kam' or rec.get('pending') is not False or root.name!='source'
+                or (LIGHT_BASE/'current').resolve(strict=True)!=root.parent or rec.get('revision')!=root.parent.name
+                or not re.fullmatch('[0-9a-f]{40}',root.parent.name) or not re.fullmatch('[0-9a-f]{32}',str(rec.get('deployment','')))):
+            raise ValueError('release is not the committed Classic deployment')
+        return json.dumps({'root':str(root),'deployment':rec['deployment'],'boot':Path('/proc/sys/kernel/random/boot_id').read_text().strip()},sort_keys=True)
     if root.parent.parent != base/'releases': return str(root)  # checkpoint development trees; never matches a release grant
     active=json.loads((base/'active.json').read_text()); deployment=json.loads((base/'epoch.json').read_text())
     if (base/'pending.json').exists() or active['rev']!=root.parent.name or not isinstance(deployment,str) or len(deployment)!=32:
