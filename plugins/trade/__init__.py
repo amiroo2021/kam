@@ -160,18 +160,7 @@ def register(ctx: Any) -> None:
             handler=_handle_tradespot_slash,
             description="Open the spot trading wizard",
         )
-        _try_register_command(
-            ctx,
-            "backtest",
-            handler=_handle_backtest_slash,
-            description="Open the backtest wizard",
-        )
-        _try_register_command(
-            ctx,
-            "fibolearn",
-            handler=_handle_fibolearn_slash,
-            description="Open the FiboLearn read-only research wizard",
-        )
+        # Telegram-only legacy line: /backtest and /fibolearn are not installed.
 
 
 # ---------------------------------------------------------------------------
@@ -191,8 +180,6 @@ def registered_commands() -> List[str]:
     if caps.get("trade"):
         out.append("trade")
         out.append("tradespot")
-        out.append("backtest")
-        out.append("fibolearn")
     return out
 
 

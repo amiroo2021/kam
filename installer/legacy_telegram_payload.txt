@@ -1,0 +1,71 @@
+# Telegram-only legacy payload (relative to plugins/trade/).
+# Generated from the static import closure of wizard, tradespot_wizard, candles,
+# tradedesk, spotdesk and all agents. webtrade/__init__.py is replaced by a stub
+# at install time; webtrade/app.py, auth, config, formatting, preview_plans,
+# service and __main__ are web-only and excluded. webtrade/marketdata.py is kept
+# because candles.py imports it for exchange candle fetches.
+__init__.py
+agents/__init__.py
+agents/_aftermath_sui_transport.py
+agents/_sui_signer.py
+agents/nado_rate_limit.py
+agents/x_aftermath_agent.py
+agents/x_apex_agent.py
+agents/x_arcus_agent.py
+agents/x_aster_agent.py
+agents/x_azverse_agent.py
+agents/x_azverse_agent_spot.py
+agents/x_binance_agent.py
+agents/x_bulk_agent.py
+agents/x_edgex_agent.py
+agents/x_hibachi_agent.py
+agents/x_hyperliquid_agent.py
+agents/x_hyperliquid_spot_agent.py
+agents/x_hyperliquid_spot_ladder.py
+agents/x_lighter_agent.py
+agents/x_mexc_agent.py
+agents/x_mexc_agent_spot.py
+agents/x_mt5_agent.py
+agents/x_nado_agent.py
+agents/x_ondoperps_agent.py
+agents/x_pacifica_agent.py
+agents/x_perpl_agent.py
+agents/x_phemex_agent.py
+agents/x_qfex_agent.py
+agents/x_raydium_agent.py
+agents/x_reya_agent.py
+agents/x_rise_agent.py
+agents/x_vestmarkets_agent.py
+agents/x_weex_agent.py
+candles.py
+canonical.py
+instrument_picker.py
+ladder_math.py
+portfolio_report.py
+progress_contract.py
+progress_dispatcher.py
+progress_formatter.py
+spot_ladder.py
+spotdesk.py
+summative_progress.py
+summative_protection.py
+summative_protection_exec.py
+summative_protection_ui.py
+summative_report_ui.py
+tradedesk.py
+tradespot_wizard.py
+vendor/mt5_bridge/__init__.py
+vendor/mt5_bridge/protocol/__init__.py
+vendor/mt5_bridge/protocol/message_handler.py
+vendor/mt5_bridge/protocol/models.py
+vendor/mt5_bridge/server/__init__.py
+vendor/mt5_bridge/server/tcp_server.py
+vendor/mt5_bridge/timing/__init__.py
+vendor/mt5_bridge/timing/analyzer.py
+vendor/mt5_bridge/timing/collector.py
+vendor/mt5_bridge/timing/models.py
+vendor/mt5_bridge/timing/reporter.py
+vendor/mt5_bridge/trading/__init__.py
+vendor/mt5_bridge/trading/bridge.py
+webtrade/marketdata.py
+wizard.py
