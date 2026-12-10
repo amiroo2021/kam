@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -96,7 +97,7 @@ def _step(msg: str) -> None:
 
 
 def preflight(hermes_root: Path, allow_existing: bool) -> Path:
-    """Validate the explicit Hermes tree. Returns the Hermes venv python."""
+    """Validate the explicit Hermes tree. Use the environment interpreter selected by the shell launcher."""
     _step("Preflight")
     if not (hermes_root / "hermes_cli" / "__init__.py").is_file():
         raise K.InstallError(f"not a Hermes tree (no hermes_cli): {hermes_root}")
@@ -106,17 +107,14 @@ def preflight(hermes_root: Path, allow_existing: bool) -> Path:
     _ok(f"Hermes tree: {hermes_root}")
     _ok(f"Telegram adapter: {adapter.relative_to(hermes_root)}")
 
-    python_exe = hermes_root / "venv" / "bin" / "python"
-    if not python_exe.is_file():
-        raise K.InstallError(f"Hermes venv python missing: {python_exe}")
-    out = subprocess.run(
-        [str(python_exe), "-c", "import sys, json; print(json.dumps(list(sys.version_info[:3])))"],
-        capture_output=True, text=True, check=True,
-    )
-    version = tuple(json.loads(out.stdout))
-    if version < MIN_PYTHON:
-        raise K.InstallError(f"Hermes venv python {version} is older than {MIN_PYTHON}")
-    _ok(f"Hermes venv python {'.'.join(map(str, version))}: {python_exe}")
+    python_exe = Path(sys.executable)  # do not resolve the venv's symlink to the base Python
+    if sys.prefix == sys.base_prefix or not (Path(sys.prefix) / "pyvenv.cfg").is_file():
+        raise K.InstallError("not a Hermes dependency environment: " + str(python_exe)
+                             + "; set HERMES_PYTHON to the environment's bin/python, not the base Python")
+    if sys.version_info < MIN_PYTHON:
+        raise K.InstallError(f"Hermes Python {sys.version.split()[0]} is older than {MIN_PYTHON}")
+    _ok(f"Hermes Python {sys.version.split()[0]}: {python_exe}")
+    _ok(f"Dependency environment: {sys.prefix}")
 
     existing = hermes_root / PLUGIN_DST_REL
     if existing.exists() and not allow_existing:
@@ -294,8 +292,8 @@ def verify_imports(hermes_root: Path, python_exe: Path) -> None:
 
 def main(argv: List[str]) -> int:
     ap = argparse.ArgumentParser(description="Install Telegram /trade and /tradespot (legacy classic line)")
-    ap.add_argument("--hermes-root", required=True, help="Hermes application tree (contains hermes_cli/ and venv/)")
-    ap.add_argument("--hermes-home", default=str(Path.home() / ".hermes"), help="Hermes state directory")
+    ap.add_argument("--hermes-root", required=True, help="Hermes application tree (contains hermes_cli/)")
+    ap.add_argument("--hermes-home", default=os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")), help="Hermes state directory")
     ap.add_argument("--dry-run", action="store_true", help="plan only, no writes")
     ap.add_argument("--skip-deps", action="store_true", help="do not install Python dependencies")
     ap.add_argument("--allow-existing", action="store_true", help="overwrite an existing plugins/trade tree")
