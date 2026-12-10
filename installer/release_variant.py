@@ -8,6 +8,35 @@ from release_custody import STATE,DATA
 UNITS={r:('system','kam-classic-'+r+'.service') for r in ('telegram','webtrade','webtrade2')}
 
 
+def local_inventory(rec, probe):
+    # Inspect known standalone entry points as well as both managers. Never print argv.
+    from release_lifecycle import empty_groups
+    seen={int(probe(UNITS[r])['MainPID']) for r in (rec or {}).get('units',{})}
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdecimal() or int(entry.name) in seen: continue
+        try: argv=(entry/'cmdline').read_bytes().split(b'\0')
+        except (FileNotFoundError,ProcessLookupError):continue
+        markers=(b'plugins.trade.webtrade',b'plugins.trade.backend_admin',b'/plugins/trade/',b'run_trade_socket_frontend.py',b'release_boot.py')
+        need(not (any(any(m in arg for m in markers) for arg in argv) or (b'gateway' in argv and any(b'hermes' in arg for arg in argv))), 'unmanaged local writer process')
+    names={'kam-trade-backend','hermes-gateway','webtrade','webtrade2','trade-web','kam-socket-hermes-gateway','kam-socket-webtrade','kam-socket-webtrade2'}
+    empty_groups({n+'.service' for n in names}|{u[1] for r,u in UNITS.items() if r not in (rec or {}).get('units',{})},set())
+
+
+def inspect_fresh(probe):
+    fence(True,probe);local_inventory(None,probe)
+
+
+def pre_stop(rec,probe):
+    need(STATE.is_dir(), 'missing direct owner state')
+    local_inventory(rec,probe)
+    with authority():pass  # Exclusive lock waits for already admitted direct operations.
+
+
+def maintenance(rec, probe):
+    # Hold the direct admission/grant lock across the last custody check and stop.
+    return authority()
+
+
 def fence(fresh,probe):
     for name in ('kam-trade-backend','hermes-gateway','webtrade','webtrade2','trade-web','kam-socket-hermes-gateway','kam-socket-webtrade','kam-socket-webtrade2'):
         for scope in ('system','user'):

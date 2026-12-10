@@ -44,15 +44,12 @@ def boot(role):
         for name in ('wizard','tradespot_wizard'):importlib.import_module('plugins.trade.'+name).register_serving()
         rows={s:measure(s) for s in ('telegram-perp','telegram-spot')}
     else:
+        from release_web import endpoint, serve
+        endpoint(role)  # check before app construction can generate a session secret
         mod=importlib.import_module('plugins.trade.'+role+'.app');app=mod.app;rows={role:measure(role)}
     pid=os.getpid();bootid=Path('/proc/sys/kernel/random/boot_id').read_text().strip();ticks=Path('/proc/self/stat').read_text().rsplit(')',1)[1].split()[19];write(Path('/run/kam-classic-private')/(role+'.json'),{'pid':pid,'boot':bootid,'ticks':ticks,'rev':dest.name,'slots':rows})
     if role=='telegram':sys.argv=['hermes','gateway','run'];runpy.run_module('hermes_cli.main',run_name='__main__',alter_sys=True)
-    elif role=='webtrade':
-        # The pinned WebTrade CLI hardcodes a wildcard bind. Serve the same measured
-        # ASGI object and configured port, without delegating the bind to that CLI.
-        import uvicorn
-        uvicorn.run(app,host='127.0.0.1',port=mod.load_config().port,reload=False,log_level='info')
-    else:runpy.run_module('plugins.trade.'+role,run_name='__main__',alter_sys=True)
+    else:serve(role)
 
 if __name__=='__main__':
     role,=sys.argv[1:];sys.argv=['backend_admin','serve'] if role=='backend' else [role];boot(role)

@@ -64,20 +64,24 @@ def preflight_profile(role):
             k,s,v=l.partition('=');
             if s:keys[k.strip()]=v.strip().strip('\"').strip("'")
         need(all(any(keys.get(pre+t) for pre in prefix) for t in ('PASSWORD','SESSION_SECRET')),'web credentials must be provisioned privately')
-        if PRODUCT=='unitrade':need(all(k.startswith(('WEB_','WEBTRADE2_','TRADE_WEB_')) for k in keys),'unexpected backend settings in web frontend profile')
+        if PRODUCT=='unitrade':need(all(k.startswith(('WEB_','WEBTRADE_','WEBTRADE2_','TRADE_WEB_')) for k in keys),'unexpected backend settings in web frontend profile')
 
 
 def custody_abi(dest):
     # Conservative, non-negotiable policy: without a separately reviewed migration,
     # only revisions interpreting custody identically may share existing money state.
-    src=dest/'source';h=hashlib.sha256()
+    return custody_abi_source(dest/'source')
+
+
+def custody_abi_source(src):
+    h=hashlib.sha256()
     inputs=[src/'installer/tradecore-origin.json',*(src/'installer/release-lock'/n for n in ('product.lock','worker.lock','gateway.json','installation-collisions.json'))]
     inputs += [p for p in (src/'plugins/trade').rglob('*') if p.is_file() and 'tests' not in p.parts and '__pycache__' not in p.parts]
     for p in sorted(inputs):h.update(p.relative_to(src).as_posix().encode()+b'\0'+bytes.fromhex(hashfile(p)))
     return h.hexdigest()
 
 
-def render(dest,roles,variant):
+def render(dest,roles,variant,public=False):
     chosen=['backend',*roles] if PRODUCT=='unitrade' else roles
     bodies={};cfg=variant.configuration(dest,roles);src=dest/'source';exe=dest/'product/bin/python';site=dest/'gateway';telegram_target=site/'plugins/platforms/telegram/adapter.py'
     if 'telegram' in roles:
@@ -92,11 +96,14 @@ def render(dest,roles,variant):
             root=Path(tmp)/'gateway';target=root/telegram_target.relative_to(site);target.parent.mkdir(parents=True);shutil.copyfile(telegram_target,target);stub=Path(tmp)/'profile';stub.mkdir();(stub/'config.yaml').write_text(initial_config(profile('telegram')));result=apply_adapter_wiring(hermes_root=root,hermes_home=stub,capabilities=['trade']);need(result['ok'] and verify_adapter_wiring(hermes_root=root,capabilities=['trade'])[0],'unsupported Telegram adapter');cfg['telegram_adapter.py']=target.read_text();cfg['telegram-profile.yaml']=(stub/'config.yaml').read_text();cfg['telegram-manifest.json']=json.dumps({'capabilities':{'trade':True}})+'\n'
     if 'telegram' in roles:need((dest/'gateway-serving/plugins/platforms/telegram/adapter.py').read_text()==cfg['telegram_adapter.py'],'gateway serving layout/configuration mismatch')
     for role in chosen:preflight_profile(role)
-    bodies=unit_bodies(dest,chosen,variant.UNITS)
-    return dict(schema=1,rev=dest.name,roles=roles,units=bodies,config=cfg,custody_abi=custody_abi(dest))
+    bodies=unit_bodies(dest,chosen,variant.UNITS,public=public)
+    return dict(schema=1,rev=dest.name,roles=roles,units=bodies,config=cfg,custody_abi=custody_abi(dest),**({'channel':'public'} if public else {}))
 
 
-def unit_bodies(dest,chosen,units):
+def unit_bodies(dest,chosen,units,public=None):
+    # Native process-origin verification regenerates the effective unit bodies.
+    if public is None:
+        installed=load(ACTIVE) or {}; public=installed.get('rev')==dest.name and installed.get('channel')=='public'
     src=dest/'source';exe=dest/'product/bin/python';bodies={}
     for role in chosen:
         scope,name=units[role];home=profile(role);extra=[];order='After=local-fs.target';worker=dest/'worker/bin/python'
@@ -108,7 +115,8 @@ def unit_bodies(dest,chosen,units):
         if PRODUCT=='classic':extra+=['RuntimeDirectory=kam-classic-private','RuntimeDirectoryMode=0700','RuntimeDirectoryPreserve=yes']
         if role=='telegram':extra.extend([f'ReadOnlyPaths={CFG}/telegram_adapter.py','KillSignal=SIGINT'])
         # This private preparation has no external service connectivity by design.
-        extra+=['IPAddressDeny=any','IPAddressAllow=localhost','Environment=HERMES_DISABLE_LAZY_INSTALLS=1 UV_OFFLINE=1 PIP_NO_INDEX=1','Environment=WEB_HOST=127.0.0.1 WEBTRADE2_HOST=127.0.0.1 WEBTRADE2_WRITE_ENABLED=0 WEBTRADE2_DRY_RUN=1 WEBTRADE2_LADDER_ENABLED=0']
+        if not public: extra+=['IPAddressDeny=any','IPAddressAllow=localhost']
+        extra+=['Environment=HERMES_DISABLE_LAZY_INSTALLS=1 UV_OFFLINE=1 PIP_NO_INDEX=1','Environment=WEBTRADE2_WRITE_ENABLED=0 WEBTRADE2_DRY_RUN=1 WEBTRADE2_LADDER_ENABLED=0']
         bodies[role]='\n'.join(['[Unit]',f'Description=Private {PRODUCT} {role}',order,'[Service]','Type=simple','UMask=0077','NoNewPrivileges=yes','PrivateTmp=yes','PrivateDevices=yes','CapabilityBoundingSet=','RestrictNamespaces=yes','ProtectKernelTunables=yes','ProtectKernelModules=yes','ProtectSystem=strict',f'ReadWritePaths={home}',*( ['ReadWritePaths=/run/kam-trade-backend'] if PRODUCT=='unitrade' and role!='backend' else []),f'ReadOnlyPaths={BASE}/releases',f'WorkingDirectory={src}',f'Environment=HOME={home} HERMES_HOME={home}',*extra,f'ExecStart={exe} -IB {src}/installer/release_boot.py {role}','Restart=no','[Install]','WantedBy='+('default.target' if scope=='user' else 'multi-user.target'),''])
     return bodies
 
@@ -220,15 +228,27 @@ def publish(tx,v):
             os.replace(f.name,p);syncdir(p.parent)
         scopes={v.UNITS[r][0] for r in set((before or {}).get('units',{}))|set((after or {}).get('units',{}))}
         for scope in scopes:run('/usr/bin/systemctl',*(['--user'] if scope=='user' else []),'daemon-reload',env={'XDG_RUNTIME_DIR':'/run/user/0'})
-        check(after,v);write(HISTORY,before);write(ACTIVE,after);write(EPOCH,tx['deployment']);PENDING.unlink();syncdir(BASE)
+        check(after,v)
+        if 'rollback' in tx:write(BASE/'rollback.json',tx['rollback'])
+        write(HISTORY,before);write(ACTIVE,after);write(EPOCH,tx['deployment']);PENDING.unlink();syncdir(BASE)
 
 
 def args():
     p=argparse.ArgumentParser(allow_abbrev=False);p.add_argument('action',choices='stage install update rollback verify status start stop backup restore-check recover uninstall resume acquire enable-live enable-writes disable-writes'.split());p.add_argument('--revision',type=revision);p.add_argument('--wheelhouse',type=Path);p.add_argument('--cache',type=Path,help='assemble a new --wheelhouse from the four approved offline caches');p.add_argument('--frontends');p.add_argument('--key-file',type=Path);p.add_argument('--archive',type=Path);p.add_argument('--output',type=Path);p.add_argument('--confirm-writers-fenced',action='store_true');p.add_argument('--initialize-pristine',action='store_true');p.add_argument('--expected-generation');p.add_argument('--expected-deployment');return p.parse_args()
 
 
-def main():
-    a=args();os.umask(0o077);need(os.geteuid()==0 and Path('/proc/1/comm').read_text().strip()=='systemd','disposable systemd guest root only');need(run('/usr/bin/systemd-detect-virt','--vm') not in ('','none'),'virtual machine required');marker=trusted(Path('/etc/kam-private-disposable'));need(marker.is_file() and marker.read_text().strip()=='private-release-prep:'+Path('/etc/machine-id').read_text().strip(),'missing guest-bound disposable rehearsal marker');private_dir(BASE);fd=os.open(BASE,os.O_RDONLY|os.O_DIRECTORY);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);rec=load(ACTIVE);pending=load(PENDING);cmd=a.action
+def main(a=None, *, public=False):
+    a=a or args();os.umask(0o077);need(os.geteuid()==0 and Path('/proc/1/comm').read_text().strip()=='systemd','systemd host and root required')
+    if public:
+        from public_lifecycle import reject_observer
+        reject_observer()
+    elif (load(ACTIVE) or {}).get('channel')=='public':
+        need(a.action not in ('install','update','stage','rollback'), 'use install.sh or update.sh for public releases')
+        from public_lifecycle import reject_observer
+        reject_observer()
+    else:
+        need(run('/usr/bin/systemd-detect-virt','--vm') not in ('','none'),'private offline rehearsal requires a VM');marker=trusted(Path('/etc/kam-private-disposable'));need(marker.is_file() and marker.read_text().strip()=='private-release-prep:'+Path('/etc/machine-id').read_text().strip(),'missing guest-bound disposable rehearsal marker')
+    private_dir(BASE);fd=os.open(BASE,os.O_RDONLY|os.O_DIRECTORY);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);rec=load(ACTIVE);pending=load(PENDING);cmd=a.action
     need(not a.cache or cmd in ('install','update'),'--cache is for install/update only')
     if cmd=='status':return {'revision':(rec or {}).get('rev'),'roles':(rec or {}).get('roles'),'pending':bool(pending),'deployment':load(EPOCH),'authority':'not probed'}
     need(not pending or cmd=='resume','unfinished transaction: resume only');dest=None
@@ -256,6 +276,10 @@ def main():
         # Do not run stage again in the product interpreter. The sealed target alone is sufficient on re-entry.
         os.execve(dest/'product/bin/python',[str(dest/'product/bin/python'),'-IB',str(dest/'source/installer/release_manage.py'),*sys.argv[1:]],ENV)
     sys.path.insert(0,str(ROOT));v=importlib.import_module('release_variant')
+    if public:
+        need(a.from_deployment==(load(EPOCH) if rec else 'pristine'),'deployment changed after operator confirmation')
+        from public_lifecycle import apply_setup
+        apply_setup(a,rec,v)
     if cmd in ('recover','restore-check'):
         return recover(a.key_file,a.archive,a.output) if cmd=='recover' else {'binding':decode(a.key_file,a.archive)['binding'],'restored':False}
     if cmd=='resume':
@@ -278,26 +302,42 @@ def main():
         guarded_start(rec,v,start,stop)
         return {'started':rec['rev']}
     if cmd=='stop':v.fence(False,probe);stop(rec,v);return {'stopped':rec['rev']}
-    fresh=not rec;need(not fresh or cmd=='install' and a.initialize_pristine and not HISTORY.exists(),'pristine install requires explicit initialization; do not initialize for recovery');v.fence(fresh,probe)
+    fresh=not rec;need(not fresh or cmd=='install' and a.initialize_pristine and not HISTORY.exists(),'pristine install requires explicit initialization; do not initialize for recovery')
+    if fresh and public:v.inspect_fresh(probe)
+    else:v.fence(fresh,probe)
     after=None
     if cmd not in ('backup','uninstall'):
         roles=selected(a.frontends) if a.frontends is not None else (rec or {}).get('roles',[])
         if cmd=='rollback':roles=load(HISTORY)['roles']
-        after=render(dest,roles,v)
+        after=render(dest,roles,v,public=public)
         if rec:need(after['custody_abi']==rec['custody_abi'],'incompatible custody code/dependencies: reviewed migration required')
         if cmd=='rollback':need(after==load(HISTORY),'previous release/unit selection no longer reproducible')
     runtime_epoch=Path('/run/kam-trade-backend/epoch');observed_epoch=json.loads(runtime_epoch.read_text()) if PRODUCT=='unitrade' and not fresh and runtime_epoch.exists() else None
     if fresh:
         for p in files(after,v):need(current(p) is None,'pre-existing unmanaged config/unit')
+        if public:v.fence(True,probe)
         private_dir(CFG);v.initialize()
     else:
-        need(a.key_file and a.archive,'separate backup key and new backup filename required');stop(rec,v)
+        need(a.key_file and a.archive,'separate backup key and new backup filename required')
+        if cmd in ('update','rollback'):
+            from public_lifecycle import quiescent
+            g=quiescent(rec,v)
+            if cmd=='rollback':need(a.expected_generation==g and a.expected_deployment==load(EPOCH),'rollback binding changed; services not stopped')
+            from public_lifecycle import receipts, generation as live_generation
+            if public:
+                private_dir(a.archive.parent);need(not os.path.lexists(a.archive),'backup destination exists')
+            with v.maintenance(rec,probe):
+                receipts();need(live_generation()==g,'owner generation changed before stop');stop(rec,v)
+        else:stop(rec,v)
     with (v.backup_authority() if cmd=='backup' else v.authority()):
         generation=json.loads((STATE/'owner.json').read_text())['generation'] if PRODUCT=='unitrade' else fingerprint(collect({'owner':STATE}));
         if cmd=='rollback':need(a.expected_generation==generation and a.expected_deployment==load(EPOCH),'independent current ownership generation and deployment required')
-        if not fresh:snapshot(a.key_file,a.archive,{'rev':rec['rev'],'generation':generation,'deployment':load(EPOCH),'boot':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'service_epoch':observed_epoch,'roles':rec['roles']})
+        next_deployment=os.urandom(16).hex()
+        if not fresh:snapshot(a.key_file,a.archive,{'rev':rec['rev'],'generation':generation,'deployment':load(EPOCH),'boot':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'service_epoch':observed_epoch,'roles':rec['roles'],'next_deployment':next_deployment,'next_revision':(after or {}).get('rev'),'custody_state':state_digest() if public and PRODUCT=='classic' else None})
         if cmd=='backup':return {'encrypted':True,'generation':generation,'services':'stopped'}
-        tx={'before':rec,'after':after,'state':state_digest(),'prior_deployment':load(EPOCH),'deployment':os.urandom(16).hex()};write(PENDING,tx)
+        tx={'before':rec,'after':after,'state':state_digest(),'prior_deployment':load(EPOCH),'deployment':next_deployment}
+        if public and not fresh:tx['rollback']={'archive':a.archive.name}
+        write(PENDING,tx)
     publish(tx,v)
     if after:
         guarded_start(after,v,start,stop)

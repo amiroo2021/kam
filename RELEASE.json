@@ -6,6 +6,8 @@
   "wheel": "tradecore-0.1.0a5-py3-none-any.whl",
   "wheel_sha256": "a2547195781ce8faaffd1f97111212a5b3f1fc8ecbe52ebeb03a07d503d60340",
   "tradecore_source_commit": "5664d80903fb00ad33710ea8cc16b8ce28dfdf25",
-  "entrypoint": "./release",
-  "install_guide": "installer/OFFLINE-INSTALL.md"
+  "entrypoint": "./install.sh",
+  "install_guide": "README.md",
+  "update": "./update.sh",
+  "offline_entrypoint": "./release"
 }
