@@ -124,7 +124,13 @@ class Lifecycle(unittest.TestCase):
                 if broken():
                     raise RuntimeError("verification failed")
 
+        def host(c):
+            self.flags.append('host')
+            if getattr(self, 'unsupported', False):
+                raise RuntimeError('unsupported stock host')
+
         class Plugin:
+            preflight = staticmethod(host)
             plan = staticmethod(
                 lambda c: {
                     conf: conf.read_bytes().split(b"plugin:")[0] + b"plugin: fixture\n",
@@ -135,9 +141,12 @@ class Lifecycle(unittest.TestCase):
             verify = staticmethod(lambda c: None)
             verify_running = staticmethod(lambda c, pid: None)
 
+        events = self.flags
+
         class Deps:
             @staticmethod
             def prepare(release, *a, **k):
+                events.append("prepare")
                 (release / "product").mkdir()
                 (release / "worker").mkdir()
                 (release / "product/fixture-dep").touch()
@@ -205,6 +214,39 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "activation pending"):
             self.run_app("verify")
         self.assertFalse(self.manager.events)
+
+    def test_unsupported_telegram_never_provisions_including_dry_run_and_retry(self):
+        self.unsupported = True
+        for flags in (("--dry-run",), (), ()):
+            with self.assertRaisesRegex(RuntimeError, "unsupported stock host"):
+                self.run_app("install", *flags)
+            self.assertNotIn("prepare", self.flags)
+            self.assertFalse(self.manager.events)
+        self.run_app("install", "--frontends", "webtrade", "--no-restart")
+        self.assertEqual(self.flags, ["host"] * 3 + ["prepare"])
+
+    def test_retry_retains_new_verified_pair_after_activation_failure(self):
+        self.broken = True
+        with self.assertRaisesRegex(RuntimeError, "verification failed"):
+            self.run_app("install")
+        release = self.base / 'releases' / self.v1
+        self.assertEqual({p.name for p in release.iterdir()}, {'product', 'worker'})
+        self.broken = False
+        self.run_app("install")
+        self.assertEqual(self.flags.count('prepare'), 1)
+
+    def test_verified_leftover_without_skip_is_not_removed_by_rollback(self):
+        release = self.base / "releases" / self.v1
+        for role in ("product", "worker"):
+            (release / role).mkdir(parents=True)
+        (release / "product/fixture-dep").touch()
+        self.broken = True
+        with self.assertRaisesRegex(RuntimeError, "verification failed"):
+            self.run_app("install")
+        self.assertFalse((release / "source").exists())
+        self.broken = False
+        self.run_app("install")
+        self.assertNotIn("prepare", self.flags)
 
     def test_exact_tag_and_refuse_running_no_restart(self):
         self.run_app("install")

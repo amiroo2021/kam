@@ -49,17 +49,19 @@ def allowed(adapter, msg, actor):
     extra = adapter.config.extra or {}
     local = extra.get("allow_from" if source.chat_type == "dm" else "group_allow_from")
     if local is not None:
-        from plugins.platforms.telegram.adapter import _coerce_allow_set
+        import inspect
 
-        ids = _coerce_allow_set(local)
+        ids = inspect.getmodule(type(adapter))._coerce_allow_set(local)
         if "*" not in ids and str(actor.id) not in ids:
             return False
-    return (
-        adapter._is_sender_authorized(
-            str(actor.id), chat_type=source.chat_type, chat_id=source.chat_id, thread_id=source.thread_id
-        )
-        is True
-    )
+    import inspect
+
+    scope = dict(chat_type=source.chat_type, chat_id=source.chat_id)
+    if "thread_id" in inspect.signature(adapter._is_sender_authorized).parameters:
+        scope["thread_id"] = source.thread_id
+    elif source.thread_id is not None:
+        return False  # Never discard a topic boundary to fit an older auth API.
+    return adapter._is_sender_authorized(str(actor.id), **scope) is True
 
 
 def guards(app, adapter, get_bridge):

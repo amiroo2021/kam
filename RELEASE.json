@@ -1,7 +1,7 @@
 {
   "product": "kam",
   "status": "alpha",
-  "release_series": "0.1.0a7",
+  "release_series": "0.1.0a8",
   "tradecore_version": "0.1.0a7",
   "wheel": "tradecore-0.1.0a7-py3-none-any.whl",
   "wheel_sha256": "15508d06ba95f7efcef2be352f7356c3db7acac722729a1ab41750f508b05cbc",

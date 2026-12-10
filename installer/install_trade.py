@@ -61,6 +61,8 @@ def arguments(argv=None):
     )
     p.add_argument("--tag", help="exact compatible update tag")
     p.add_argument("--wheel-cache", type=Path)
+    p.add_argument("--reuse-from", type=Path, metavar="PAIR",
+                   help="prefer a trusted product/worker pair under this product’s releases/<sha> or envs/<name>")
     return p.parse_args(argv)
 
 
@@ -274,7 +276,7 @@ def execute(args, repo, fs, manager, gw, adapters=workers, confirm=None):
         need(not os.path.lexists(base / "current"), "unowned current path")
         if base.exists():
             need(
-                not {p.name for p in base.iterdir()} - {"releases"},
+                not {p.name for p in base.iterdir()} - {"releases", "envs"},
                 "unowned existing product layout; migration required",
             )
     if args.action == "update":
@@ -292,8 +294,12 @@ def execute(args, repo, fs, manager, gw, adapters=workers, confirm=None):
         # Resolve the advertised target but never fetch, initialize custody or write a unit.
         # Use the calling checkout's service inventory until the candidate exists locally.
         planning = SimpleNamespace(**vars(ctx))
-        planning.source = ctx.source if ctx.source.is_dir() else repo
-        _, units, _ = adapters(planning)
+        planning.source = ctx.source if prev and prev.revision == sha else repo
+        _, units, plugin = adapters(planning)
+        if "telegram" in roles:
+            mode = plugin.preflight(planning)
+            say(f"Telegram host compatibility checked ({mode or 'supported'}) with {planning.source}; "
+                "staged target is checked before provisioning.")
         names = units.service_names(planning)
         owned_state(ctx, names, manager, old)
         say(
@@ -305,6 +311,8 @@ def execute(args, repo, fs, manager, gw, adapters=workers, confirm=None):
     if args.action == "verify" or (old and old["revision"] == sha and not old["pending"]):
         deps, units, plugin = adapters(ctx)
         owned_state(ctx, units.service_names(ctx), manager, old)
+        if "telegram" in roles:
+            plugin.preflight(ctx)
         deps.verify(ctx.release)
         if "telegram" in roles:
             plugin.verify(ctx)
@@ -317,12 +325,12 @@ def execute(args, repo, fs, manager, gw, adapters=workers, confirm=None):
     new_release = False
     new_source = False
     keep_stage = False
+    retain_pair = False
     try:
         if not same:
             if ctx.release.exists():
                 need(
-                    args.skip_deps
-                    and {p.name for p in ctx.release.iterdir()} == {"product", "worker"}
+                    {p.name for p in ctx.release.iterdir()} == {"product", "worker"}
                     and all(not (ctx.release / p).is_symlink() for p in ("product", "worker")),
                     "foreign or existing release directory",
                 )
@@ -337,19 +345,32 @@ def execute(args, repo, fs, manager, gw, adapters=workers, confirm=None):
                 and (not tag or tag == "v" + candidate["release_series"]),
                 "tag metadata/product mismatch",
             )
-        deps, units, plugin = adapters(ctx)
-        if not args.skip_deps and not same:
-            deps.prepare(ctx.release, ctx.gateway_python, wheel_cache=args.wheel_cache)
-        deps.verify(ctx.release)
         verify_source(ctx)
+        deps, units, plugin = adapters(ctx)
+        if "telegram" in roles:
+            pkg = ctx.hermes_home / "plugins" / (ctx.product + "-gateway")
+            need(old or not os.path.lexists(pkg), "foreign profile plugin directory: " + str(pkg))
+            plugin.preflight(ctx)
+        if new_release and not args.skip_deps:
+            deps.prepare(ctx.release, ctx.gateway_python, wheel_cache=args.wheel_cache,
+                         reuse_from=args.reuse_from)
+            retain_pair = all(not (ctx.release/r).is_symlink() for r in ("product", "worker"))
+        else:
+            # A pending release or an intact preprovisioned target is not ours to replace.
+            # Verify in place; rollback may only remove source created on this attempt.
+            try:
+                deps.verify(ctx.release)
+            except Exception as exc:
+                if not new_release and not same:
+                    raise RuntimeError(f"Occupied target {ctx.release} failed dependency verification: {exc}; "
+                                       "left untouched. Supply an empty target for fresh provisioning.") from exc
+                raise
+            say(f"Verified existing product and Apex worker environments in {ctx.release}")
         units.preflight(ctx)
         names = list(units.service_names(ctx))
         files = dict(units.plan(ctx))
         shared = set()
         shared_before = {}
-        pkg = ctx.hermes_home / "plugins" / (ctx.product + "-gateway")
-        if "telegram" in roles and not old:
-            need(not os.path.lexists(pkg), "foreign profile plugin directory: " + str(pkg))
         if "telegram" in roles:
             shared = set(plugin.shared_paths(ctx))
             shared_before = {p: stamp(p) for p in shared}
@@ -526,10 +547,12 @@ def execute(args, repo, fs, manager, gw, adapters=workers, confirm=None):
         )
     except BaseException:
         if not keep_stage:
-            if new_release:
+            if new_release and not retain_pair:
                 shutil.rmtree(ctx.release)
             elif new_source and ctx.source.exists():
                 shutil.rmtree(ctx.source)
+                if retain_pair:
+                    say(f"Retained verified product + Apex worker for retry: {ctx.release}")
         raise
 
 

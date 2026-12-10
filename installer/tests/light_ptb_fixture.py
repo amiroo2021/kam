@@ -5,21 +5,25 @@ Run under an unprivileged fixture or private mount/network namespaces for UniTra
 """
 
 import asyncio
-import importlib.util
 import io
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 PRODUCT = json.loads((ROOT / "RELEASE.json").read_text())["product"]
+
+
+from itertools import count
+
+_update_ids = count(1)
 
 
 def update(app, desk, slot, user=7):
@@ -33,11 +37,12 @@ def update(app, desk, slot, user=7):
     if slot == "command":
         msg["entities"] = [dict(type="bot_command", offset=0, length=len(text))]
     if slot == "callback":
+        msg["from"] = dict(id=7 if user == 8 else 1, first_name="keyboard author", is_bot=user != 8)
         body = dict(callback_query=dict(id="test", chat_instance="x", message=msg, data=text))
         body["callback_query"]["from"] = actor
     else:
         body = dict(message=msg)
-    return Update.de_json(dict(update_id=1, **body), app.bot)
+    return Update.de_json(dict(update_id=next(_update_ids), **body), app.bot)
 
 
 async def exercise(work):
@@ -49,24 +54,21 @@ async def exercise(work):
     stock = work / "stock"
     stock.mkdir()
     # Test stock tracked adapter, never the locally deployed file with optional patches.
-    raw = subprocess.check_output(
-        ["git", "-C", host, "archive", "HEAD", "plugins", "gateway", "hermes_cli"]
-    )
+    raw = subprocess.check_output(["git", "-C", host, "archive", "HEAD"])
     with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
         tar.extractall(stock, filter="data")
-    sys.path[:0] = [str(stock), str(host)]
-    from hermes_cli.plugins import get_plugin_manager
-    from hermes_cli.plugins_manifest import parse_manifest_file
-    from plugins.platforms.telegram.adapter import TelegramAdapter
+    sys.path.insert(0, str(stock))
     from gateway.config import PlatformConfig
+    from gateway.platform_registry import platform_registry
+    from hermes_cli.plugins import get_plugin_manager
     from telegram import User
-    from telegram.ext import Application, ExtBot, CommandHandler
+    from telegram.ext import Application, CommandHandler, ExtBot
     from telegram.request import HTTPXRequest
 
-    p = ROOT / "installer/light_gateway.py"
-    spec = importlib.util.spec_from_file_location("fixture_gateway", p)
-    g = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(g)
+    sys.path.insert(0, str(ROOT))
+    from installer import light_gateway as g
+
+    sys.path.pop(0)
     rev = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
     release = work / rev
     release.mkdir()
@@ -101,9 +103,18 @@ async def exercise(work):
     g.verify(ctx)
     pkg = home / "plugins" / (PRODUCT + "-gateway")
     manager = get_plugin_manager()
-    manifest = parse_manifest_file(pkg / "plugin.yaml", pkg, "user", "")
-    manager._load_plugin(manifest)
-    (factory,) = [f for f, n in manager.get_telegram_handler_factories() if n == pkg.name]
+    manager.discover_and_load()  # real stock selection + deferred platform factory
+    assert manager._plugins[pkg.name].enabled and not manager._plugins[pkg.name].error
+    adapter = platform_registry.create_adapter("telegram", PlatformConfig(token="1:test"))
+    mode = g.preflight(ctx)
+    loaded = manager._plugins[pkg.name]
+    from hermes_cli.plugins import PluginContext
+
+    loaded.module.register(PluginContext(loaded.manifest, manager))  # idempotent plugin registration
+    if mode == "native":
+        (factory,) = [f for f, n in manager.get_telegram_handler_factories() if n == pkg.name]
+    else:
+        factory = type(adapter)._bot.bind
     # Seed only preexisting prompt state in the product interpreter. The actual six bound
     # methods, PTB groups, authorize(), stock retry and network-free transport are unchanged.
     bridge = sys.modules[factory.__module__ + ".bridge"]
@@ -123,10 +134,13 @@ async def exercise(work):
     composition.compose=seeded
     """
     bridge._BOOT = boot.replace("asyncio.run(serve", insert + "asyncio.run(serve")
-    adapter = TelegramAdapter(PlatformConfig(token="1:test"))
+    os.environ["HERMES_TELEGRAM_DISABLE_FALLBACK_IPS"] = "1"
     adapter.set_authorization_check(lambda uid, *args, **kw: uid == "7")
     adapter._handle_text_message = AsyncMock()
+    adapter._handle_callback_query = AsyncMock()
     adapter._on_platform_update = AsyncMock()
+    if not hasattr(adapter, "_build_ptb_requests"):
+        adapter._fallback_ips = lambda: ["127.0.0.1"]  # old inline builder otherwise probes public DoH
     sends = []
     apps = []
     backtest = AsyncMock()
@@ -161,8 +175,22 @@ async def exercise(work):
         assert [
             next(iter(h.commands)) for h in app.handlers[-17391] if isinstance(h, CommandHandler)
         ] == ["trade", "tradespot"]
+        factory(app, adapter)  # repeated app registration must not duplicate any handler
         assert len(app.handlers[-17391]) == 4
         g.verify_running(ctx, os.getpid())
+        if len(apps) == 1:
+            helper = pkg / "compat.py"
+            measured = helper.read_bytes()
+            try:
+                helper.write_bytes(measured + b"\n# unexpected change\n")
+                try:
+                    g.verify_running(ctx, os.getpid())
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("drifted serving plugin passed receipt verification")
+            finally:
+                helper.write_bytes(measured)
         app.add_handler(CommandHandler("backtest", backtest), group=-100)
         for desk in ("trade", "tradespot"):
             for slot in ("command", "callback", "text"):
@@ -182,6 +210,9 @@ async def exercise(work):
         before_count = adapter._handle_text_message.await_count
         await app.process_update(update(app, "unrelated", "text"))
         assert adapter._handle_text_message.await_count == before_count + 1
+        n = adapter._handle_callback_query.await_count
+        await app.process_update(update(app, "unrelated", "callback"))
+        assert adapter._handle_callback_query.await_count == n + 1
         await app.process_update(update(app, "backtest", "command"))
         assert backtest.await_count == len(apps)
         if len(apps) == 1:
@@ -191,8 +222,14 @@ async def exercise(work):
     with (
         patch.object(ExtBot, "_post", post),
         patch.object(adapter, "_acquire_platform_lock", return_value=True),
-        patch.object(
-            adapter, "_build_ptb_requests", new=AsyncMock(return_value=(HTTPXRequest(), HTTPXRequest()))
+        (
+            patch.object(
+                adapter,
+                "_build_ptb_requests",
+                new=AsyncMock(return_value=(HTTPXRequest(), HTTPXRequest())),
+            )
+            if hasattr(adapter, "_build_ptb_requests")
+            else __import__("contextlib").nullcontext()
         ),
         patch.object(Application, "initialize", initialize),
         patch.object(Application, "shutdown", new=AsyncMock()),

@@ -2,10 +2,10 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
-import yaml
+from .light_plugin.compat import source as adapter_source
 
 
 def shared_paths(ctx):
@@ -15,6 +15,8 @@ def shared_paths(ctx):
 def _read(ctx):
     (path,) = shared_paths(ctx)
     import stat
+
+    import yaml
 
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -117,6 +119,8 @@ def _edit(ctx, *, remove=None):
 
 def _config_bytes(raw, target):
     """Edit only the selection nodes. Refuse ambiguous/aliased YAML rather than rewrite it."""
+    import yaml
+
     text = raw.decode()
     nl = "\r\n" if "\r\n" in text else "\n"
     current = yaml.safe_load(text) or {}
@@ -229,7 +233,15 @@ def _payload(ctx):
     source = ctx.source / "installer/light_plugin"
     files = {
         dest / name: (source / name).read_bytes()
-        for name in ("__init__.py", "bridge.py", "engine.py", "rpc.py", "composition.py", "routes.py")
+        for name in (
+            "__init__.py",
+            "bridge.py",
+            "engine.py",
+            "rpc.py",
+            "composition.py",
+            "routes.py",
+            "compat.py",
+        )
     }
     files[dest / "plugin.yaml"] = (
         f"name: {slug}\nversion: 1.0.0\ndescription: Native {ctx.product} Telegram desks\nhooks: []\n".encode()
@@ -248,29 +260,41 @@ def _payload(ctx):
 
 
 def preflight(ctx):
-    # Check the API needed by this product, not a host release, hash, or manager inventory.
-    _host(
+    # Run only the shipped stdlib probe with the serving interpreter. No release,
+    # config parse, product environment or installed plugin is needed at this stage.
+    result = _host(
         ctx,
         """
-import _xxsubinterpreters
+import _xxsubinterpreters, runpy
+from pathlib import Path
 if sys.implementation.name!='cpython' or sys.version_info[:2]!=(3,11):raise RuntimeError('incompatible gateway Python ABI')
 from hermes_cli.plugins import PluginContext
-from plugins.platforms.telegram.adapter import TelegramAdapter
 from telegram.ext import Application,CommandHandler,CallbackQueryHandler,MessageHandler
-if not callable(getattr(PluginContext,'register_telegram_handler',None)) or not all(callable(getattr(TelegramAdapter,k,None)) for k in ('_register_handlers','_is_sender_authorized','_source_from_message_for_auth')):raise RuntimeError('native Telegram registration/auth API not supported')
+probe=runpy.run_path(sys.argv[2])
+try: print(probe['detect'](Path(sys.argv[1]), PluginContext)[0])
+except RuntimeError as exc: print('unsupported: '+str(exc))
 """,
+        Path(__file__).with_name("light_plugin") / "compat.py",
     )
+    if result not in ("native", "anchored"):
+        raise RuntimeError("Telegram registration preflight: " + result)
+    return result
+
+
+def _plan(ctx):
+    return {**_payload(ctx), shared_paths(ctx)[0]: _edit(ctx)}
 
 
 def plan(ctx):
     preflight(ctx)
-    return {**_payload(ctx), shared_paths(ctx)[0]: _edit(ctx)}
+    return _plan(ctx)
 
 
 def verify(ctx):
     slug = ctx.product + "-gateway"
     pkg = ctx.hermes_home / "plugins" / slug
-    for path, expected in plan(ctx).items():
+    mode = preflight(ctx)
+    for path, expected in _plan(ctx).items():
         if path.is_symlink() or path.read_bytes() != expected:
             raise ValueError("native plugin drift: " + str(path))
     # Stock manifest admission AND real PluginContext registration in a fresh interpreter;
@@ -278,31 +302,55 @@ def verify(ctx):
     _host(
         ctx,
         """
+from pathlib import Path
 from hermes_cli.plugins import get_plugin_manager
 from hermes_cli.plugins_cmd import _get_enabled_set, _get_disabled_set
-from hermes_cli.plugins_manifest import parse_manifest_file
-from hermes_cli.plugins_discovery import gate_manifest
-from pathlib import Path
-p=Path(sys.argv[2]); m=parse_manifest_file(p/'plugin.yaml',p,'user','')
-if gate_manifest(m,_get_disabled_set(),_get_enabled_set()).action!='load':raise RuntimeError('plugin not admitted')
-manager=get_plugin_manager();manager._load_plugin(m)
-if len([f for f,n in manager.get_telegram_handler_factories() if n==p.name])!=1:raise RuntimeError('factory not registered')
+p=Path(sys.argv[2]); manager=get_plugin_manager()
+if p.name not in _get_enabled_set() or p.name in _get_disabled_set():raise RuntimeError('plugin not selected')
+try:
+    from hermes_cli.plugins_manifest import parse_manifest_file as parse
+except ModuleNotFoundError as exc:
+    if exc.name != 'hermes_cli.plugins_manifest':raise
+    parse=manager._parse_manifest
+else:
+    from hermes_cli.plugins_discovery import gate_manifest
+    if gate_manifest(parse(p/'plugin.yaml',p,'user',''),_get_disabled_set(),_get_enabled_set()).action!='load':raise RuntimeError('plugin not admitted')
+m=parse(p/'plugin.yaml',p,'user','')
+if sys.argv[3]=='anchored':
+    platform=Path(sys.argv[1])/'plugins/platforms/telegram'
+    manager._load_plugin(parse(platform/'plugin.yaml', platform,'bundled',''))
+manager._load_plugin(m)
+if sys.argv[3]=='native':
+    (factory,)=[f for f,n in manager.get_telegram_handler_factories() if n==p.name]
+else:
+    loaded=manager._plugins[p.name]
+    if not loaded.enabled or loaded.error:raise RuntimeError('plugin not admitted')
+    cls=loaded.module.compat.serving_class(sys.argv[1]);factory=cls._bot.bind
+if Path(factory.__code__.co_filename).resolve()!=p/'__init__.py':raise RuntimeError('wrong registered plugin origin')
 """,
         pkg,
+        mode,
     )
 
 
 def verify_running(ctx, pid):
+    for path, expected in _payload(ctx).items():
+        if path.is_symlink() or path.read_bytes() != expected:
+            raise RuntimeError("serving plugin differs from release")
     _receipt(ctx, pid, "json")
 
 
 def _receipt(ctx, pid, suffix):
     pkg = ctx.hermes_home / "plugins" / (ctx.product + "-gateway")
     receipt = pkg.parent.parent / "cache" / (ctx.product + "-gateway." + suffix)
+    import hashlib
+
+    digest = hashlib.sha256(adapter_source(ctx.hermes_root).read_bytes()).hexdigest()
     data = json.loads(receipt.read_bytes())
     generation = Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()[19]
     if data != dict(
         pid=int(pid),
+        adapter_sha256=digest,
         generation=generation,
         boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
         binding=json.loads((pkg / "binding.json").read_bytes()),

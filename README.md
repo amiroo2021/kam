@@ -8,13 +8,17 @@ Use an independent root terminal on the existing Hermes server. A normal install
 
 ```sh
 cd /root
-git clone --branch v0.1.0a7 --single-branch https://github.com/amiroo2021/kam.git kam-v0.1.0a7
-cd kam-v0.1.0a7
+git clone --branch v0.1.0a8 --single-branch https://github.com/amiroo2021/kam.git kam-v0.1.0a8
+cd kam-v0.1.0a8
 ./install.sh
 ./verify.sh
 ```
 
 The two web frontends default to `http://SERVER_IP:9001` and `http://SERVER_IP:9009`. Password authentication does not encrypt HTTP: restrict reachability with a firewall/VPN or put HTTPS in front before using them over an untrusted network. In Telegram use `/trade` and `/tradespot` in the existing bot. For Telegram only, select `--frontends telegram` at first installation.
+
+`./install.sh --dry-run` checks the selected Telegram host layout before installing anything. Native registration is preferred. On supported older stock Hermes the plugin attaches at verified application-build points, including retry, without editing Hermes files. Unknown layouts and conflicting trade routes are refused before dependency provisioning. On hosts whose authorization API cannot check topic scope, topic-scoped requests are denied; use an authorized DM.
+
+An install automatically looks for an intact product **and** Apex worker pair in this product's prior release directories. Both must pass the pinned package, interpreter, integrity and worker checks. A reused pair stays in place: keep its original directory. To nominate an existing pair explicitly, use `--reuse-from /opt/kam/envs/NAME` (or an eligible release directory). If no eligible pair survives a previous failed install, normal provisioning is necessary.
 
 `--dry-run` prints a plan without installing. `--no-restart` stages a pending first installation without changing service state; rerun without it to activate. It is not a live hot-update switch. Use `--hermes-root PATH`, `--hermes-home PATH` or `--gateway-scope system|root-user` if discovery needs disambiguation. See `./install.sh --help` for the exact options.
 
