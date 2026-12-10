@@ -20,8 +20,7 @@ OWNER = 'amiroo2021'
 CORE = 'tradecore-0.1.0a6-py3-none-any.whl'
 CORE_HASH = 'f80187704a0306ce367d7f4265df6e60e582bd7adfe8aca3ebe210ca10bb68e7'
 TARGET = 'linux-x86_64-cp311-release-v1'
-API = 'https://api.github.com/repos/'
-HOSTS = {'api.github.com', 'github.com', 'release-assets.githubusercontent.com',
+HOSTS = {'github.com', 'release-assets.githubusercontent.com',
          'codeload.github.com', 'files.pythonhosted.org'}
 ENV = {'HOME': '/nonexistent', 'PATH': '/usr/bin:/bin', 'LC_ALL': 'C',
        'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0',
@@ -71,56 +70,64 @@ def transfer(url, output, limit=LIMIT):
         require(length is None or count == int(length), 'truncated input')
 
 
-def metadata(url, digest=None):
-    body = io.BytesIO()
-    transfer(url, body, 4 * 1024 * 1024)
-    if digest is not None:
-        require(hashlib.sha256(body.getvalue()).hexdigest() == digest, 'release metadata digest mismatch')
-    return json.loads(body.getvalue())
+def remote_git(repo, prefix, command, *args):
+    """Use only the canonical owner remote. Existing SSH authentication is optional for public reads."""
+    require(repo in ('tradecore', 'kam', 'unitrade'), 'unknown release repository')
+    for proto, url in [('ssh', f'git@github.com:{OWNER}/{repo}.git'),
+                       ('https', f'https://github.com/{OWNER}/{repo}.git')]:
+        env = dict(ENV, GIT_ALLOW_PROTOCOL=proto)
+        if proto == 'ssh':
+            env['GIT_SSH_COMMAND'] = '/usr/bin/ssh -oBatchMode=yes -oForwardAgent=no -oStrictHostKeyChecking=yes -oUpdateHostKeys=no -oConnectTimeout=5'
+            if os.environ.get('SSH_AUTH_SOCK'): env['SSH_AUTH_SOCK'] = os.environ['SSH_AUTH_SOCK']
+        result = subprocess.run(['/usr/bin/git','-c','core.hooksPath=/dev/null','-c','http.followRedirects=false',
+                                 *prefix, *command, url, *args], cwd='/', env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+        if not result.returncode: return result.stdout
+    raise ValueError('cannot read canonical Git repository: ' + repo)
 
 
-def asset(release, repo, name):
-    require(release.get('immutable') is True and release.get('draft') is False and
-            release.get('published_at'), 'release is not published and immutable')
-    matches = [a for a in release['assets'] if a['name'] == name and a.get('state') == 'uploaded']
-    require(len(matches) == 1, 'required approved release asset unavailable: ' + name)
-    a = matches[0]
-    expected = f"https://github.com/{OWNER}/{repo}/releases/download/{release['tag_name']}/{name}"
-    require(a['browser_download_url'].lower() == expected.lower() and
-            re.fullmatch(r'sha256:[0-9a-f]{64}', a.get('digest') or ''), 'invalid release asset identity')
-    return {'url': a['browser_download_url'], 'sha256': a['digest'][7:]}
+def git_tags(repo):
+    refs = dict((ref, sha) for sha, ref in (line.split('\t') for line in
+                remote_git(repo, [], ['ls-remote', '--tags'], 'refs/tags/v0.1.0a*').splitlines()))
+    result = {}
+    for ref, sha in refs.items():
+        if re.fullmatch(r'refs/tags/v0\.1\.0a[1-9][0-9]{0,5}', ref):
+            commit = refs.get(ref + '^{}', sha)
+            require(re.fullmatch('[0-9a-f]{40}', commit), 'invalid release ref')
+            result[ref.split('/')[-1]] = commit
+    return result
+
+
+def fetch_exact(repo, revision, directory):
+    require(re.fullmatch('[0-9a-f]{40}', revision), 'invalid release commit')
+    remote_git(repo, ['-C', directory], ['fetch','--quiet','--depth=1','--no-tags'], revision)
+    require(git('-C', directory,'rev-parse','FETCH_HEAD^{commit}') == revision, 'fetched commit mismatch')
+
+
+def git_file(repo, rev, filename):
+    with tempfile.TemporaryDirectory() as tmp:
+        git('init','--quiet','--bare','--template=',tmp)
+        fetch_exact(repo, rev, tmp)
+        return subprocess.check_output(['/usr/bin/git','-C',tmp,'cat-file','blob',rev+':'+filename], env=ENV)
+
+
+def git_manifest(repo, rev):
+    return json.loads(git_file(repo, rev, 'RELEASE.json'))
 
 
 def select_revision(product, checkout):
-    """Independent owner HTTPS release authority, never local HEAD, remotes, or a moving branch."""
     repo = product_name(product)
     require(sys.platform == 'linux' and platform.machine() == 'x86_64' and sys.version_info[:2] == (3, 11),
             'requires Linux x86-64 and CPython 3.11')
-    base = API + OWNER + '/' + repo
-    releases = []
-    for page in range(1, 11):
-        rows = metadata(base + f'/releases?per_page=30&page={page}')
-        require(isinstance(rows, list), 'invalid releases response')
-        for r in rows:
-            m = re.fullmatch(r'v0\.1\.0a([1-9][0-9]{0,5})', r['tag_name'])
-            if m and int(m[1]) >= 5 and not r['draft'] and r.get('immutable') is True:
-                releases.append((int(m[1]), r))
-        if len(rows) < 30:
-            break
-    else:
-        raise ValueError('release inventory exceeds supported bound')
-    for _, release in sorted(releases, key=lambda item: item[0], reverse=True):
-        tag = release['tag_name']
-        desc = asset(release, repo, 'release-target.json')
-        target = metadata(desc['url'], desc['sha256'])
-        require(target['product'] == repo and target['tag'] == tag, 'product release identity mismatch')
-        if target['target'] != TARGET or target['tradecore_sha256'] != CORE_HASH:
-            continue
-        rev = target['revision']
-        require(re.fullmatch('[0-9a-f]{40}', rev) and metadata(base + '/commits/' + tag)['sha'] == rev,
-                'release descriptor/tag commit mismatch')
-        return rev
-    raise ValueError('no immutable published compatible release; installation is not authorized')
+    tags = git_tags(repo)
+    for tag in sorted(tags, key=lambda s:int(s.split('a')[-1]), reverse=True):
+        if int(tag.split('a')[-1]) < 6: continue
+        rev = tags[tag]
+        manifest = git_manifest(repo, rev)
+        require(manifest['product'] == repo and manifest['release_series'] == tag[1:], 'tag/manifest mismatch')
+        if manifest.get('target') == TARGET and manifest['wheel_sha256'] == CORE_HASH:
+            return rev
+    raise ValueError('no compatible version tag')
 
 
 def admin(path):
@@ -163,10 +170,9 @@ def materialize_checkout(product, revision, destination):
     destination = Path(destination)
     admin(destination.parent)
     require(re.fullmatch('[0-9a-f]{40}', revision), 'invalid product revision')
-    url = 'https://github.com/' + OWNER + '/' + product_name(product) + '.git'
     destination.mkdir(mode=0o700)
     git('init', '--quiet', '--template=', destination)
-    git('-C', destination, '-c', 'http.followRedirects=false', 'fetch', '--depth=1', '--no-tags', url, revision)
+    fetch_exact(product_name(product), revision, destination)
     git('-C', destination, 'checkout', '--quiet', '--detach', revision)
     clean(destination, revision)
     return destination
@@ -282,12 +288,14 @@ def build_sdist(archive, name, tmp, tools, output):
         shutil.copyfile(dist / name, output)
 
 
-def core_asset():
-    release = metadata(API + OWNER + '/tradecore/releases/tags/v0.1.0a6')
-    require(release['tag_name'] == 'v0.1.0a6', 'wrong TradeCore release')
-    record = asset(release, 'tradecore', CORE)
-    require(record['sha256'] == CORE_HASH, 'published TradeCore wheel differs from measured wheel')
-    return record
+def core_asset(info):
+    commit = info['tradecore_tag_commit']
+    tag = 'v' + info['tradecore_version']
+    require(re.fullmatch('[0-9a-f]{40}', commit) and git_tags('tradecore').get(tag) == commit,
+            'TradeCore tag does not match pinned commit')
+    data = git_file('tradecore', commit, 'packages/' + CORE)
+    require(hashlib.sha256(data).hexdigest() == CORE_HASH, 'TradeCore wheel digest mismatch')
+    return data
 
 
 def populate(spec, catalog, gateway_lock, core, output, tmp):
@@ -314,8 +322,11 @@ def populate(spec, catalog, gateway_lock, core, output, tmp):
                            "json.loads(P(sys.argv[3]).read_text()),P(sys.argv[4]))")
                 subprocess.run([tmp/'python/bin/python3.11', '-ISB', '-c', program, Path(__file__).resolve(),
                                 archive, lockpath, target], check=True, env=ENV, stdin=subprocess.DEVNULL, cwd='/')
+            elif name == CORE:
+                require(digest == CORE_HASH, 'TradeCore lock mismatch')
+                target.write_bytes(core)
             else:
-                record = core if name == CORE else catalog['archives'][name]
+                record = catalog['archives'][name]
                 require(record['sha256'] == digest, 'catalog/lock digest mismatch: ' + name)
                 if record.get('kind') == 'sdist':
                     if tools is None:
@@ -343,7 +354,7 @@ def acquire(product, checkout, cache):
     require(release_info['product'] == product, 'wrong product checkout')
     catalog = json.loads((installed/'public-catalog.json').read_text())
     lock = json.loads((installed/'release-lock/gateway.json').read_text())
-    record = core_asset()  # Fail before downloading other dependencies if publication is incomplete.
+    record = core_asset(release_info)  # Fail before downloading other dependencies if publication is incomplete.
     with tempfile.TemporaryDirectory(dir=cache.parent) as scratch:
         root = Path(scratch)
         staged = root / 'cache'; staged.mkdir(mode=0o700)

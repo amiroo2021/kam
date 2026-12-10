@@ -1,6 +1,6 @@
 {
   "product": "kam",
-  "status": "proposed-local-review",
+  "status": "alpha",
   "release_series": "0.1.0a6",
   "tradecore_version": "0.1.0a6",
   "wheel": "tradecore-0.1.0a6-py3-none-any.whl",
@@ -9,5 +9,7 @@
   "entrypoint": "./install.sh",
   "install_guide": "README.md",
   "update": "./update.sh",
-  "offline_entrypoint": "./release"
+  "offline_entrypoint": "./release",
+  "tradecore_tag_commit": "fa8d5ff496bdbec6da23b5fa7a342445812d0ff8",
+  "target": "linux-x86_64-cp311-release-v1"
 }

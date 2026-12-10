@@ -7,14 +7,14 @@ The direct-execution product: its frontends share an execution profile, authorit
 Use a dedicated Debian 12 x86-64 host with Linux 6.12, systemd, the full initial PID/cgroup v2 hierarchy, working system and root user managers, CPython 3.11 with venv, Git, bubblewrap, util-linux and CA certificates. Enable the persistent root user manager (`loginctl enable-linger root`) when provisioning the OS. Run from a root terminal in a root-controlled parent directory. Do not install on top of a different trading deployment. Historical observer-based UniTrade and Giant migration are excluded.
 
 ```sh
-git clone https://github.com/amiroo2021/kam.git
+git clone --branch v0.1.0a6 --single-branch https://github.com/amiroo2021/kam.git
 cd kam
 ./install.sh
 # Later, in this checkout:
 ./update.sh
 ```
 
-Choose `telegram`, `webtrade`, `webtrade2`, a comma-separated combination, or `all`. The installer selects an immutable compatible owner release over HTTPS, verifies exact upstream inputs and the TradeCore wheel, and sets up two isolated environments (product and Apex worker) and the selected services. No manual cache, wheelhouse or TradeCore installation. Missing approved assets or hashes are a refusal, not permission to install latest.
+Choose `telegram`, `webtrade`, `webtrade2`, a comma-separated combination, or `all`. The installer selects a compatible tag from the public Git repository (existing SSH or anonymous HTTPS), verifies exact upstream inputs and the TradeCore wheel, and sets up two isolated environments (product and Apex worker) and the selected services. No manual cache, wheelhouse or TradeCore installation. Missing tagged inputs or mismatched hashes are a refusal, not permission to install latest.
 
 ## Configure locally
 
