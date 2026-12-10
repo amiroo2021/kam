@@ -10,6 +10,6 @@
   "install_guide": "README.md",
   "update": "./update.sh",
   "offline_entrypoint": "./release",
-  "tradecore_tag_commit": "fa8d5ff496bdbec6da23b5fa7a342445812d0ff8",
+  "tradecore_tag_commit": "f140a995ce23c3cc1f3097d6ec47dc70972cf7e9",
   "target": "linux-x86_64-cp311-release-v1"
 }
