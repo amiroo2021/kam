@@ -271,6 +271,7 @@ def verify_imports(hermes_root: Path, python_exe: Path) -> None:
         "plugins.trade.wizard",
         "plugins.trade.tradespot_wizard",
         "plugins.trade.tradedesk",
+        "plugins.trade.agents.x_aftermath_agent",
         "plugins.trade.spotdesk",
         "plugins.trade.candles",
     ]
@@ -282,7 +283,7 @@ def verify_imports(hermes_root: Path, python_exe: Path) -> None:
     )
     if proc.returncode != 0:
         raise K.InstallError("import check failed:\n" + (proc.stderr or proc.stdout)[-1500:])
-    _ok("wizard, tradespot_wizard, tradedesk, spotdesk, candles import")
+    _ok("wizard, tradespot_wizard, tradedesk, Aftermath agent, spotdesk, candles import")
 
 
 # ---------------------------------------------------------------------------
@@ -308,6 +309,15 @@ def main(argv: List[str]) -> int:
     try:
         python_exe = preflight(hermes_root, args.allow_existing)
         _say()
+        if args.skip_deps:
+            _skip("dependencies (--skip-deps)")
+        else:
+            IT.install_dependencies(python_exe, args.dry_run)
+            if not args.dry_run and IT.C.yaml is None:
+                # kamconfig was imported before pip installed PyYAML.
+                from importlib import reload
+                reload(IT.C)
+        _say()
         backup_dir = hermes_home / "kam" / "backups" / "telegram-legacy" / K.backup_stamp()
         copy_payload(hermes_root, backup_dir, args.dry_run)
         _say()
@@ -320,11 +330,6 @@ def main(argv: List[str]) -> int:
         _ok(f"telegram menu: {menu.get('action', menu)}")
         _say()
         write_install_state(hermes_home, backup_dir, args.dry_run)
-        _say()
-        if args.skip_deps:
-            _skip("dependencies (--skip-deps)")
-        else:
-            IT.install_dependencies(python_exe, args.dry_run)
         _say()
         if not args.dry_run:
             verify_imports(hermes_root, python_exe)

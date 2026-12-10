@@ -1,11 +1,8 @@
 # Runtime dependencies for the KAM /trade add-on.
 #
-# Only packages actually imported by the shipped exchange agents are listed.
+# Dependencies for the shipped exchange agents and installer.
 # Versions are lower bounds so the installer never force-upgrades unrelated
 # Hermes packages. Most Hermes installations already satisfy all of these.
-#
-# Deliberately NOT listed (verified unimported by every shipped agent):
-#   pynacl  - no agent imports nacl
 #
 # Per-exchange extra notes:
 #   - Pacifica (Solana): signed write operations import `solders` (the
@@ -22,3 +19,6 @@ solders>=0.19
 base58>=2.1
 Pillow>=12.3.0
 pysui-fastcrypto>=0.7.7
+PyNaCl  # Aftermath Ed25519 signer imports nacl.signing at discovery time.
+setuptools
+PyYAML
