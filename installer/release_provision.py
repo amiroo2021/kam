@@ -12,7 +12,7 @@ from release_payload import LOCKS, ROOT, bound, hashfile, need, pins, trusted
 
 PIP = 'pip-24.0-py3-none-any.whl'
 PIP_HASH = 'ba0d021a166865d2265246961bec0152ff124de910c5cc39f1156ce3fa7c69dc'
-CORE = ('0.1.0a5', 'a2547195781ce8faaffd1f97111212a5b3f1fc8ecbe52ebeb03a07d503d60340')
+CORE = ('0.1.0a6', 'f80187704a0306ce367d7f4265df6e60e582bd7adfe8aca3ebe210ca10bb68e7')
 
 
 def manifest():

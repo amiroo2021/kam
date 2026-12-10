@@ -107,7 +107,7 @@ def stage(rev,house):
     revision(rev); bound(ROOT,rev); trusted(house)
     need(sys.version_info[:2]==(3,11) and platform.machine()=='x86_64' and sys.platform=='linux','unsupported runtime')
     prod=pins(LOCKS/'product.lock'); worker=pins(LOCKS/'worker.lock'); origin=json.loads((ROOT/'installer/tradecore-origin.json').read_text()); core=pins(ROOT/'installer/tradecore-pilot.lock')
-    need(core=={'tradecore':('0.1.0a5',origin['wheel_sha256'])} and prod.get('tradecore')==core['tradecore'],'missing A pin')
+    need(core=={'tradecore':('0.1.0a6',origin['wheel_sha256'])} and prod.get('tradecore')==core['tradecore'],'missing A pin')
     for n,v in {'pynacl':'1.6.2','pysui-fastcrypto':'0.7.7','lighter-sdk':'1.1.9','urllib3':'2.7.0','web3':'7.16.0','hyperliquid-python-sdk':'0.24.0'}.items():need(prod.get(n,('',))[0]==v,'protected product pin mismatch: '+n)
     need('apexomni' not in prod and worker.get('web3',('',))[0]=='6.0.0' and len(worker)==74,'worker isolation/closure mismatch')
     from release_provision import inspect_house

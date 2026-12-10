@@ -17,8 +17,8 @@ import urllib.request
 import zipfile
 
 OWNER = 'amiroo2021'
-CORE = 'tradecore-0.1.0a5-py3-none-any.whl'
-CORE_HASH = 'a2547195781ce8faaffd1f97111212a5b3f1fc8ecbe52ebeb03a07d503d60340'
+CORE = 'tradecore-0.1.0a6-py3-none-any.whl'
+CORE_HASH = 'f80187704a0306ce367d7f4265df6e60e582bd7adfe8aca3ebe210ca10bb68e7'
 TARGET = 'linux-x86_64-cp311-release-v1'
 API = 'https://api.github.com/repos/'
 HOSTS = {'api.github.com', 'github.com', 'release-assets.githubusercontent.com',
@@ -283,8 +283,8 @@ def build_sdist(archive, name, tmp, tools, output):
 
 
 def core_asset():
-    release = metadata(API + OWNER + '/tradecore/releases/tags/v0.1.0a5')
-    require(release['tag_name'] == 'v0.1.0a5', 'wrong TradeCore release')
+    release = metadata(API + OWNER + '/tradecore/releases/tags/v0.1.0a6')
+    require(release['tag_name'] == 'v0.1.0a6', 'wrong TradeCore release')
     record = asset(release, 'tradecore', CORE)
     require(record['sha256'] == CORE_HASH, 'published TradeCore wheel differs from measured wheel')
     return record

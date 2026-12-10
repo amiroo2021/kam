@@ -28,4 +28,4 @@ WebTrade requires `WEB_PASSWORD` and `WEB_SESSION_SECRET`; WebTrade2 uses `WEBTR
 
 Before updating, independently inventory and fence external writers, resolve unfinished or ambiguous operations, and establish an empty direct write grant. The confirmation does not replace local ownership and journal checks. Authenticated encrypted backups are under `/var/backups/kam-release/`; protect a separate copy of `/etc/kam-release-keys/backup.key`. `./update.sh --rollback` can select the authenticated prior compatible revision when ownership and deployment still match. It never rolls economic state backwards. After any refusal or interruption keep journals, key and archives; inspect status rather than replaying operations.
 
-See [advanced offline installation](installer/OFFLINE-INSTALL.md), [lifecycle contract](installer/PRIVATE-RELEASE.md) and [rights](RIGHTS.md). No project license or vendor redistribution grant is made here.
+See [advanced offline installation](installer/OFFLINE-INSTALL.md), [lifecycle contract](installer/PRIVATE-RELEASE.md) and [rights](RIGHTS.md). See LICENSE for the scoped first-party MIT grant. Vendor redistribution rights are not granted here.

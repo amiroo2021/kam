@@ -114,7 +114,7 @@ def test_install_update_dispatch_requires_verified_stage(cache, monkeypatch, cmd
 
 def test_release_manifest():
     spec = p.manifest(); assert {r: len(v) for r,v in spec.items()} == {'product':106,'worker':74,'bootstrap':1,'gateway':1}
-    assert spec['product']['tradecore-0.1.0a5-py3-none-any.whl'] == p.CORE[1]
+    assert spec['product']['tradecore-0.1.0a6-py3-none-any.whl'] == p.CORE[1]
     assert any(k.startswith('pysui_fastcrypto-') for k in spec['product'])
     assert any(k.startswith('lighter_sdk-') for k in spec['product'])
     assert not any(k.startswith('apexomni-') for k in spec['product'])

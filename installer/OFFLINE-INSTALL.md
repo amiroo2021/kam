@@ -1,6 +1,6 @@
 # Install or update the pinned release (isolated guest only)
 
-This procedure installs TradeCore **0.1.0a5** (`tradecore-0.1.0a5-py3-none-any.whl`, SHA-256 `a2547195781ce8faaffd1f97111212a5b3f1fc8ecbe52ebeb03a07d503d60340`) with its product dependencies, separate Apex worker and signer libraries. It does not fetch from a branch, configure a production host, grant write authority or license any artifacts. Never run it over a live installation.
+This procedure installs TradeCore **0.1.0a6** (`tradecore-0.1.0a6-py3-none-any.whl`, SHA-256 `f80187704a0306ce367d7f4265df6e60e582bd7adfe8aca3ebe210ca10bb68e7`) with its product dependencies, separate Apex worker and signer libraries. It does not fetch from a branch, configure a production host, grant write authority or license any artifacts. Never run it over a live installation.
 
 ## Supply the offline inputs
 

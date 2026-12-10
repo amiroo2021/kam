@@ -92,7 +92,7 @@ termcolor==3.4.0 --hash=sha256:eacb73868bc126e423bce347b91a8bbe437851dd2ac6adaf9
 toolz==1.1.0 --hash=sha256:15ccc861ac51c53696de0a5d6d4607f99c210739caf987b5d2054f3efed429d8
 tornado==6.6.2 --hash=sha256:5fa3f777a5679422e6147a730cc6fec4eb08affc2683716e6e3a297e18b2c4eb
 tqdm==4.70.1 --hash=sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73
-tradecore==0.1.0a5 --hash=sha256:a2547195781ce8faaffd1f97111212a5b3f1fc8ecbe52ebeb03a07d503d60340
+tradecore==0.1.0a6 --hash=sha256:f80187704a0306ce367d7f4265df6e60e582bd7adfe8aca3ebe210ca10bb68e7
 types-requests==2.33.0.20261030 --hash=sha256:06cfc2e92399bf46eda78a65cd0e2203d29ebbeede78b4ab0a5922f749ce1492
 typing-extensions==4.15.0 --hash=sha256:f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548
 typing-inspection==0.4.2 --hash=sha256:4ed1cacbdc298c220f1bd249ed5287caa16f34d44ef4e9c3d0cbad5b521545e7

@@ -3,17 +3,17 @@
     "tradecore/__init__.py": "9ba581e03d2317eab1492bad42ce312e0e1fd620f2706e1158ae2c9e62ae0abb",
     "tradecore/account_rows.py": "ff4332b35e919fa1b209ed6aca707eb335787d206c99368f704fa76214ae4b9d",
     "tradecore/browser_assets/webtrade/app.js": "448c2ac2e9186a975644b3e2ef089a5c66653c7d541ebd99001e5beee94a5bcf",
-    "tradecore/browser_assets/webtrade/assets/apple-touch-icon.png": "44385414eba01154a3e5d21d27ee76ecccda7e219a9347126d7d90605407a5da",
-    "tradecore/browser_assets/webtrade/assets/favicon-16x16.png": "f7be8aecc1099aa10a34769fe9ad2f1a9fe994e2d241fbb5300409a8bdcfc982",
-    "tradecore/browser_assets/webtrade/assets/favicon-32x32.png": "ccf5445993bc856e8c93db7ffc64144005ef50890bab6f87038728981bbc60c3",
-    "tradecore/browser_assets/webtrade/assets/webtrade-icon-512.png": "63ae9709b4be8e4584cf55cdb710e478117c088368537fc8a6db5c635b30d1d7",
+    "tradecore/browser_assets/webtrade/assets/apple-touch-icon.png": "092902d199cf578055102966f740dcd00081a23847c42fc423037b7258151e0f",
+    "tradecore/browser_assets/webtrade/assets/favicon-16x16.png": "d1e02c435fac813d647c184943e8f30ecd00dcde896501c85ae77c41e84606d5",
+    "tradecore/browser_assets/webtrade/assets/favicon-32x32.png": "e50dc4a318298556f5ff45980ef7320df892762c44f310aa45e0449d3601fb1c",
+    "tradecore/browser_assets/webtrade/assets/webtrade-icon-512.png": "652b2f001cb932ceaa3a72304d65ad6fd762f81c6e336ef1de10ca4ad1752a32",
     "tradecore/browser_assets/webtrade/chart_scale.js": "c588b4bd04692ccc07f29d884120fdff8f788eaaa1c79ee57d50d5eafa622203",
-    "tradecore/browser_assets/webtrade/index.html": "ee2a0e3845bb1be566dac2272e5ef61e0a5f88891c6aa8a2be0c601ff180f3b7",
+    "tradecore/browser_assets/webtrade/index.html": "4c8121a4b3083c63c34f83689d4f270964aba35218bc5a5a09f3a4a045d30587",
     "tradecore/browser_assets/webtrade/lightweight-charts.standalone.production.js": "46fc69534ec098f095bbcd1d9a26d693d39a8b9eeff7343536765b3dd28c2bdf",
     "tradecore/browser_assets/webtrade/operation-receipts.js": "c0de168085395b860d0cc07c75ab2d52eb468ea807ea20a65621a62cd18aa61a",
     "tradecore/browser_assets/webtrade/style.css": "7b14f5b5ef00c055db22a3f4ff89809d745034cbcf0382fb522f54010591fa0a",
     "tradecore/browser_assets/webtrade2/app.js": "7fe66a76c699e5345d7d0ec7b6afeace312348cb0f3439feaaf0e01269034782",
-    "tradecore/browser_assets/webtrade2/index.html": "f43ebfba63ca425b02aabb0523d3501c966eeeae00c06f8ef1173989674da753",
+    "tradecore/browser_assets/webtrade2/index.html": "f4c2f4ee9322b5d15d011f4f455bb7df5f58d15d273fbd02e3da6a3c62bdf1d7",
     "tradecore/browser_assets/webtrade2/lightweight-charts.standalone.production.js": "46fc69534ec098f095bbcd1d9a26d693d39a8b9eeff7343536765b3dd28c2bdf",
     "tradecore/browser_assets/webtrade2/operation-receipts.js": "c0de168085395b860d0cc07c75ab2d52eb468ea807ea20a65621a62cd18aa61a",
     "tradecore/browser_assets/webtrade2/style.css": "6b31396e9a5d4271b8bc981641d64ebe1327ca2efd1ef14f4bd69d5af0fa4b84",
@@ -97,6 +97,6 @@
     "tradecore/webtrade_routes.py": "44213df0b93088fc83dc7c05443cadb41b109fc6aee83406089c4c1ab1a23cbf",
     "tradecore/webtrade_service.py": "d72fc33c4bc0f3eb751131654a0b0e5d06be97c0c4a23b1a3eca628d010c738f"
   },
-  "version": "0.1.0a5",
-  "wheel_sha256": "a2547195781ce8faaffd1f97111212a5b3f1fc8ecbe52ebeb03a07d503d60340"
+  "version": "0.1.0a6",
+  "wheel_sha256": "f80187704a0306ce367d7f4265df6e60e582bd7adfe8aca3ebe210ca10bb68e7"
 }
