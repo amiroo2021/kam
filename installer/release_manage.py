@@ -224,18 +224,26 @@ def publish(tx,v):
 
 
 def args():
-    p=argparse.ArgumentParser(allow_abbrev=False);p.add_argument('action',choices='stage install update rollback verify status start stop backup restore-check recover uninstall resume acquire enable-live enable-writes disable-writes'.split());p.add_argument('--revision',type=revision);p.add_argument('--wheelhouse',type=Path);p.add_argument('--frontends');p.add_argument('--key-file',type=Path);p.add_argument('--archive',type=Path);p.add_argument('--output',type=Path);p.add_argument('--confirm-writers-fenced',action='store_true');p.add_argument('--initialize-pristine',action='store_true');p.add_argument('--expected-generation');p.add_argument('--expected-deployment');return p.parse_args()
+    p=argparse.ArgumentParser(allow_abbrev=False);p.add_argument('action',choices='stage install update rollback verify status start stop backup restore-check recover uninstall resume acquire enable-live enable-writes disable-writes'.split());p.add_argument('--revision',type=revision);p.add_argument('--wheelhouse',type=Path);p.add_argument('--cache',type=Path,help='assemble a new --wheelhouse from the four approved offline caches');p.add_argument('--frontends');p.add_argument('--key-file',type=Path);p.add_argument('--archive',type=Path);p.add_argument('--output',type=Path);p.add_argument('--confirm-writers-fenced',action='store_true');p.add_argument('--initialize-pristine',action='store_true');p.add_argument('--expected-generation');p.add_argument('--expected-deployment');return p.parse_args()
 
 
 def main():
     a=args();os.umask(0o077);need(os.geteuid()==0 and Path('/proc/1/comm').read_text().strip()=='systemd','disposable systemd guest root only');need(run('/usr/bin/systemd-detect-virt','--vm') not in ('','none'),'virtual machine required');marker=trusted(Path('/etc/kam-private-disposable'));need(marker.is_file() and marker.read_text().strip()=='private-release-prep:'+Path('/etc/machine-id').read_text().strip(),'missing guest-bound disposable rehearsal marker');private_dir(BASE);fd=os.open(BASE,os.O_RDONLY|os.O_DIRECTORY);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);rec=load(ACTIVE);pending=load(PENDING);cmd=a.action
+    need(not a.cache or cmd in ('install','update'),'--cache is for install/update only')
     if cmd=='status':return {'revision':(rec or {}).get('rev'),'roles':(rec or {}).get('roles'),'pending':bool(pending),'deployment':load(EPOCH),'authority':'not probed'}
     need(not pending or cmd=='resume','unfinished transaction: resume only');dest=None
     if cmd in ('stage','install','update'):
         need(a.revision and a.wheelhouse,'revision and wheelhouse required')
         # A bound re-exec need not provision its own immutable target again. Still attest the exact target below.
         dest=BASE/'releases'/a.revision
-        if cmd=='stage' or ROOT!=dest/'source' or Path(sys.prefix)!=dest/'product': dest=stage(a.revision,a.wheelhouse)
+        if cmd=='stage' or ROOT!=dest/'source' or Path(sys.prefix)!=dest/'product':
+            if a.cache:
+                need(a.confirm_writers_fenced,'external writer inventory/fence required')
+                need(cmd!='update' or (a.key_file and a.archive and not a.initialize_pristine),'update requires backup, not initialization')
+                bound(ROOT,a.revision)
+                from release_provision import manifest,prepare
+                spec=manifest();prepare(spec,{role:a.cache/role for role in spec},a.wheelhouse)
+            dest=stage(a.revision,a.wheelhouse)
         if cmd=='stage':return {'sealed':dest.name}
     if not dest:
         if cmd=='rollback':need(rec and load(HISTORY),'no prior installed release');dest=source(load(HISTORY))

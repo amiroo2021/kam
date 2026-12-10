@@ -15,24 +15,21 @@ Obtain these **separately under rights you already have**, from an independently
 | Gateway | `gateway.tar.gz` with the reviewed digest and contents from `installer/release-lock/gateway.json`; not an arbitrary Hermes checkout |
 | Bootstrap | `pip-24.0-py3-none-any.whl` SHA-256 `ba0d021a166865d2265246961bec0152ff124de910c5cc39f1156ce3fa7c69dc` |
 
-Set `REV` to that approved SHA and `CACHE` to the absolute directory containing the four flat caches. `HOUSE` must be an unused absolute directory name below an existing trusted directory; allow space for the copied artifacts and the two installed environments. A flat common cache is also supported by passing its directory to each cache option. No network resolver, target pip, wheel rebuild, link farm or external lock is used.
+Set `REV` to that approved SHA and `CACHE` to the absolute directory containing the four flat caches. `HOUSE` must be an unused absolute directory name below an existing trusted directory; allow space for the copied artifacts and the two installed environments. The install/update command prepares this house, then staging independently rechecks its exact membership and hashes. No manual pip step. Never merge with or overwrite a prior house. If using an already prepared exact house, omit `--cache`.
+
+Before executing checkout code as root, verify the trusted checkout externally (including ignored files):
 
 ```sh
-: "${REV:?set the independently approved commit}" "${CACHE:?set the offline cache root}" "${HOUSE:?set a new wheelhouse path}"
-test "$(git rev-parse HEAD)" = "$REV" || exit 1
-/usr/bin/python3 -IB installer/release_provision.py --revision "$REV" \
-  --product-cache "$CACHE/product" --worker-cache "$CACHE/worker" \
-  --gateway-cache "$CACHE/gateway" --bootstrap-cache "$CACHE/bootstrap" --output "$HOUSE"
+head=$(git rev-parse HEAD) && test "$head" = "$REV" || exit 1
+changes=$(git status --porcelain --untracked-files=all --ignored) && test -z "$changes" || exit 1
 ```
-
-For a read-only preflight use `--check-only` **instead of** `--output "$HOUSE"`. Preparation checks the whole set before creating the output, copies and rehashes files, and never overwrites an existing house. Staging independently rechecks exact membership and hashes. On a mismatch, missing input, or interrupted copy, stop and inspect; use a new output directory, not a repaired live tree.
 
 ## Fresh guest
 
 With all writers independently inventoried and fenced, run in the verified checkout:
 
 ```sh
-./release install --revision "$REV" --wheelhouse "$HOUSE" --frontends none \
+./release install --revision "$REV" --cache "$CACHE" --wheelhouse "$HOUSE" --frontends none \
   --initialize-pristine --confirm-writers-fenced
 ./release verify
 ```
@@ -41,11 +38,11 @@ With all writers independently inventoried and fenced, run in the verified check
 
 ## Update without replacing custody
 
-Use a separate clean checkout at the independently approved **new** revision. Set `REV`, verify HEAD, and prepare a new `HOUSE` with that checkout's own helper and locks as above. Set `KEY` to the separate existing admin-owned 0600 32-byte rehearsal backup key and `ARCHIVE` to an unused file in the private archive directory. Never place these in a source checkout. After quiescing and fencing all writers:
+Use a separate clean checkout at the independently approved **new** revision. Set `REV` to its approved SHA, `CACHE` to its approved offline inputs and `HOUSE` to a new unused path. Set `KEY` to the separate existing admin-owned 0600 32-byte rehearsal backup key and `ARCHIVE` to an unused file in the private archive directory. Never place these in a source checkout. After quiescing and fencing all writers:
 
 ```sh
 : "${KEY:?set the offline backup key path}" "${ARCHIVE:?set a new private archive filename}"
-./release update --revision "$REV" --wheelhouse "$HOUSE" \
+./release update --revision "$REV" --cache "$CACHE" --wheelhouse "$HOUSE" \
   --key-file "$KEY" --archive "$ARCHIVE" --confirm-writers-fenced
 ./release verify
 ```

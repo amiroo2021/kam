@@ -64,12 +64,14 @@ def test_signer_missing_or_corrupt_before_load(tmp_path):
 
 @pytest.mark.parametrize('cmd', ['install', 'update'])
 @pytest.mark.parametrize('valid', [True, False])
-def test_install_update_dispatch_requires_verified_stage(cache, monkeypatch, cmd, valid):
+@pytest.mark.parametrize('assemble', [True, False])
+def test_install_update_dispatch_requires_verified_stage(cache, monkeypatch, cmd, valid, assemble):
     import release_manage as manage
     from types import SimpleNamespace
     from contextlib import ExitStack
-    roots, spec, house = cache; p.prepare(spec, roots, house)
-    if not valid: (house / 'worker' / next(iter(spec['worker']))).write_bytes(b'changed')
+    roots, spec, house = cache
+    if not assemble: p.prepare(spec, roots, house)
+    if not valid: ((roots['worker'] if assemble else house/'worker') / next(iter(spec['worker']))).write_bytes(b'changed')
     base = house.parent / 'state'; base.mkdir(); marker = base / 'marker'; marker.write_text('private-release-prep:guest-id')
     revision = '1' * 40; dest = base / 'releases' / revision; calls = []
     read = Path.read_text
@@ -78,10 +80,13 @@ def test_install_update_dispatch_requires_verified_stage(cache, monkeypatch, cmd
         if str(self) == '/etc/machine-id': return 'guest-id'
         return read(self, *args, **kwargs)
     monkeypatch.setattr(Path, 'read_text', synthetic_read)
-    monkeypatch.setattr(manage, 'args', lambda: SimpleNamespace(action=cmd, revision=revision, wheelhouse=house))
+    monkeypatch.setattr(manage, 'args', lambda: SimpleNamespace(action=cmd, revision=revision, wheelhouse=house, cache=house.parent if assemble else None, confirm_writers_fenced=True,key_file=base/'key',archive=base/'backup',initialize_pristine=False))
     monkeypatch.setattr(manage, 'BASE', base); monkeypatch.setattr(manage, 'load', lambda f: None)
     monkeypatch.setattr(manage, 'private_dir', lambda path: None); monkeypatch.setattr(manage, 'run', lambda *args: 'kvm')
     monkeypatch.setattr(manage, 'trusted', lambda path: marker); monkeypatch.setattr(manage.os, 'geteuid', lambda: 0)
+    def bound(path, rev):
+        assert path == manage.ROOT and rev == revision; calls.append('bound')
+    monkeypatch.setattr(manage,'bound',bound)
     def stage(rev, path):
         calls.append('stage'); assert rev == revision; p.inspect_house(path); return dest
     monkeypatch.setattr(manage, 'stage', stage)
@@ -101,10 +106,10 @@ def test_install_update_dispatch_requires_verified_stage(cache, monkeypatch, cmd
         monkeypatch.setattr(manage.os, 'open', open_local)
         if valid:
             with pytest.raises(StopIteration): manage.main()
-            assert calls == ['stage', ('attest', dest), 'reexec']
+            assert calls == (['bound'] if assemble else []) + ['stage', ('attest', dest), 'reexec']
         else:
             with pytest.raises(ValueError, match='digest/type'): manage.main()
-            assert calls == ['stage']
+            assert calls == (['bound'] if assemble else ['stage'])
 
 
 def test_release_manifest():
