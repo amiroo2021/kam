@@ -1,0 +1,27 @@
+# Runtime dependencies for the KAM /trade add-on.
+#
+# Only packages actually imported by the shipped exchange agents are listed.
+# Versions are lower bounds so the installer never force-upgrades unrelated
+# Hermes packages. Most Hermes installations already satisfy all of these.
+#
+# Aftermath signer is an explicit runtime requirement (not an ambient import).
+#
+# Per-exchange extra notes:
+#   - Pacifica (Solana): signed write operations import `solders` (the
+#     official Solana Python SDK) and `base58`. Read-only operations
+#     (balance / positions) do not require either.
+
+requests>=2.28
+fastapi>=0.115
+python-multipart>=0.0.9
+cryptography>=41.0
+eth-abi>=4.0
+eth-account>=0.10
+eth-utils>=2.2
+hyperliquid-python-sdk>=0.9
+solders>=0.19
+base58>=2.1
+Pillow>=12.3.0
+pysui-fastcrypto>=0.7.7
+
+PyNaCl==1.6.2

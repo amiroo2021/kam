@@ -1,0 +1,246 @@
+{
+  "telegram-perp": {
+    "resolver": "plugins.trade.wizard:resolve_registration",
+    "slots": {
+      "callback": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.telegram.perp:DirectPerp.handle_trade_callback"
+      },
+      "command": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.telegram.perp:DirectPerp.handle_trade_command"
+      },
+      "text": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.telegram.perp:DirectPerp.handle_trade_text"
+      }
+    }
+  },
+  "telegram-spot": {
+    "resolver": "plugins.trade.tradespot_wizard:resolve_registration",
+    "slots": {
+      "callback": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.telegram.spot:DirectSpot.handle_tradespot_callback"
+      },
+      "command": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.telegram.spot:DirectSpot.handle_tradespot_command"
+      },
+      "text": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.telegram.spot:DirectSpot.handle_tradespot_text"
+      }
+    }
+  },
+  "webtrade": {
+    "resolver": "plugins.trade.webtrade.app:resolve_registered_routes",
+    "slots": {
+      "api_account_financials": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_account_financials"
+      },
+      "api_accounts": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_accounts"
+      },
+      "api_cancel_group": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_cancel_group"
+      },
+      "api_candles": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_candles"
+      },
+      "api_close": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_close"
+      },
+      "api_orders": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_orders"
+      },
+      "api_positions": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_positions"
+      },
+      "api_preview_ladder": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_preview_ladder"
+      },
+      "api_preview_order": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_preview_order"
+      },
+      "api_quote": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_quote"
+      },
+      "api_resolve": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_resolve"
+      },
+      "api_session": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_session"
+      },
+      "api_set_sl": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_set_sl"
+      },
+      "api_set_tp": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_set_tp"
+      },
+      "execute_preview": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_trade_execute"
+      },
+      "health": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.health"
+      },
+      "login_get": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.login_get"
+      },
+      "login_post": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.login_post"
+      },
+      "logout": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.logout"
+      },
+      "request": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.api_exchanges"
+      },
+      "root": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade_routes:WebTradeRoutes.root"
+      },
+      "static": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.web_registration:BrowserEndpoints.static"
+      },
+      "static_head": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.web_registration:BrowserEndpoints.static"
+      }
+    }
+  },
+  "webtrade2": {
+    "resolver": "plugins.trade.webtrade2.app:resolve_registered_routes",
+    "slots": {
+      "api_account_state": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_account_state"
+      },
+      "api_accounts": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_accounts"
+      },
+      "api_cancel_group": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_cancel_group"
+      },
+      "api_candles": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_candles"
+      },
+      "api_caps": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_caps"
+      },
+      "api_close": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_close"
+      },
+      "api_ladder_preview": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_ladder_preview"
+      },
+      "api_market_price": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_market_price"
+      },
+      "api_markets": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_markets"
+      },
+      "api_phase2": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_phase2"
+      },
+      "api_phase2_caps": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_phase2_caps"
+      },
+      "api_preview_ladder": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_preview_ladder"
+      },
+      "api_preview_order": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_preview_order"
+      },
+      "api_session": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_session"
+      },
+      "api_set_sl": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_set_sl"
+      },
+      "api_set_tp": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_set_tp"
+      },
+      "execute_preview": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_trade_execute"
+      },
+      "health": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.health"
+      },
+      "health_alias": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.health"
+      },
+      "login": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.login"
+      },
+      "logout": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.logout"
+      },
+      "request": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.api_exchanges"
+      },
+      "require_auth": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.require_auth"
+      },
+      "require_csrf": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.require_csrf"
+      },
+      "root": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.webtrade2_routes:WebTrade2Routes.root"
+      },
+      "static": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.web_registration:BrowserEndpoints.static"
+      },
+      "static_head": {
+        "adapter_attr": "_desk",
+        "target": "tradecore.web_registration:BrowserEndpoints.static"
+      }
+    }
+  }
+}
